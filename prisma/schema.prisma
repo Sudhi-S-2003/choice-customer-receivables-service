@@ -1,0 +1,415 @@
+datasource db {
+  provider   = "postgresql"
+  url        = env("CUSTOMER_DATABASE_URL")
+  extensions = [pg_trgm]
+}
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+enum CustomerType {
+  HORECA
+  RETAIL
+  SUPERMARKET
+  WALKIN
+}
+
+enum CustomerChannel {
+  INSTITUTIONAL
+  RETAIL
+  LULU
+}
+
+enum ChannelSource {
+  SAMPLES
+  GROUP
+  DEFAULT
+  MANUAL
+}
+
+enum CustomerPriceSource {
+  SEED
+  SAMPLES
+  MANUAL
+}
+
+enum CashBankKind {
+  CASH
+  BANK
+}
+
+enum TenderMode {
+  CASH
+  UPI
+  CARD
+  BANK
+  CHEQUE
+}
+
+// Collection portfolios: one per Tally Sundry Debtors sub-group, per company
+/// INSTITUTIONAL, CASH_AND_CARRY, RETAIL and LULU are price lists. MRP is the item's MRP, not a list.
+enum PriceLevel {
+  INSTITUTIONAL
+  CASH_AND_CARRY
+  RETAIL
+  LULU
+  MRP
+}
+
+model CollectionOwner {
+  id          String     @id @default(uuid())
+  companyId   String // CTL or FS
+  name        String // e.g. "Lekha", "Billing counter"
+  title       String? // e.g. "Sales", "Accountant"
+  tallyGroup  String // e.g. "LEKHA" (the sync target in Tally)
+  staffUserId String? // e.g. "usr-divya"
+  customers   Customer[]
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @default(now()) @updatedAt
+
+  @@unique([companyId, tallyGroup])
+  @@unique([companyId, staffUserId])
+  @@index([companyId, name])
+  @@map("collection_owners")
+}
+
+model Customer {
+  id                 String           @id @default(uuid())
+  companyId          String           @default("CTL") // CTL or FS
+  code               String
+  name               String
+  tallyName          String? // The Tally ledger name; an opening balance row may name the customer by it
+  customerType       CustomerType
+  channel            CustomerChannel  @default(INSTITUTIONAL)
+  channelSource      ChannelSource    @default(DEFAULT)
+  seriesPrefix       String           @default("CW") // CW, CR, CLU, FW, FR, FLU
+  sisterCompany      String? // Set on the sister company's own ledger: CTL or FS
+  gstin              String?
+  address            String
+  area               String
+  pincode            String
+  distanceKm         Decimal          @db.Decimal(8, 2)
+  phone              String
+  stateCode          String
+  creditLimit        Decimal          @db.Decimal(12, 2)
+  currentOutstanding Decimal          @db.Decimal(12, 2)
+  creditDays         Int
+  defaultPriceLevel  PriceLevel
+  email              String?
+  ownerId            String?
+  owner              CollectionOwner? @relation(fields: [ownerId], references: [id])
+  tallyGroup         String? // The group Tally has the ledger under (null = directly under Sundry Debtors)
+  tallyGroupPending  String? // Where an owner change must move it at the next Tally sync
+  bills              CustomerBill[]
+  receipts           Receipt[]
+  prices             CustomerPrice[]
+  createdAt          DateTime         @default(now())
+  updatedAt          DateTime         @default(now()) @updatedAt
+
+  @@unique([companyId, code])
+  @@index([companyId, name])
+  @@index([companyId, channel, name])
+  @@index([companyId, customerType, name])
+  @@index([companyId, ownerId, name])
+  @@index([companyId, sisterCompany])
+  @@index([companyId, currentOutstanding(sort: Desc)])
+  @@index([companyId, createdAt(sort: Desc)])
+  @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "customers_name_trgm")
+  @@index([code(ops: raw("gin_trgm_ops"))], type: Gin, map: "customers_code_trgm")
+  @@index([phone(ops: raw("gin_trgm_ops"))], type: Gin, map: "customers_phone_trgm")
+  @@index([gstin(ops: raw("gin_trgm_ops"))], type: Gin, map: "customers_gstin_trgm")
+  @@index([area(ops: raw("gin_trgm_ops"))], type: Gin, map: "customers_area_trgm")
+  @@map("customers")
+}
+
+model CustomerBill {
+  id          String           @id @default(uuid())
+  companyId   String           @default("CTL") // The customer's company, for book-wide ageing and timelines
+  customerId  String
+  customer    Customer         @relation(fields: [customerId], references: [id])
+  ref         String
+  opening     Boolean          @default(false) // Posted by the opening balance import; a re-import replaces it
+  billDate    DateTime
+  dueDate     DateTime
+  amount      Decimal          @db.Decimal(12, 2)
+  pending     Decimal          @db.Decimal(12, 2)
+  orderId     String?
+  tripId      String?
+  allocations BillAllocation[]
+  createdAt   DateTime         @default(now())
+
+  // One invoice per number for a customer, and one opening bill. An old Tally reference may repeat across customers
+  @@unique([companyId, customerId, ref, opening])
+  @@index([companyId, opening])
+  @@index([companyId, dueDate])
+  @@index([companyId, billDate(sort: Desc)])
+  @@index([customerId, dueDate])
+  @@index([customerId, billDate(sort: Desc)])
+  @@index([orderId])
+  @@map("customer_bills")
+}
+
+model Receipt {
+  id          String             @id @default(uuid())
+  companyId   String             @default("CTL") // The customer's company
+  receiptNo   String // Each company's book numbers its own: CTL and FS can both hold RCT-00001/26-27
+  orderId     String?
+  tripId      String?
+  customerId  String
+  customer    Customer           @relation(fields: [customerId], references: [id])
+  total       Decimal            @db.Decimal(12, 2)
+  change      Decimal            @default(0) @db.Decimal(12, 2)
+  cashAmount  Decimal            @default(0) @db.Decimal(12, 2)
+  context     String // COUNTER | DELIVERY | COLLECTION
+  cashCustody String             @default("DESK") // DESK | HELD | HANDED_OVER
+  handoverId  String?
+  components  PaymentComponent[]
+  allocations BillAllocation[]
+  createdBy   String
+  createdAt   DateTime           @default(now())
+
+  @@unique([companyId, receiptNo])
+  // One COUNTER / DELIVERY receipt per order: makes the counter call safe to retry after a timeout
+  @@unique([orderId, context])
+  @@index([companyId, createdAt(sort: Desc)])
+  @@index([companyId, context, createdAt(sort: Desc)])
+  @@index([companyId, customerId, createdAt(sort: Desc)])
+  @@index([createdBy, cashCustody])
+  @@index([companyId, cashCustody]) // Dashboard: cash not yet with billing
+  @@index([context, createdAt])
+  @@index([tripId])
+  @@map("receipts")
+}
+
+model PaymentComponent {
+  id         String     @id @default(uuid())
+  receiptId  String
+  receipt    Receipt    @relation(fields: [receiptId], references: [id], onDelete: Cascade)
+  mode       TenderMode
+  amount     Decimal    @db.Decimal(12, 2)
+  reference  String?
+  bankName   String?
+  chequeDate DateTime?
+  photoUrl   String?
+
+  @@index([receiptId])
+  @@map("payment_components")
+}
+
+model BillAllocation {
+  id        String       @id @default(uuid())
+  receiptId String
+  receipt   Receipt      @relation(fields: [receiptId], references: [id])
+  billId    String
+  bill      CustomerBill @relation(fields: [billId], references: [id])
+  ref       String
+  amount    Decimal      @db.Decimal(12, 2)
+
+  @@index([receiptId])
+  @@index([billId])
+  @@map("bill_allocations")
+}
+
+model CounterOpening {
+  id            String   @id @default(uuid())
+  companyId     String // Each company's book has its own counter day
+  date          DateTime @db.Date
+  counterId     String   @default("COUNTER-01")
+  changeFloat   Decimal  @db.Decimal(10, 2)
+  denominations Json
+  openedBy      String
+  openedAt      DateTime @default(now())
+
+  @@unique([companyId, date, counterId])
+  @@map("counter_openings")
+}
+
+model CounterClosing {
+  id                 String   @id @default(uuid())
+  companyId          String // Each company's book has its own counter day
+  date               DateTime @db.Date
+  counterId          String   @default("COUNTER-01")
+  closedBy           String
+  closedAt           DateTime @default(now())
+  changeFloat        Decimal  @db.Decimal(10, 2)
+  floatDenominations Json
+  cashSales          Decimal  @db.Decimal(12, 2)
+  cashCollections    Decimal  @db.Decimal(12, 2)
+  driverCash         Decimal  @db.Decimal(12, 2)
+  expenses           Json
+  expectedCash       Decimal  @db.Decimal(12, 2)
+  denominations      Json
+  countedCash        Decimal  @db.Decimal(12, 2)
+  variance           Decimal  @db.Decimal(12, 2)
+  cashHandedToMd     Decimal  @db.Decimal(12, 2)
+  notes              String?
+
+  @@unique([companyId, date, counterId])
+  @@index([companyId, date(sort: Desc)])
+  @@map("counter_closings")
+}
+
+// A trip's cash: the driver hands it to the trip's collector, who holds it until billing receives it. With no collector
+// the counter receives it in one step. FIELD_COLLECTOR is cash a collector took on old bills.
+model CashHandover {
+  id                String    @id @default(uuid())
+  companyId         String
+  sourceType        String // DRIVER_TRIP | FIELD_COLLECTOR
+  tripId            String?   @unique // One handover per trip; null on a field collection
+  tripNumber        String?
+  driverId          String?
+  collectorId       String?
+  expected          Decimal?  @db.Decimal(12, 2)
+  amount            Decimal   @db.Decimal(12, 2)
+  receiptIds        Json? // Array of receipt IDs collected
+  note              String?
+  receivedBy        String
+  receivedAt        DateTime  @default(now())
+  // Null while a collector holds it. Only then does it count in the counter closing
+  billingAmount     Decimal?  @db.Decimal(12, 2)
+  billingNote       String?
+  billingReceivedBy String?
+  billingAt         DateTime?
+
+  @@index([companyId, billingAt])
+  @@index([companyId, collectorId, billingAt])
+  @@index([receivedAt])
+  @@map("cash_handovers")
+}
+
+// Cash and bank balances at go-live, per company. Replaced whole by each import, and held for the cash book and
+// bank reconciliation. A negative amount is an overdraft.
+model CashBankOpening {
+  id        String       @id @default(uuid())
+  companyId String
+  account   String // The Tally ledger name
+  kind      CashBankKind
+  amount    Decimal      @db.Decimal(12, 2)
+  asOf      DateTime     @db.Date
+  createdBy String
+  createdAt DateTime     @default(now())
+
+  @@unique([companyId, account])
+  @@map("cash_bank_openings")
+}
+
+// Per-company go-live lock of customer outstandings and cash and bank; a set goLiveAt closes those imports for good
+model OpeningBalanceState {
+  companyId String    @id
+  goLiveAt  DateTime?
+  goLiveBy  String?
+  updatedAt DateTime  @default(now()) @updatedAt
+
+  @@map("opening_balance_state")
+}
+
+// One posted opening file: CUSTOMER_BILLS or CASH_BANK. A preview saves nothing.
+model OpeningImportLog {
+  id        String   @id @default(uuid())
+  companyId String
+  kind      String // CUSTOMER_BILLS | CASH_BANK
+  rowCount  Int
+  total     Decimal  @db.Decimal(16, 2)
+  replaced  Boolean  @default(false)
+  createdBy String
+  createdAt DateTime @default(now())
+
+  @@index([companyId, createdAt(sort: Desc)])
+  @@map("opening_import_logs")
+}
+
+// A customer's own price for an item. It overrides the price level. itemId is inventory-godown-service's item.
+model CustomerPrice {
+  id          String              @id @default(uuid())
+  companyId   String
+  customerId  String
+  customer    Customer            @relation(fields: [customerId], references: [id])
+  itemId      String
+  unitPrice   Decimal             @db.Decimal(12, 2)
+  source      CustomerPriceSource
+  sampleCount Int? // SAMPLES: how many invoice lines carried this rate
+  lastDate    DateTime?           @db.Date // SAMPLES: the last of those invoices
+  levelLabel  String? // SAMPLES: the Tally price-level label on those invoices
+  updatedById String?
+  updatedAt   DateTime            @default(now()) @updatedAt
+  createdAt   DateTime            @default(now())
+
+  @@unique([companyId, customerId, itemId])
+  @@index([companyId, customerId])
+  @@index([companyId, customerId, updatedAt(sort: Desc)])
+  @@index([companyId, itemId])
+  @@map("customer_prices")
+}
+
+// Append-only history of customer prices. No relation to Customer: the name is a snapshot.
+model CustomerPriceChange {
+  id            String              @id @default(uuid())
+  companyId     String
+  customerId    String
+  customerName  String
+  itemId        String
+  oldPrice      Decimal?            @db.Decimal(12, 2) // null = the customer had no price
+  newPrice      Decimal?            @db.Decimal(12, 2) // null = removed
+  effectiveFrom DateTime            @db.Date
+  reason        String
+  source        CustomerPriceSource
+  changedBy     String
+  changedAt     DateTime            @default(now())
+
+  @@index([companyId, itemId, changedAt(sort: Desc)])
+  @@map("customer_price_changes")
+}
+
+// Append-only trail of channel, collection-owner and customer price changes
+model CustomerAuditLog {
+  id         String   @id @default(uuid())
+  companyId  String
+  action     String // CUSTOMER_CHANNEL_CHANGED | CUSTOMER_OWNER_CHANGED | OWNER_STAFF_LINKED | CUSTOMER_PRICE_SET | CUSTOMER_PRICE_REMOVED | OPENING_IMPORTED | GO_LIVE_MARKED
+  customerId String?
+  ownerId    String?
+  detail     String
+  reason     String?
+  actorId    String
+  actorRole  String
+  refs       Json? // What the entry touched: receipt, trip, opening or closing
+  createdAt  DateTime @default(now())
+
+  @@index([customerId, createdAt])
+  @@index([ownerId, createdAt])
+  @@index([companyId, createdAt])
+  @@map("customer_audit_logs")
+}
+
+// Atomic document numbering (e.g. RCT-00044/26-27), one row per series + financial year
+model DocumentSequence {
+  key           String   @id // e.g. RCT:CTL:26-27
+  // The next number issued is this + 1. The supervisor can move it (choice.compliance.numbering_changed)
+  lastValue     Int      @default(0)
+  // Highest number really issued: a series may never be set at or below it
+  highestIssued Int      @default(0)
+  updatedAt     DateTime @default(now()) @updatedAt
+
+  @@map("document_sequences")
+}
+
+/// Events saved in the same transaction as the change they announce. OutboxRelayService publishes them.
+model OutboxEvent {
+  id            String    @id @default(uuid())
+  seq           BigInt    @unique @default(autoincrement())
+  topic         String
+  key           String
+  value         Json
+  headers       Json?
+  traceId       String?
+  attempts      Int       @default(0)
+  nextAttemptAt DateTime  @default(now())
+  publishedAt   DateTime?
+  lastErrorCode String?
+  createdAt     DateTime  @default(now())
+
+  @@index([publishedAt, nextAttemptAt])
+  @@index([topic, key, seq])
+  @@map("outbox_events")
+}

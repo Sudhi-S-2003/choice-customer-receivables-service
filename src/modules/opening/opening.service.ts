@@ -1,0 +1,471 @@
+import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
+import { CashBankKind, CustomerChannel, CustomerType, Prisma } from '@prisma/client';
+import { CUSTOMER_AUDIT_ACTIONS, ERROR_CODES, seriesPrefixFor } from '../../common/constants/business.constants';
+import { buildPaginatedResponse, PaginationQueryDto } from '../../common/dto/pagination.dto';
+import { RequestUser } from '../../common/decorators/current-user.decorator';
+import { CsvCell, parseCsv, toCsv } from '../../common/utils/csv.util';
+import { addDays, businessDate, financialYearLabel, formatDbDate, isRealDate, toDbDate } from '../../common/utils/date.util';
+import { formatInr, toNumber, ZERO } from '../../common/utils/money.util';
+import { PrismaService } from '../../infrastructure/database/prisma.service';
+import { PostOpeningDto } from './dto/opening.dto';
+
+type Tx = Prisma.TransactionClient;
+type OpeningKind = 'CUSTOMER_BILLS' | 'CASH_BANK';
+
+const LABEL: Record<OpeningKind, string> = { CUSTOMER_BILLS: 'Customer outstandings', CASH_BANK: 'Cash and bank balances' };
+const COLUMNS: Record<OpeningKind, string[]> = {
+  CUSTOMER_BILLS: ['customer', 'bill_ref', 'bill_date', 'due_date', 'amount'],
+  CASH_BANK: ['account', 'kind', 'amount'],
+};
+const OPTIONAL_COLUMNS = ['due_date'];
+const MAX_OPENING_ROWS = 20_000;
+const MAX_REF_LENGTH = 100; // Far above any real bill number; a unique index cannot hold an arbitrarily long one
+const MAX_ACCOUNT_LENGTH = 200;
+const MAX_AMOUNT = new Prisma.Decimal('9999999999.99'); // amount is Decimal(12, 2)
+const MAX_IMPORTS_RETURNED = 200;
+const MAX_CASH_BANK_ACCOUNTS = 500;
+const MAX_ROW_ERRORS_RETURNED = 50;
+const POST_TIMEOUT_MS = 120_000; // A full opening file writes thousands of rows in one transaction
+
+export interface OpeningRow {
+  line: number;
+  ok: boolean;
+  error: string | null;
+  cells: string[]; // What the row will post, for the preview table
+  amount: number;
+}
+
+interface BillLine {
+  customerId: string;
+  ref: string;
+  billDate: string;
+  dueDate: string;
+  amount: Prisma.Decimal;
+}
+
+interface CashBankLine {
+  account: string;
+  kind: CashBankKind;
+  amount: Prisma.Decimal;
+}
+
+interface Parsed<L> {
+  rows: OpeningRow[];
+  lines: L[];
+  valid: number;
+  invalid: number;
+  total: Prisma.Decimal;
+  replaces: number; // Earlier opening entries of the kind that posting replaces
+  blocked: string | null; // Why posting is not possible at all
+}
+
+const norm = (s: string) => s.toLowerCase().replace(/\s+/g, ' ').trim();
+
+// Same cleaning as the blueprint; a number the regex refuses is what its Number() would have made NaN
+function parseAmount(raw: string): Prisma.Decimal | null {
+  const cleaned = raw.replace(/[₹,\s]/g, '');
+  return /^-?\d+(\.\d+)?$/.test(cleaned) ? new Prisma.Decimal(cleaned).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP) : null;
+}
+
+function readFile(kind: OpeningKind, text: string) {
+  const grid = parseCsv(text);
+  if (!grid.length) {
+    throw new BadRequestException({
+      error: ERROR_CODES.EMPTY_FILE,
+      message: 'The file is empty: download the sample CSV, replace its rows with yours and upload it again.',
+    });
+  }
+  const header = grid[0].map((h) => norm(h).replace(/[\s-]+/g, '_'));
+  const missing = COLUMNS[kind].filter((c) => !OPTIONAL_COLUMNS.includes(c) && !header.includes(c));
+  if (missing.length) {
+    throw new BadRequestException({
+      error: ERROR_CODES.BAD_HEADER,
+      message: `${LABEL[kind]}: the first row must name the columns ${COLUMNS[kind].join(', ')} (missing ${missing.join(', ')}).`,
+      details: { missing },
+    });
+  }
+  if (grid.length === 1) throw new BadRequestException({ error: ERROR_CODES.EMPTY_FILE, message: 'The file has a header but no rows.' });
+  const rows = grid.slice(1);
+  if (rows.length > MAX_OPENING_ROWS) {
+    throw new BadRequestException({
+      error: ERROR_CODES.TOO_MANY_ROWS,
+      message: `${LABEL[kind]}: a file holds at most ${MAX_OPENING_ROWS} rows; this one has ${rows.length}.`,
+      details: { max: MAX_OPENING_ROWS, rows: rows.length },
+    });
+  }
+  const col = (r: string[], name: string) => (header.indexOf(name) >= 0 ? (r[header.indexOf(name)] ?? '').trim() : '');
+  return { rows, col };
+}
+
+function summarise<L>(rows: OpeningRow[], lines: L[], amountOf: (l: L) => Prisma.Decimal, replaces: number, blocked: string | null): Parsed<L> {
+  const valid = rows.filter((r) => r.ok).length;
+  return { rows, lines, valid, invalid: rows.length - valid, total: lines.reduce((acc, l) => acc.plus(amountOf(l)), ZERO), replaces, blocked };
+}
+
+/**
+ * Opening balances this service owns, per company, on the blueprint's rules: every row is checked, a preview saves
+ * nothing, a file with any refused row is not posted, and a re-import replaces the kind's earlier entries, with a
+ * confirmation, until go-live. Posting publishes no event: ageing, the ledger and the credit gate all read
+ * customer_bills and currentOutstanding directly.
+ */
+@Injectable()
+export class OpeningService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  previewBills(companyId: string, csv: string, query: PaginationQueryDto) {
+    return this.parseBills(this.prisma, companyId, csv).then((parsed) => this.toPreview('CUSTOMER_BILLS', parsed, query));
+  }
+
+  previewCashBank(companyId: string, csv: string, query: PaginationQueryDto) {
+    return this.parseCashBank(this.prisma, companyId, csv).then((parsed) => this.toPreview('CASH_BANK', parsed, query));
+  }
+
+  /**
+   * A CSV to copy: two example bills on this company's customers, one named by code and one by Tally name (or name),
+   * the second with its due date blank. Sister ledgers and walk-in accounts carry no opening bills. Each row goes
+   * through the import's own checks and one that would be refused is left out. The amounts are examples.
+   */
+  async billsSampleCsv(companyId: string): Promise<string> {
+    const [first, second = first] = await this.prisma.customer.findMany({
+      where: { companyId, sisterCompany: null, customerType: { not: CustomerType.WALKIN } },
+      select: { code: true, name: true, tallyName: true },
+      orderBy: { code: 'asc' },
+      take: 2,
+    });
+    const now = new Date();
+    const billDate = businessDate(addDays(now, -30));
+    const series = `${seriesPrefixFor(companyId, CustomerChannel.INSTITUTIONAL)}-`;
+    const fy = financialYearLabel(now);
+    const candidates: CsvCell[][] = first
+      ? [
+          [first.code, `${series}90001/${fy}`, billDate, businessDate(now), 12500],
+          [second.tallyName ?? second.name, `${series}90002/${fy}`, billDate, '', 4800.5],
+        ]
+      : [];
+    if (candidates.length === 0) return toCsv(COLUMNS.CUSTOMER_BILLS, []);
+    const checked = await this.parseBills(this.prisma, companyId, toCsv(COLUMNS.CUSTOMER_BILLS, candidates));
+    return toCsv(COLUMNS.CUSTOMER_BILLS, candidates.filter((_, i) => checked.rows.find((r) => r.line === i + 2)?.ok));
+  }
+
+  /** Fixed example rows: a cash ledger, a bank ledger and an overdraft. No master holds these accounts. */
+  cashBankSampleCsv(): string {
+    return toCsv(COLUMNS.CASH_BANK, [
+      ['CASH IN HAND - OFFICE', 'CASH', 25000],
+      ['Bank account (Tally ledger name)', 'BANK', 150000],
+      ['Overdraft account (Tally ledger name)', 'BANK', -50000],
+    ]);
+  }
+
+  async postBills(companyId: string, user: RequestUser, dto: PostOpeningDto) {
+    return this.prisma.$transaction(
+      async (tx) => {
+        await this.lockState(tx, companyId);
+        // A collection racing this post waits here, then finds the bills it was after gone or replaced
+        await tx.$queryRaw`SELECT id FROM customer_bills WHERE "companyId" = ${companyId} AND opening FOR UPDATE`;
+        const parsed = await this.parseBills(tx, companyId, dto.csv);
+        this.assertPostable('CUSTOMER_BILLS', parsed, dto.replace);
+
+        const earlier = await tx.customerBill.groupBy({
+          by: ['customerId'],
+          where: { companyId, opening: true },
+          _sum: { pending: true },
+        });
+        const deltas = new Map<string, Prisma.Decimal>();
+        const shift = (id: string, by: Prisma.Decimal) => deltas.set(id, (deltas.get(id) ?? ZERO).plus(by));
+        for (const e of earlier) shift(e.customerId, (e._sum.pending ?? ZERO).negated());
+        for (const l of parsed.lines) shift(l.customerId, l.amount);
+
+        await tx.customerBill.deleteMany({ where: { companyId, opening: true } });
+        await tx.customerBill.createMany({
+          data: parsed.lines.map((l) => ({
+            companyId,
+            customerId: l.customerId,
+            ref: l.ref,
+            opening: true,
+            billDate: toDbDate(l.billDate),
+            dueDate: toDbDate(l.dueDate),
+            amount: l.amount,
+            pending: l.amount,
+          })),
+        });
+        for (const [id, delta] of deltas) {
+          if (!delta.isZero()) await tx.customer.update({ where: { id }, data: { currentOutstanding: { increment: delta } } });
+        }
+
+        const customers = new Set(parsed.lines.map((l) => l.customerId)).size;
+        const detail = `${parsed.lines.length} bill(s) for ${customers} customer(s), ${formatInr(parsed.total)}`;
+        return this.record(tx, companyId, user, 'CUSTOMER_BILLS', parsed, detail);
+      },
+      { timeout: POST_TIMEOUT_MS },
+    );
+  }
+
+  async postCashBank(companyId: string, user: RequestUser, dto: PostOpeningDto) {
+    return this.prisma.$transaction(
+      async (tx) => {
+        await this.lockState(tx, companyId);
+        const parsed = await this.parseCashBank(tx, companyId, dto.csv);
+        this.assertPostable('CASH_BANK', parsed, dto.replace);
+
+        const asOf = toDbDate(businessDate());
+        await tx.cashBankOpening.deleteMany({ where: { companyId } });
+        await tx.cashBankOpening.createMany({
+          data: parsed.lines.map((l) => ({ companyId, account: l.account, kind: l.kind, amount: l.amount, asOf, createdBy: user.id })),
+        });
+
+        const detail = parsed.lines.map((l) => `${l.account} ${formatInr(l.amount)}`).join(', ');
+        return this.record(tx, companyId, user, 'CASH_BANK', parsed, detail);
+      },
+      { timeout: POST_TIMEOUT_MS },
+    );
+  }
+
+  /** What this service holds now. inventory-godown-service composes the whole answer from the contract views. */
+  async status(companyId: string) {
+    const [state, bills, cashBank, imports] = await Promise.all([
+      this.prisma.openingBalanceState.findUnique({ where: { companyId } }),
+      this.prisma.customerBill.aggregate({ where: { companyId, opening: true }, _count: { _all: true }, _sum: { amount: true } }),
+      this.prisma.cashBankOpening.findMany({ where: { companyId }, orderBy: [{ account: 'asc' }, { id: 'asc' }], take: MAX_CASH_BANK_ACCOUNTS }),
+      this.prisma.openingImportLog.findMany({
+        where: { companyId },
+        orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+        take: MAX_IMPORTS_RETURNED,
+      }),
+    ]);
+    return {
+      companyId,
+      goLiveAt: state?.goLiveAt?.toISOString() ?? null,
+      goLiveBy: state?.goLiveBy ?? null,
+      counts: {
+        CUSTOMER_BILLS: { entries: bills._count._all, total: toNumber(bills._sum.amount) },
+        CASH_BANK: { entries: cashBank.length, total: toNumber(cashBank.reduce((acc, c) => acc.plus(c.amount), ZERO)) },
+      },
+      cashBank: cashBank.map((c) => ({ account: c.account, kind: c.kind, amount: toNumber(c.amount), asOf: formatDbDate(c.asOf) })),
+      imports: imports.map((i) => ({
+        id: i.id,
+        kind: i.kind,
+        label: LABEL[i.kind as OpeningKind] ?? i.kind,
+        rows: i.rowCount,
+        total: toNumber(i.total),
+        replaced: i.replaced,
+        at: i.createdAt.toISOString(),
+        by: i.createdBy,
+      })),
+    };
+  }
+
+  /** Go-live for this service's kinds: no more imports. Permanent. Calling it again changes nothing. */
+  async lock(companyId: string, user: RequestUser) {
+    return this.prisma.$transaction(async (tx) => {
+      const state = await this.lockState(tx, companyId);
+      if (state.goLiveAt) {
+        return { companyId, goLiveAt: state.goLiveAt.toISOString(), goLiveBy: state.goLiveBy, alreadyLive: true };
+      }
+      const updated = await tx.openingBalanceState.update({ where: { companyId }, data: { goLiveAt: new Date(), goLiveBy: user.id } });
+      await this.audit(tx, companyId, user, CUSTOMER_AUDIT_ACTIONS.GO_LIVE_MARKED, `Go-live marked for ${companyId}: customer outstandings and cash and bank locked`);
+      return { companyId, goLiveAt: updated.goLiveAt!.toISOString(), goLiveBy: updated.goLiveBy, alreadyLive: false };
+    });
+  }
+
+  /** Row-locks the company's state row so a post and a lock cannot pass each other. */
+  private async lockState(tx: Tx, companyId: string) {
+    await tx.openingBalanceState.upsert({ where: { companyId }, create: { companyId }, update: {} });
+    await tx.$queryRaw`SELECT "companyId" FROM opening_balance_state WHERE "companyId" = ${companyId} FOR UPDATE`;
+    return tx.openingBalanceState.findUniqueOrThrow({ where: { companyId } });
+  }
+
+  private goLiveMessage(goLiveAt: Date) {
+    return `Go-live was marked on ${businessDate(goLiveAt)}: opening balances can no longer be imported.`;
+  }
+
+  private assertPostable(kind: OpeningKind, parsed: Parsed<unknown>, replace: boolean | undefined) {
+    if (parsed.blocked) throw new ConflictException({ error: ERROR_CODES.OPENING_BLOCKED, message: parsed.blocked });
+    if (parsed.invalid) {
+      throw new BadRequestException({
+        error: ERROR_CODES.INVALID_ROWS,
+        message: `${parsed.invalid} row(s) are refused: fix them and upload the file again.`,
+        details: { rows: parsed.rows.filter((r) => !r.ok).slice(0, MAX_ROW_ERRORS_RETURNED) },
+      });
+    }
+    if (parsed.replaces && !replace) {
+      throw new ConflictException({
+        error: ERROR_CODES.CONFIRM_REPLACE,
+        message: `This replaces ${parsed.replaces} earlier opening entr${parsed.replaces === 1 ? 'y' : 'ies'} of ${LABEL[kind].toLowerCase()}: confirm to go ahead.`,
+        details: { replaces: parsed.replaces },
+      });
+    }
+  }
+
+  private async record(tx: Tx, companyId: string, user: RequestUser, kind: OpeningKind, parsed: Parsed<unknown>, detail: string) {
+    const log = await tx.openingImportLog.create({
+      data: { companyId, kind, rowCount: parsed.valid, total: parsed.total, replaced: parsed.replaces > 0, createdBy: user.id },
+    });
+    await this.audit(tx, companyId, user, CUSTOMER_AUDIT_ACTIONS.OPENING_IMPORTED, `${LABEL[kind]} imported as OPENING entries: ${detail}`);
+    return {
+      importId: log.id,
+      kind,
+      posted: parsed.valid,
+      valid: parsed.valid,
+      total: toNumber(parsed.total),
+      replaced: parsed.replaces,
+      postedAt: log.createdAt.toISOString(),
+    };
+  }
+
+  private audit(tx: Tx, companyId: string, user: RequestUser, action: string, detail: string) {
+    return tx.customerAuditLog.create({ data: { companyId, action, detail, actorId: user.id, actorRole: user.roleCode } });
+  }
+
+  private toPreview(kind: OpeningKind, parsed: Parsed<unknown>, query: PaginationQueryDto) {
+    // Refused rows first, so the first page shows what needs fixing
+    const ordered = [...parsed.rows].sort((a, b) => Number(a.ok) - Number(b.ok) || a.line - b.line);
+    return {
+      kind,
+      columns: COLUMNS[kind],
+      valid: parsed.valid,
+      invalid: parsed.invalid,
+      total: toNumber(parsed.total),
+      replaces: parsed.replaces,
+      blocked: parsed.blocked,
+      ...buildPaginatedResponse(ordered.slice(query.skip, query.skip + query.limit), ordered.length, query.page, query.limit),
+    };
+  }
+
+  private async parseBills(tx: Tx, companyId: string, text: string): Promise<Parsed<BillLine>> {
+    const { rows: dataRows, col } = readFile('CUSTOMER_BILLS', text);
+    const refs = dataRows.map((r) => col(r, 'customer'));
+    const findCustomer = await this.loadCustomers(tx, companyId, refs);
+    const named = [...new Set(refs.map((r) => findCustomer(r)?.id).filter((id): id is string => !!id))];
+    const invoiced = await this.loadInvoiceRefs(tx, companyId, named, dataRows.map((r) => col(r, 'bill_ref')));
+    const today = businessDate();
+
+    const rows: OpeningRow[] = [];
+    const lines: BillLine[] = [];
+    const seen = new Set<string>();
+    dataRows.forEach((r, i) => {
+      const line = i + 2;
+      const [customerRef, ref, billDate, dueRaw, amountRaw] = COLUMNS.CUSTOMER_BILLS.map((c) => col(r, c));
+      const cells = [customerRef, ref, billDate, dueRaw || '-', amountRaw];
+      const fail = (error: string) => {
+        rows.push({ line, ok: false, error, cells, amount: 0 });
+      };
+
+      const customer = findCustomer(customerRef);
+      if (!customer) return fail(`Unknown customer “${customerRef}” (use the code or the Tally ledger name)`);
+      if (!ref) return fail('Enter the bill reference');
+      if (ref.length > MAX_REF_LENGTH) return fail(`The bill reference is longer than ${MAX_REF_LENGTH} characters`);
+      if (!isRealDate(billDate) || billDate > today) return fail('Bill date is YYYY-MM-DD and not in the future');
+      if (dueRaw && (!isRealDate(dueRaw) || dueRaw < billDate)) return fail('Due date is YYYY-MM-DD, on or after the bill date (or blank)');
+      const amount = parseAmount(amountRaw);
+      if (!amount || !amount.greaterThan(0)) return fail('Amount must be above 0');
+      if (amount.greaterThan(MAX_AMOUNT)) return fail('Amount is too large');
+      const key = `${customer.id}|${norm(ref)}`;
+      if (seen.has(key)) return fail(`${ref} for ${customer.name} is on an earlier line`);
+      seen.add(key);
+      if (invoiced.has(key)) return fail(`${ref} is already an invoice in this book`);
+
+      const dueDate = dueRaw || businessDate(addDays(toDbDate(billDate), customer.creditDays));
+      lines.push({ customerId: customer.id, ref, billDate, dueDate, amount });
+      rows.push({ line, ok: true, error: null, cells: [customer.name, ref, billDate, dueDate, amount.toFixed(2)], amount: toNumber(amount) });
+    });
+
+    const [state, replaces, touched] = await Promise.all([
+      tx.openingBalanceState.findUnique({ where: { companyId } }),
+      tx.customerBill.count({ where: { companyId, opening: true } }),
+      tx.$queryRaw<{ touched: boolean }[]>`
+        SELECT EXISTS (
+          SELECT 1 FROM customer_bills b
+           WHERE b."companyId" = ${companyId} AND b.opening
+             AND (b.pending <> b.amount OR EXISTS (SELECT 1 FROM bill_allocations a WHERE a."billId" = b.id))
+        ) AS touched`,
+    ]);
+    const blocked = state?.goLiveAt
+      ? this.goLiveMessage(state.goLiveAt)
+      : touched[0]?.touched
+        ? 'Collections have already been taken against the opening outstandings: they can no longer be replaced.'
+        : null;
+    return summarise(rows, lines, (l) => l.amount, replaces, blocked);
+  }
+
+  private async parseCashBank(tx: Tx, companyId: string, text: string): Promise<Parsed<CashBankLine>> {
+    const { rows: dataRows, col } = readFile('CASH_BANK', text);
+    const rows: OpeningRow[] = [];
+    const lines: CashBankLine[] = [];
+    const seen = new Set<string>();
+    dataRows.forEach((r, i) => {
+      const line = i + 2;
+      const [account, kindRaw, amountRaw] = COLUMNS.CASH_BANK.map((c) => col(r, c));
+      const cells = [account, kindRaw, amountRaw];
+      const fail = (error: string) => {
+        rows.push({ line, ok: false, error, cells, amount: 0 });
+      };
+
+      const kind = kindRaw.toUpperCase();
+      if (!account) return fail('Name the cash or bank account (as the Tally ledger)');
+      if (account.length > MAX_ACCOUNT_LENGTH) return fail(`The account name is longer than ${MAX_ACCOUNT_LENGTH} characters`);
+      if (kind !== CashBankKind.CASH && kind !== CashBankKind.BANK) return fail('Kind is CASH or BANK');
+      const amount = parseAmount(amountRaw);
+      if (!amount) return fail('Amount is a number (negative for an overdraft)');
+      if (amount.abs().greaterThan(MAX_AMOUNT)) return fail('Amount is too large');
+      if (seen.has(norm(account))) return fail(`${account} is on an earlier line`);
+      seen.add(norm(account));
+
+      lines.push({ account, kind, amount });
+      rows.push({ line, ok: true, error: null, cells: [account, kind, amount.toFixed(2)], amount: toNumber(amount) });
+    });
+
+    const [state, replaces] = await Promise.all([
+      tx.openingBalanceState.findUnique({ where: { companyId } }),
+      tx.cashBankOpening.count({ where: { companyId } }),
+    ]);
+    return summarise(rows, lines, (l) => l.amount, replaces, state?.goLiveAt ? this.goLiveMessage(state.goLiveAt) : null);
+  }
+
+  /** Resolves file references by code, then Tally ledger name, then name. Only the customers the file names are loaded. */
+  private async loadCustomers(tx: Tx, companyId: string, refs: string[]) {
+    const keys = [...new Set(refs.map(norm).filter(Boolean))];
+    if (keys.length === 0) return () => null;
+    const matches = await tx.$queryRaw<{ id: string }[]>`
+      SELECT id FROM customers
+       WHERE "companyId" = ${companyId}
+         AND (lower(trim(regexp_replace(code, '\\s+', ' ', 'g'))) = ANY(${keys}::text[])
+           OR lower(trim(regexp_replace(name, '\\s+', ' ', 'g'))) = ANY(${keys}::text[])
+           OR lower(trim(regexp_replace("tallyName", '\\s+', ' ', 'g'))) = ANY(${keys}::text[]))`;
+    const customers = await tx.customer.findMany({
+      where: { id: { in: matches.map((m) => m.id) } },
+      select: { id: true, code: true, name: true, tallyName: true, creditDays: true },
+      orderBy: { code: 'asc' },
+      take: matches.length,
+    });
+    type Found = (typeof customers)[number];
+    const byCode = new Map<string, Found>();
+    const byTally = new Map<string, Found>();
+    const byName = new Map<string, Found>();
+    const first = (map: Map<string, Found>, key: string, c: Found) => {
+      if (!map.has(key)) map.set(key, c);
+    };
+    for (const c of customers) {
+      first(byCode, norm(c.code), c);
+      if (c.tallyName) first(byTally, norm(c.tallyName), c);
+      first(byName, norm(c.name), c);
+    }
+    return (ref: string): Found | null => {
+      const k = norm(ref);
+      return byCode.get(k) ?? byTally.get(k) ?? byName.get(k) ?? null;
+    };
+  }
+
+  /** The customer|reference pairs of the file that are already real invoices (bills not from an opening import). */
+  private async loadInvoiceRefs(tx: Tx, companyId: string, customerIds: string[], refs: string[]) {
+    const keys = [...new Set(refs.map(norm).filter(Boolean))];
+    if (customerIds.length === 0 || keys.length === 0) return new Set<string>();
+    const rows = await tx.$queryRaw<{ customerId: string; ref: string }[]>`
+      SELECT "customerId", lower(trim(regexp_replace(ref, '\\s+', ' ', 'g'))) AS ref
+        FROM customer_bills
+       WHERE "companyId" = ${companyId}
+         AND NOT opening
+         AND "customerId" = ANY(${customerIds}::text[])
+         AND lower(trim(regexp_replace(ref, '\\s+', ' ', 'g'))) = ANY(${keys}::text[])`;
+    return new Set(rows.map((r) => `${r.customerId}|${r.ref}`));
+  }
+}

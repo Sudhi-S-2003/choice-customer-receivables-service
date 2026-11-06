@@ -1,0 +1,422 @@
+import { PrismaClient, ChannelSource, CustomerChannel, CustomerPriceSource, CustomerType, Prisma, PriceLevel } from '@prisma/client';
+import { seriesPrefixFor, UNASSIGNED_GROUP } from '../src/common/constants/business.constants';
+
+const prisma = new PrismaClient();
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const daysFromNow = (days: number) => new Date(Date.now() + days * DAY_MS);
+
+// Tally Sundry Debtors sub-groups per company. One table holds both books, so FS ids carry the company.
+const owners = [
+  { id: 'own-counter', companyId: 'CTL', name: 'Billing counter', title: null, tallyGroup: 'BILLING', staffUserId: null },
+  { id: 'own-divya', companyId: 'CTL', name: 'Divya', title: null, tallyGroup: 'DIVYA', staffUserId: 'usr-divya' },
+  { id: 'own-lekha', companyId: 'CTL', name: 'Lekha', title: null, tallyGroup: 'LEKHA', staffUserId: null },
+  { id: 'own-vishnu', companyId: 'CTL', name: 'Vishnu', title: 'Sales', tallyGroup: 'VISHNU', staffUserId: null },
+  { id: 'own-fs-counter', companyId: 'FS', name: 'Billing counter', title: null, tallyGroup: 'BILLING COUNTER', staffUserId: null },
+  { id: 'own-fs-asha', companyId: 'FS', name: 'Asha', title: 'Accountant', tallyGroup: 'Accountant ASHA', staffUserId: null },
+  { id: 'own-fs-vishnu', companyId: 'FS', name: 'Vishnu', title: 'Sales', tallyGroup: 'VISHNU', staffUserId: null },
+];
+
+async function main() {
+  console.log('🌱 Starting database seed for customer-receivables-service...');
+
+  // 1. Collection owners of both books
+  for (const o of owners) {
+    await prisma.collectionOwner.upsert({ where: { id: o.id }, update: {}, create: o });
+  }
+  console.log(`✅ Seeded ${owners.length} collection owners`);
+
+  // 2. Customer master (cust-006 is the walk-in counter account, exempt from credit blocks)
+  const customers = [
+    {
+      id: 'cust-001',
+      companyId: 'CTL',
+      channel: CustomerChannel.INSTITUTIONAL,
+      ownerId: 'own-lekha',
+      code: 'CUST-001',
+      name: 'Hotel Royal Suites',
+      customerType: CustomerType.HORECA,
+      gstin: '32AABCR1234F1Z5',
+      address: 'MG Road, Statue Junction',
+      area: 'Statue',
+      pincode: '695001',
+      distanceKm: 6,
+      phone: '+91 98470 22334',
+      stateCode: '32',
+      creditLimit: 300000,
+      creditDays: 21,
+      defaultPriceLevel: PriceLevel.INSTITUTIONAL,
+      email: 'accounts@royalsuites.in',
+    },
+    {
+      id: 'cust-002',
+      companyId: 'CTL',
+      channel: CustomerChannel.INSTITUTIONAL,
+      ownerId: 'own-lekha',
+      code: 'CUST-002',
+      name: 'ABC Food Services',
+      customerType: CustomerType.HORECA,
+      gstin: '32AAJFO9812K1Z4',
+      address: 'Opp. Technopark Phase 1, Kazhakkoottam',
+      area: 'Kazhakkoottam',
+      pincode: '695582',
+      distanceKm: 18,
+      phone: '+91 98470 11223',
+      stateCode: '32',
+      creditLimit: 500000,
+      creditDays: 30,
+      defaultPriceLevel: PriceLevel.CASH_AND_CARRY,
+      email: 'accounts@abcfoods.com',
+    },
+    {
+      id: 'cust-003',
+      companyId: 'CTL',
+      channel: CustomerChannel.INSTITUTIONAL,
+      ownerId: 'own-vishnu',
+      code: 'CUST-003',
+      name: 'Fresh Mart Supermarket',
+      customerType: CustomerType.SUPERMARKET,
+      gstin: '32AAFFM4567C1Z2',
+      address: 'NH 66 Bypass, Chackai',
+      area: 'Chackai',
+      pincode: '695024',
+      distanceKm: 4,
+      phone: '+91 94470 55667',
+      stateCode: '32',
+      creditLimit: 400000,
+      creditDays: 15,
+      defaultPriceLevel: PriceLevel.RETAIL,
+      email: null,
+    },
+    {
+      id: 'cust-004',
+      companyId: 'CTL',
+      channel: CustomerChannel.RETAIL,
+      ownerId: 'own-divya',
+      code: 'CUST-004',
+      name: 'Sree Padmanabha Stores',
+      customerType: CustomerType.RETAIL,
+      gstin: null,
+      address: 'East Fort, Near Bus Stand',
+      area: 'East Fort',
+      pincode: '695023',
+      distanceKm: 3,
+      phone: '+91 90480 77889',
+      stateCode: '32',
+      creditLimit: 75000,
+      creditDays: 7,
+      defaultPriceLevel: PriceLevel.RETAIL,
+      email: null,
+    },
+    {
+      id: 'cust-005',
+      companyId: 'CTL',
+      channel: CustomerChannel.INSTITUTIONAL,
+      ownerId: 'own-divya',
+      code: 'CUST-005',
+      name: 'Malabar Caterers',
+      customerType: CustomerType.HORECA,
+      gstin: '32AAHCM7788D1Z9',
+      address: 'Pettah Junction',
+      area: 'Pettah',
+      pincode: '695024',
+      distanceKm: 5,
+      phone: '+91 97450 99001',
+      stateCode: '32',
+      creditLimit: 150000,
+      creditDays: 15,
+      defaultPriceLevel: PriceLevel.INSTITUTIONAL,
+      email: 'malabarcaterers@gmail.com',
+    },
+    {
+      id: 'cust-006',
+      companyId: 'CTL',
+      channel: CustomerChannel.RETAIL,
+      ownerId: 'own-counter',
+      code: 'CUST-006',
+      name: 'Cash Sales - Walk-in Counter',
+      customerType: CustomerType.WALKIN,
+      gstin: null,
+      address: 'Choice Trade Links, Chackai',
+      area: 'Chackai',
+      pincode: '695024',
+      distanceKm: 0,
+      phone: '+91 471 2500000',
+      stateCode: '32',
+      creditLimit: 0,
+      creditDays: 0,
+      defaultPriceLevel: PriceLevel.MRP,
+      email: null,
+    },
+    {
+      id: 'cust-007',
+      companyId: 'CTL',
+      channel: CustomerChannel.LULU,
+      ownerId: 'own-vishnu',
+      code: 'CUST-007',
+      name: 'Lulu Hypermarket (Kottiyam)',
+      customerType: CustomerType.SUPERMARKET,
+      gstin: '32AACCL2341M1Z1',
+      address: 'Lulu Mall Road, Kottiyam',
+      area: 'Kottiyam',
+      pincode: '691571',
+      distanceKm: 52,
+      phone: '+91 94470 33221',
+      stateCode: '32',
+      creditLimit: 800000,
+      creditDays: 30,
+      defaultPriceLevel: PriceLevel.INSTITUTIONAL,
+      email: 'accounts@luluhypermarket.demo',
+    },
+    // The sister company as a ledger in this book: not a Sundry Debtor, so it has no collection owner
+    {
+      id: 'cust-sister-fs',
+      companyId: 'CTL',
+      channel: CustomerChannel.INSTITUTIONAL,
+      ownerId: null,
+      sisterCompany: 'FS',
+      code: 'SIS-FS',
+      name: 'Food Solutions (sister company)',
+      customerType: CustomerType.HORECA,
+      gstin: '32AAJFF1122K1ZT',
+      address: 'Pettah Industrial Estate, Pettah',
+      area: 'Sister company',
+      pincode: '695024',
+      distanceKm: 4,
+      phone: '0471 247 0100',
+      stateCode: '32',
+      creditLimit: 1000000,
+      creditDays: 30,
+      defaultPriceLevel: PriceLevel.CASH_AND_CARRY,
+      email: null,
+    },
+    // Food Solutions book
+    {
+      id: 'cust-101',
+      companyId: 'FS',
+      channel: CustomerChannel.INSTITUTIONAL,
+      ownerId: 'own-fs-asha',
+      code: 'FSC-101',
+      name: 'Hotel Kovalam Sands',
+      customerType: CustomerType.HORECA,
+      gstin: '32AAHFK5101M1ZJ',
+      address: 'Beach Road, Kovalam',
+      area: 'Kovalam',
+      pincode: '695527',
+      distanceKm: 16,
+      phone: '9895101101',
+      stateCode: '32',
+      creditLimit: 250000,
+      creditDays: 21,
+      defaultPriceLevel: PriceLevel.CASH_AND_CARRY,
+      email: 'stores@kovalamsands.demo',
+    },
+    {
+      id: 'cust-102',
+      companyId: 'FS',
+      channel: CustomerChannel.INSTITUTIONAL,
+      ownerId: null,
+      code: 'FSC-102',
+      name: 'Pettah Bake House',
+      customerType: CustomerType.HORECA,
+      gstin: '32AAJFP5102M1ZB',
+      address: 'Pettah Junction, Pettah',
+      area: 'Pettah',
+      pincode: '695024',
+      distanceKm: 2,
+      phone: '9895102102',
+      stateCode: '32',
+      creditLimit: 150000,
+      creditDays: 15,
+      defaultPriceLevel: PriceLevel.CASH_AND_CARRY,
+      email: 'orders@pettahbakehouse.demo',
+    },
+    {
+      id: 'cust-103',
+      companyId: 'FS',
+      channel: CustomerChannel.RETAIL,
+      ownerId: null,
+      code: 'FSC-103',
+      name: 'Ammu Stores',
+      customerType: CustomerType.RETAIL,
+      gstin: null,
+      address: 'Chalai Bazaar, Chalai',
+      area: 'Chalai',
+      pincode: '695036',
+      distanceKm: 3,
+      phone: '9895103103',
+      stateCode: '32',
+      creditLimit: 30000,
+      creditDays: 7,
+      defaultPriceLevel: PriceLevel.CASH_AND_CARRY,
+      email: null,
+    },
+    {
+      id: 'cust-104',
+      companyId: 'FS',
+      channel: CustomerChannel.RETAIL,
+      ownerId: 'own-fs-counter',
+      code: 'FSC-104',
+      name: 'Cash Sales - FS Counter',
+      customerType: CustomerType.WALKIN,
+      gstin: null,
+      address: 'Retail Billing Counter, Pettah',
+      area: 'Local',
+      pincode: '695024',
+      distanceKm: 1,
+      phone: '9000000001',
+      stateCode: '32',
+      creditLimit: 0,
+      creditDays: 0,
+      defaultPriceLevel: PriceLevel.CASH_AND_CARRY,
+      email: null,
+    },
+    {
+      id: 'cust-105',
+      companyId: 'FS',
+      channel: CustomerChannel.INSTITUTIONAL,
+      ownerId: 'own-fs-vishnu',
+      code: 'FSC-105',
+      name: 'Technocity Food Court',
+      customerType: CustomerType.HORECA,
+      gstin: '32AAKFT5105M1Z3',
+      address: 'Technocity, Pallippuram',
+      area: 'Pallippuram',
+      pincode: '695316',
+      distanceKm: 21,
+      phone: '9895105105',
+      stateCode: '32',
+      creditLimit: 400000,
+      creditDays: 30,
+      defaultPriceLevel: PriceLevel.CASH_AND_CARRY,
+      email: 'accounts@technocityfoodcourt.demo',
+    },
+    {
+      id: 'cust-sister-ctl',
+      companyId: 'FS',
+      channel: CustomerChannel.INSTITUTIONAL,
+      ownerId: null,
+      sisterCompany: 'CTL',
+      code: 'SIS-CTL',
+      name: 'Choice Trade Links (sister company)',
+      customerType: CustomerType.HORECA,
+      gstin: '32AAAPX****F1Z3',
+      address: 'Chackai Bypass Road, Chackai',
+      area: 'Sister company',
+      pincode: '695024',
+      distanceKm: 4,
+      phone: '0471-2474799',
+      stateCode: '32',
+      creditLimit: 1000000,
+      creditDays: 30,
+      defaultPriceLevel: PriceLevel.CASH_AND_CARRY,
+      email: null,
+    },
+  ];
+
+  for (const c of customers) {
+    const sisterCompany = 'sisterCompany' in c ? (c.sisterCompany as string) : null;
+    const owner = owners.find((o) => o.id === c.ownerId);
+    const a2Fields = {
+      companyId: c.companyId,
+      channel: c.channel,
+      channelSource: c.channel === CustomerChannel.INSTITUTIONAL ? ChannelSource.DEFAULT : ChannelSource.GROUP,
+      seriesPrefix: seriesPrefixFor(c.companyId, c.channel),
+      ownerId: c.ownerId,
+      sisterCompany,
+      tallyGroup: sisterCompany ? null : owner?.tallyGroup ?? UNASSIGNED_GROUP,
+    };
+    await prisma.customer.upsert({
+      where: { id: c.id },
+      update: a2Fields,
+      create: { ...c, ...a2Fields, currentOutstanding: new Prisma.Decimal(0) },
+    });
+  }
+  console.log(`✅ Seeded ${customers.length} customers`);
+
+  // 3. Open bill-wise ledger items
+  const bills = [
+    // ABC Food Services: WARN (98% utilised, oldest bill 8 days overdue — within grace)
+    { id: 'bill-0101', customerId: 'cust-002', ref: 'CW-05388/26-27', billDate: daysFromNow(-38), dueDate: daysFromNow(-8), amount: 140000, orderId: 'ord-hist-089' },
+    { id: 'bill-0102', customerId: 'cust-002', ref: 'CW-05510/26-27', billDate: daysFromNow(-20), dueDate: daysFromNow(10), amount: 210000, orderId: 'ord-hist-114' },
+    { id: 'bill-0103', customerId: 'cust-002', ref: 'CW-05620/26-27', billDate: daysFromNow(-1), dueDate: daysFromNow(29), amount: 142000, orderId: 'ord-hist-140' },
+    // Hotel Royal Suites: GOOD
+    { id: 'bill-0104', customerId: 'cust-001', ref: 'CW-05601/26-27', billDate: daysFromNow(-5), dueDate: daysFromNow(16), amount: 48500, orderId: 'ord-hist-131' },
+    // Malabar Caterers: BLOCK (bill 22 days overdue — past 10-day grace)
+    { id: 'bill-0105', customerId: 'cust-005', ref: 'CW-05250/26-27', billDate: daysFromNow(-37), dueDate: daysFromNow(-22), amount: 62000, orderId: 'ord-hist-051' },
+    { id: 'bill-0106', customerId: 'cust-005', ref: 'CW-05580/26-27', billDate: daysFromNow(-9), dueDate: daysFromNow(6), amount: 31000, orderId: 'ord-hist-126' },
+    // Fresh Mart: GOOD
+    { id: 'bill-0107', customerId: 'cust-003', ref: 'CW-05633/26-27', billDate: daysFromNow(-3), dueDate: daysFromNow(12), amount: 96400, orderId: 'ord-hist-145' },
+    // Food Solutions on CTL's book: the sister invoice seeded in order-sales-service
+    { id: 'bill-0108', customerId: 'cust-sister-fs', ref: 'CW-05696/26-27', billDate: daysFromNow(-4), dueDate: daysFromNow(26), amount: 3255, orderId: 'ord-2026-0007' },
+    // Food Solutions book
+    { id: 'bill-0201', customerId: 'cust-101', ref: 'FW-01188/26-27', billDate: daysFromNow(-6), dueDate: daysFromNow(15), amount: 28500, orderId: null },
+    { id: 'bill-0202', customerId: 'cust-101', ref: 'FW-01154/26-27', billDate: daysFromNow(-19), dueDate: daysFromNow(2), amount: 36000, orderId: null },
+    { id: 'bill-0203', customerId: 'cust-102', ref: 'FW-01192/26-27', billDate: daysFromNow(-4), dueDate: daysFromNow(11), amount: 38200, orderId: null },
+    { id: 'bill-0204', customerId: 'cust-103', ref: 'FR-00796/26-27', billDate: daysFromNow(-3), dueDate: daysFromNow(4), amount: 4120, orderId: null },
+  ];
+
+  for (const b of bills) {
+    const companyId = customers.find((c) => c.id === b.customerId)!.companyId;
+    const existing = await prisma.customerBill.findUnique({ where: { id: b.id } });
+    if (existing) {
+      // Older seeds numbered CTL's bills on the FS series
+      await prisma.customerBill.update({ where: { id: b.id }, data: { ref: b.ref, companyId, opening: b.orderId === null } });
+      continue;
+    }
+
+    const amount = new Prisma.Decimal(b.amount);
+    await prisma.$transaction([
+      // A bill with no order was carried from Tally: an opening entry, which a re-import replaces
+      prisma.customerBill.create({ data: { ...b, companyId, amount, pending: amount, opening: b.orderId === null } }),
+      prisma.customer.update({
+        where: { id: b.customerId },
+        data: { currentOutstanding: { increment: amount } },
+      }),
+    ]);
+  }
+  console.log(`✅ Seeded ${bills.length} open customer bills`);
+
+  // 4. Demo customer prices, on pairs the seeded orders do not bill. Items live in inventory-godown-service.
+  // A re-seed leaves a price alone, so an edit made since survives.
+  const customerPrices: [string, string, string, number][] = [
+    ['CTL', 'cust-002', 'item-cuismayo', 122],
+    ['CTL', 'cust-003', 'item-milkuht', 250],
+    ['CTL', 'cust-007', 'item-2mwhite', 248],
+    ['FS', 'cust-101', 'item-milkuht', 252],
+  ];
+  for (const [companyId, customerId, itemId, unitPrice] of customerPrices) {
+    const id = `cpr-${customerId}-${itemId}`;
+    await prisma.customerPrice.upsert({
+      where: { id },
+      update: {},
+      create: {
+        id,
+        companyId,
+        customerId,
+        itemId,
+        unitPrice: new Prisma.Decimal(unitPrice),
+        source: CustomerPriceSource.SEED,
+        updatedAt: daysFromNow(-30),
+      },
+    });
+  }
+  console.log(`✅ Seeded ${customerPrices.length} customer prices`);
+
+  console.log('🎉 customer-receivables-service seed completed successfully!');
+}
+
+// Demo data. A real deployment never loads it: the test server opts in by name
+if (process.env.NODE_ENV === 'production' && process.env.ALLOW_DEMO_SEED !== 'true') {
+  console.error('Refused: this seed loads demo data and NODE_ENV=production. Set ALLOW_DEMO_SEED=true only on a test server.');
+  process.exit(1);
+}
+
+main()
+  .catch((e) => {
+    console.error('❌ Seed failed:', e);
+    process.exit(1);
+  })
+  .finally(async () => {
+    await prisma.$disconnect();
+  });

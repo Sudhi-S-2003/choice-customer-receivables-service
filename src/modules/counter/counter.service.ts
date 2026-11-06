@@ -1,0 +1,838 @@
+import {
+  Injectable,
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+  UnprocessableEntityException,
+  Logger,
+} from '@nestjs/common';
+import { CashHandover, Prisma, TenderMode } from '@prisma/client';
+import { PrismaService } from '../../infrastructure/database/prisma.service';
+import { OutboxService } from '../../infrastructure/messaging/outbox.service';
+import { CrewTrip, LogisticsReaderService } from '../../infrastructure/readers/logistics-reader.service';
+import { OrderReaderService } from '../../infrastructure/readers/order-reader.service';
+import { ProcurementReaderService } from '../../infrastructure/readers/procurement-reader.service';
+import { StaffReaderService } from '../../infrastructure/readers/staff-reader.service';
+import {
+  OpenCounterDto,
+  DriverHandoverDto,
+  CollectorHandoverDto,
+  CloseCounterDto,
+  DenominationMap,
+} from './dto/counter.dto';
+import {
+  CASH_CUSTODY,
+  COUNTER_RULES,
+  CUSTOMER_AUDIT_ACTIONS,
+  ERROR_CODES,
+  HANDOVER_SOURCE,
+  KAFKA_EVENTS,
+  KAFKA_TOPICS,
+  RECEIPT_CONTEXT,
+} from '../../common/constants/business.constants';
+import { PERMISSIONS } from '../../common/constants/permissions.constant';
+import { RequestUser } from '../../common/decorators/current-user.decorator';
+import { dec, formatInr, sumDenominations, toNumber, ZERO } from '../../common/utils/money.util';
+import { businessDate, businessDayRange, toDbDate } from '../../common/utils/date.util';
+import { ComplianceSettingsReaderService } from '../../infrastructure/readers/compliance-settings-reader.service';
+
+const COUNTER_ID = COUNTER_RULES.DEFAULT_COUNTER_ID;
+const HISTORY_DAYS = 14;
+const TRIP_CLOSED = 'TRIP_CLOSED';
+const OUT_FOR_DELIVERY = 'OUT_FOR_DELIVERY';
+
+interface DayTotals {
+  salesCash: Prisma.Decimal;
+  collectionsCash: Prisma.Decimal;
+  driverCash: Prisma.Decimal;
+}
+
+export interface TripCheque {
+  receiptId: string;
+  receiptNo: string;
+  orderId: string | null;
+  number: string;
+  bankName: string;
+  chequeDate: string;
+  amount: number;
+  photoUrl: string;
+}
+
+const nonZero = (d: DenominationMap) => Object.fromEntries(Object.entries(d).filter(([, n]) => n > 0));
+const shortName = (name: string | undefined, fallback: string) => name?.split(' (')[0] ?? fallback;
+
+/** "20 × ₹100, 20 × ₹50": largest note first. */
+const denominationText = (d: DenominationMap) =>
+  Object.entries(d)
+    .filter(([, n]) => n > 0)
+    .sort(([a], [b]) => Number(b) - Number(a))
+    .map(([note, n]) => `${n} × ₹${note}`)
+    .join(', ');
+
+/**
+ * Counter closing and driver cash (blueprint Module H), one counter day per company. The change float is kept out of the
+ * books: Expected = counter cash sales + old-bill collection cash + driver cash billing received − cash expenses;
+ * Handed to MD = counted cash. A trip's collector, billing by default, receives the driver's cash; a named collector
+ * holds it until billing confirms receipt, and only then does it count. Cheques travel with the cash but are never cash.
+ */
+@Injectable()
+export class CounterService {
+  private readonly logger = new Logger(CounterService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly outbox: OutboxService,
+    private readonly settings: ComplianceSettingsReaderService,
+    private readonly logistics: LogisticsReaderService,
+    private readonly orders: OrderReaderService,
+    private readonly procurement: ProcurementReaderService,
+    private readonly staff: StaffReaderService,
+  ) {}
+
+  async getDay(companyId: string, date?: string) {
+    const day = date ?? businessDate();
+    const dbDate = toDbDate(day);
+    const key = { companyId_date_counterId: { companyId, date: dbDate, counterId: COUNTER_ID } };
+    const { start, end } = businessDayRange(day);
+
+    const [opening, closing, totals, supplierLines, receipts, handovers, fromCollectors, history, withDrivers] = await Promise.all([
+      this.prisma.counterOpening.findUnique({ where: key }),
+      this.prisma.counterClosing.findUnique({ where: key }),
+      this.computeDayTotals(companyId, day),
+      this.supplierCashLines(companyId, day),
+      this.prisma.receipt.findMany({
+        where: { companyId, context: { not: RECEIPT_CONTEXT.DELIVERY }, cashAmount: { gt: 0 }, createdAt: { gte: start, lt: end } },
+        include: { customer: { select: { id: true, name: true } } },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      }),
+      this.prisma.cashHandover.findMany({
+        where: { companyId, sourceType: HANDOVER_SOURCE.DRIVER_TRIP, billingAt: { gte: start, lt: end } },
+        orderBy: [{ billingAt: 'asc' }, { id: 'asc' }],
+      }),
+      this.prisma.cashHandover.findMany({
+        where: { companyId, sourceType: HANDOVER_SOURCE.DRIVER_TRIP, collectorId: { not: null }, billingAt: null },
+        orderBy: [{ receivedAt: 'asc' }, { id: 'asc' }],
+      }),
+      this.prisma.counterClosing.findMany({
+        where: { companyId },
+        orderBy: [{ date: 'desc' }, { id: 'asc' }],
+        take: HISTORY_DAYS,
+      }),
+      this.tripsWithDriverCash(companyId),
+    ]);
+    // The float this day was opened with; before opening, the float that opening has to count
+    const changeFloat = opening ? opening.changeFloat : (await this.settings.getSettings(companyId)).changeFloat;
+
+    const supplierCash = supplierLines.reduce((acc, e) => acc.plus(dec(e.amount)), ZERO);
+    // Cash expenses are declared at closing time; supplier payments are known all day
+    const expensesCash = closing ? this.sumExpenses(closing.expenses) : supplierCash;
+    const expectedCash = totals.salesCash.plus(totals.collectionsCash).plus(totals.driverCash).minus(expensesCash);
+
+    const orderRefs = await this.orders.ordersOf(receipts.map((r) => r.orderId ?? ''));
+    const handoverRows = [...handovers, ...fromCollectors];
+    const handoverTrips = await this.tripViews(companyId, handoverRows.map((h) => h.tripId!));
+    const views = await this.tripViews(companyId, withDrivers.map((t) => t.id));
+    const viewOf = (t: CrewTrip) => views.get(t.id)!;
+    const names = await this.staff.namesOf(handoverRows.flatMap((h) => [h.driverId ?? '', h.collectorId ?? '', h.receivedBy, h.billingReceivedBy ?? '']));
+
+    return {
+      date: day,
+      counterId: COUNTER_ID,
+      isOpen: !!opening && !closing,
+      changeFloat: toNumber(changeFloat),
+      opening: opening
+        ? {
+            id: opening.id,
+            date: day,
+            counterId: opening.counterId,
+            changeFloat: toNumber(opening.changeFloat),
+            denominations: opening.denominations,
+            openedBy: opening.openedBy,
+            openedAt: opening.openedAt.toISOString(),
+          }
+        : null,
+      cashSales: toNumber(totals.salesCash),
+      cashCollections: toNumber(totals.collectionsCash),
+      driverCash: toNumber(totals.driverCash),
+      supplierPayments: supplierLines,
+      supplierCash: toNumber(supplierCash),
+      expensesCash: toNumber(expensesCash),
+      expectedCash: toNumber(expectedCash),
+      receipts: receipts.map((r) => ({
+        id: r.id,
+        receiptNo: r.receiptNo,
+        context: r.context,
+        total: toNumber(r.total),
+        change: toNumber(r.change),
+        cash: toNumber(r.cashAmount),
+        customerId: r.customerId,
+        customer: r.customer,
+        orderId: r.orderId,
+        invoiceNo: r.orderId ? orderRefs.get(r.orderId)?.invoiceNo ?? null : null,
+        createdBy: r.createdBy,
+        createdAt: r.createdAt.toISOString(),
+      })),
+      handovers: handovers.map((h) => this.handoverView(h, handoverTrips, names)),
+      // Closed trips collected by the counter itself: billing receives the driver's cash (and cheques) now
+      pendingHandovers: withDrivers.filter((t) => t.status === TRIP_CLOSED && !t.collectorId).map(viewOf),
+      // Closed trips whose named collector has not received the driver's cash yet (for information)
+      awaitingCollector: withDrivers.filter((t) => t.status === TRIP_CLOSED && t.collectorId).map(viewOf),
+      // Trips still on the road with cash already collected
+      onRoad: withDrivers.filter((t) => t.status === OUT_FOR_DELIVERY).map(viewOf),
+      // Cash a collector received from a driver and still holds: billing confirms receipt from them
+      fromCollectors: fromCollectors.map((h) => this.handoverView(h, handoverTrips, names)),
+      closed: !!closing,
+      closing: closing ? this.closingView(closing, day) : null,
+      history: history.map((c) => this.closingView(c, c.date.toISOString().slice(0, 10))),
+    };
+  }
+
+  /** Billing counts the change float by denomination; it must total the float exactly. */
+  async openCounter(companyId: string, user: RequestUser, dto: OpenCounterDto) {
+    this.assertBilling(user, 'Only billing opens the counter.');
+    const today = businessDate();
+    const day = dto.date ?? today;
+    if (day > today) {
+      throw new BadRequestException({ error: ERROR_CODES.FUTURE_DATE, message: 'Cannot open a day that has not happened yet.' });
+    }
+    const dbDate = toDbDate(day);
+    const key = { companyId_date_counterId: { companyId, date: dbDate, counterId: COUNTER_ID } };
+
+    const [existing, closed] = await Promise.all([
+      this.prisma.counterOpening.findUnique({ where: key }),
+      this.prisma.counterClosing.findUnique({ where: key, select: { id: true } }),
+    ]);
+    if (existing) {
+      throw new ConflictException({ error: ERROR_CODES.COUNTER_ALREADY_OPEN, message: `The counter for ${day} is already open.` });
+    }
+    if (closed) {
+      throw new ConflictException({ error: ERROR_CODES.COUNTER_ALREADY_CLOSED, message: `The counter for ${day} is already closed.` });
+    }
+    this.assertValidDenominations(dto.denominations);
+
+    // A change takes effect from the next opening: the day keeps the float it was opened with
+    const { changeFloat: float } = await this.settings.getSettings(companyId);
+    const counted = sumDenominations(dto.denominations);
+    if (!counted.equals(float)) {
+      throw new BadRequestException({
+        error: ERROR_CODES.COUNTER_FLOAT_MISMATCH,
+        message: `The float count is ${formatInr(counted)}; the change float is ${formatInr(float)}. Recount before opening.`,
+        details: { countedFloat: toNumber(counted), requiredFloat: toNumber(float) },
+      });
+    }
+
+    const denominations = nonZero(dto.denominations);
+    try {
+      const opening = await this.prisma.$transaction(async (tx) => {
+        const row = await tx.counterOpening.create({
+          data: { companyId, date: dbDate, counterId: COUNTER_ID, changeFloat: float, denominations, openedBy: user.id },
+        });
+        await this.audit(tx, companyId, user, CUSTOMER_AUDIT_ACTIONS.COUNTER_OPENED, `${day}: change float ${formatInr(float)} counted (${denominationText(denominations)}); kept out of the books`, {
+          openingId: row.id,
+          closingDate: day,
+          opening: true,
+          amount: toNumber(float),
+        });
+        return row;
+      });
+
+      return {
+        id: opening.id,
+        date: day,
+        counterId: opening.counterId,
+        changeFloat: toNumber(opening.changeFloat),
+        denominations: opening.denominations,
+        openedBy: opening.openedBy,
+        openedAt: opening.openedAt.toISOString(),
+      };
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        throw new ConflictException({ error: ERROR_CODES.COUNTER_ALREADY_OPEN, message: `The counter for ${day} is already open.` });
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Step 1: the trip's collector receives the driver's cash (and checks the cheques) after the trip closes. For the
+   * billing counter this is also billing's receipt, one step; a named collector holds it until billing receives it.
+   */
+  async receiveDriverHandover(companyId: string, user: RequestUser, dto: DriverHandoverDto) {
+    const trip = (await this.logistics.tripsOf(companyId, [dto.tripId])).get(dto.tripId);
+    if (!trip) {
+      throw new NotFoundException({ error: ERROR_CODES.TRIP_NOT_FOUND, message: `Trip ${dto.tripId} does not exist` });
+    }
+    const names = await this.staff.namesOf([trip.driverId, trip.collectorId ?? '', user.id]);
+    const counter = !trip.collectorId;
+    if (trip.collectorId) {
+      if (trip.collectorId !== user.id) {
+        throw new ForbiddenException({
+          error: ERROR_CODES.NOT_THE_COLLECTOR,
+          message: `${trip.tripNumber}'s cash goes to ${shortName(names.get(trip.collectorId), trip.collectorId)}, the collector billing chose for this trip.`,
+        });
+      }
+    } else {
+      this.assertBilling(user, `${trip.tripNumber}'s cash comes to the billing counter.`);
+    }
+    if (trip.status !== TRIP_CLOSED) {
+      throw new ConflictException({ error: ERROR_CODES.TRIP_OPEN, message: `${trip.tripNumber} is still on the road; close the trip first.` });
+    }
+    const already = await this.prisma.cashHandover.findUnique({ where: { tripId: trip.id }, select: { id: true } });
+    if (already) {
+      throw new ConflictException({ error: ERROR_CODES.ALREADY_HANDED_OVER, message: `Cash for ${trip.tripNumber} was already received.` });
+    }
+    if (counter) await this.assertNotClosedToday(companyId);
+
+    const { cash: expected, cheques } = await this.tripTakings(companyId, trip.id);
+    if (expected.lte(0) && cheques.length === 0) {
+      throw new BadRequestException({ error: ERROR_CODES.NO_CASH, message: `No cash or cheques were collected on ${trip.tripNumber}.` });
+    }
+    const amount = dec(dto.amount);
+    const diff = amount.minus(expected);
+    const note = dto.note?.trim() || null;
+    if (!diff.isZero() && !note) {
+      throw new BadRequestException({
+        error: ERROR_CODES.NOTE_REQUIRED,
+        message: `${formatInr(amount)} differs from the ${formatInr(expected)} collected; add a note explaining the difference.`,
+      });
+    }
+
+    const now = new Date();
+    const driver = shortName(names.get(trip.driverId), trip.driverId);
+    const me = shortName(names.get(user.id), user.id);
+    const chequeText = cheques.length ? `; ${cheques.length} cheque(s) ${cheques.map((c) => `${c.number} ${formatInr(c.amount)}`).join(', ')} checked (not cash)` : '';
+    const detail = `${driver} handed over ${formatInr(amount)} for ${trip.tripNumber}${counter ? '' : ` to ${me} (collector), who holds it until billing receives it`}${
+      !diff.isZero() ? ` — ${diff.lt(0) ? 'short' : 'excess'} ${formatInr(diff.abs())}: ${note}` : ''
+    }${chequeText}`;
+
+    try {
+      const handover = await this.prisma.$transaction(async (tx) => {
+        const row = await tx.cashHandover.create({
+          data: {
+            companyId,
+            sourceType: HANDOVER_SOURCE.DRIVER_TRIP,
+            tripId: trip.id,
+            tripNumber: trip.tripNumber,
+            driverId: trip.driverId,
+            collectorId: trip.collectorId,
+            expected,
+            amount,
+            note,
+            receivedBy: user.id,
+            receivedAt: now,
+            billingAmount: counter ? amount : null,
+            billingNote: counter ? note : null,
+            billingReceivedBy: counter ? user.id : null,
+            billingAt: counter ? now : null,
+          },
+        });
+        await tx.receipt.updateMany({
+          where: { companyId, tripId: trip.id, context: RECEIPT_CONTEXT.DELIVERY, cashCustody: CASH_CUSTODY.HELD },
+          data: { cashCustody: CASH_CUSTODY.HANDED_OVER, handoverId: row.id },
+        });
+        await this.audit(tx, companyId, user, CUSTOMER_AUDIT_ACTIONS.CASH_HANDOVER, detail, {
+          tripId: trip.id,
+          collectorId: trip.collectorId,
+          amount: toNumber(amount),
+        });
+        return row;
+      });
+      return this.handoverRow(handover);
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        throw new ConflictException({ error: ERROR_CODES.ALREADY_HANDED_OVER, message: `Cash for ${trip.tripNumber} was already received.` });
+      }
+      throw err;
+    }
+  }
+
+  /** Step 2: billing confirms the cash a trip's collector hands over. Extra: a field collector's old-bill cash, by receipts. */
+  async receiveCollectorHandover(companyId: string, user: RequestUser, dto: CollectorHandoverDto) {
+    this.assertBilling(user, 'Only billing receives cash from a collector.');
+    return dto.tripId ? this.receiveFromTripCollector(companyId, user, dto.tripId, dto) : this.receiveFromFieldCollector(companyId, user, dto);
+  }
+
+  private async receiveFromTripCollector(companyId: string, user: RequestUser, tripId: string, dto: CollectorHandoverDto) {
+    const h = await this.prisma.cashHandover.findFirst({ where: { tripId, companyId } });
+    if (!h) {
+      throw new NotFoundException({ error: ERROR_CODES.TRIP_NOT_FOUND, message: `Collector cash for trip ${tripId} does not exist` });
+    }
+    const trip = h.tripNumber ?? tripId;
+    if (!h.collectorId) {
+      throw new ConflictException({ error: ERROR_CODES.NO_COLLECTOR, message: `${trip}'s cash was received at the counter directly.` });
+    }
+    const names = await this.staff.namesOf([h.collectorId, h.driverId ?? '']);
+    const collector = shortName(names.get(h.collectorId), h.collectorId);
+    if (h.billingAt) {
+      throw new ConflictException({ error: ERROR_CODES.ALREADY_HANDED_OVER, message: `Billing already received ${trip}'s cash from ${collector}.` });
+    }
+    await this.assertNotClosedToday(companyId);
+
+    const amount = dec(dto.amount);
+    const diff = amount.minus(h.amount);
+    const note = dto.note?.trim() || null;
+    if (!diff.isZero() && !note) {
+      throw new BadRequestException({
+        error: ERROR_CODES.NOTE_REQUIRED,
+        message: `${formatInr(amount)} differs from the ${formatInr(h.amount)} ${collector} received from the driver; add a note explaining the difference.`,
+      });
+    }
+    const { cheques } = await this.tripTakings(companyId, tripId);
+    const driver = shortName(names.get(h.driverId ?? ''), h.driverId ?? 'the driver');
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const res = await tx.cashHandover.updateMany({
+        where: { id: h.id, billingAt: null },
+        data: { billingAmount: amount, billingNote: note, billingReceivedBy: user.id, billingAt: new Date() },
+      });
+      if (res.count !== 1) {
+        throw new ConflictException({ error: ERROR_CODES.ALREADY_HANDED_OVER, message: `Billing already received ${trip}'s cash from ${collector}.` });
+      }
+      await this.audit(
+        tx,
+        companyId,
+        user,
+        CUSTOMER_AUDIT_ACTIONS.COLLECTOR_CASH_RECEIVED,
+        `${collector} handed ${formatInr(amount)} to billing for ${trip} (collected from ${driver})${
+          !diff.isZero() ? ` — ${diff.lt(0) ? 'short' : 'excess'} ${formatInr(diff.abs())}: ${note}` : ''
+        }${cheques.length ? `; ${cheques.length} cheque(s) passed on` : ''}`,
+        { tripId, collectorId: h.collectorId, amount: toNumber(amount) },
+      );
+      return tx.cashHandover.findUniqueOrThrow({ where: { id: h.id } });
+    });
+    return this.handoverRow(updated);
+  }
+
+  private async receiveFromFieldCollector(companyId: string, user: RequestUser, dto: CollectorHandoverDto) {
+    const collectorId = dto.collectorId!;
+    const receiptIds = dto.receiptIds ?? [];
+    const amount = dec(dto.amount);
+    const note = dto.note?.trim() || null;
+    return this.prisma.$transaction(async (tx) => {
+      const receipts = await tx.receipt.findMany({
+        where: { id: { in: receiptIds }, companyId, createdBy: collectorId, cashCustody: CASH_CUSTODY.HELD },
+        select: { id: true, cashAmount: true },
+      });
+      if (receipts.length !== receiptIds.length) {
+        const valid = new Set(receipts.map((r) => r.id));
+        throw new UnprocessableEntityException({
+          error: ERROR_CODES.INVALID_HANDOVER_RECEIPTS,
+          message: 'Some receipts are not held by this collector or were already handed over',
+          details: { invalidReceiptIds: receiptIds.filter((id) => !valid.has(id)) },
+        });
+      }
+      const expected = receipts.reduce((acc, r) => acc.plus(r.cashAmount), ZERO);
+      const now = new Date();
+      const handover = await tx.cashHandover.create({
+        data: {
+          companyId,
+          sourceType: HANDOVER_SOURCE.FIELD_COLLECTOR,
+          collectorId,
+          expected,
+          amount,
+          receiptIds,
+          note,
+          receivedBy: user.id,
+          receivedAt: now,
+          billingAmount: amount,
+          billingNote: note,
+          billingReceivedBy: user.id,
+          billingAt: now,
+        },
+      });
+
+      // Guarded on custody so a concurrent handover of the same receipts cannot double-count
+      const updated = await tx.receipt.updateMany({
+        where: { id: { in: receiptIds }, cashCustody: CASH_CUSTODY.HELD },
+        data: { cashCustody: CASH_CUSTODY.HANDED_OVER, handoverId: handover.id },
+      });
+      if (updated.count !== receiptIds.length) {
+        throw new ConflictException({
+          error: ERROR_CODES.INVALID_HANDOVER_RECEIPTS,
+          message: 'Receipts were handed over concurrently; retry the handover',
+        });
+      }
+      await this.audit(tx, companyId, user, CUSTOMER_AUDIT_ACTIONS.COLLECTOR_CASH_RECEIVED, `Field collections of ${formatInr(amount)} handed to billing (${receiptIds.length} receipt(s))${note ? `: ${note}` : ''}`, {
+        collectorId,
+        amount: toNumber(amount),
+      });
+      return this.handoverRow(handover);
+    });
+  }
+
+  /** A person's own screen: drivers' cash to receive, trips on the road, cash they hold for billing, and what they hold themselves. */
+  async getMyCash(companyId: string, userId: string) {
+    const where: Prisma.ReceiptWhereInput = {
+      companyId,
+      createdBy: userId,
+      cashCustody: CASH_CUSTODY.HELD,
+      cashAmount: { gt: 0 },
+    };
+
+    const [summary, receipts, holding, withDrivers, trips] = await Promise.all([
+      this.prisma.receipt.aggregate({ where, _sum: { cashAmount: true }, _count: { _all: true } }),
+      this.prisma.receipt.findMany({ where, select: { id: true }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], take: 100 }),
+      this.prisma.cashHandover.findMany({
+        where: { companyId, sourceType: HANDOVER_SOURCE.DRIVER_TRIP, collectorId: userId, billingAt: null },
+        orderBy: [{ receivedAt: 'asc' }, { id: 'asc' }],
+      }),
+      this.tripsWithDriverCash(companyId),
+      this.logistics.countCollectorTrips(companyId, userId),
+    ]);
+    const mine = withDrivers.filter((t) => t.collectorId === userId);
+    const views = await this.tripViews(companyId, [...mine.map((t) => t.id), ...holding.map((h) => h.tripId!)]);
+    const names = await this.staff.namesOf(holding.flatMap((h) => [h.driverId ?? '', h.collectorId ?? '']));
+
+    return {
+      userId,
+      toReceive: mine.filter((t) => t.status === TRIP_CLOSED).map((t) => views.get(t.id)),
+      onRoad: mine.filter((t) => t.status === OUT_FOR_DELIVERY).map((t) => views.get(t.id)),
+      holding: holding.map((h) => this.handoverView(h, views, names)),
+      trips,
+      unhandedAmount: toNumber(summary._sum.cashAmount),
+      receiptCount: summary._count._all,
+      receipts: receipts.map((r) => r.id),
+    };
+  }
+
+  /**
+   * One closing per business day, after the opening float count. The clerk sets the float aside by denomination and
+   * counts the rest as collected cash; a variance needs an explanation. All the collected cash goes to the MD.
+   */
+  async closeCounter(companyId: string, user: RequestUser, dto: CloseCounterDto) {
+    this.assertBilling(user, 'Only billing closes the counter.');
+    const today = businessDate();
+    const day = dto.date ?? today;
+    if (day > today) {
+      throw new BadRequestException({ error: ERROR_CODES.FUTURE_DATE, message: 'Cannot close a day that has not happened yet.' });
+    }
+    const key = { companyId_date_counterId: { companyId, date: toDbDate(day), counterId: COUNTER_ID } };
+    const already = await this.prisma.counterClosing.findUnique({ where: key, select: { id: true } });
+    if (already) {
+      throw new ConflictException({ error: ERROR_CODES.COUNTER_ALREADY_CLOSED, message: `The counter for ${day} is already closed.` });
+    }
+    this.assertValidDenominations(dto.denominations);
+    this.assertValidDenominations(dto.floatDenominations);
+
+    const opening = await this.prisma.counterOpening.findUnique({ where: key });
+    if (!opening) {
+      const { changeFloat } = await this.settings.getSettings(companyId);
+      throw new ConflictException({
+        error: ERROR_CODES.COUNTER_NOT_OPEN,
+        message: `Count the ${formatInr(changeFloat)} change float to open the counter for ${day} first.`,
+      });
+    }
+    const floatCounted = sumDenominations(dto.floatDenominations);
+    if (!floatCounted.equals(opening.changeFloat)) {
+      throw new BadRequestException({
+        error: ERROR_CODES.COUNTER_FLOAT_MISMATCH,
+        message: `Set aside exactly the ${formatInr(opening.changeFloat)} change float; ${formatInr(floatCounted)} is counted as float.`,
+        details: { countedFloat: toNumber(floatCounted), requiredFloat: toNumber(opening.changeFloat) },
+      });
+    }
+
+    const [totals, supplierLines] = await Promise.all([this.computeDayTotals(companyId, day), this.supplierCashLines(companyId, day)]);
+    // The day's cash supplier payments are added as expense lines, labelled with their vouchers
+    const expenses = [...(dto.expenses ?? []).map((e) => ({ note: e.note.trim(), amount: e.amount })), ...supplierLines];
+    const expensesTotal = expenses.reduce((acc, e) => acc.plus(dec(e.amount)), ZERO);
+    const expectedCash = totals.salesCash.plus(totals.collectionsCash).plus(totals.driverCash).minus(expensesTotal);
+    const countedCash = sumDenominations(dto.denominations);
+    const variance = countedCash.minus(expectedCash);
+    const notes = dto.notes?.trim() || null;
+    if (!variance.isZero() && !notes) {
+      throw new BadRequestException({
+        error: ERROR_CODES.NOTE_REQUIRED,
+        message: `Collected cash is ${variance.lt(0) ? 'short' : 'in excess'} by ${formatInr(variance.abs())}; add a closing note before submitting.`,
+      });
+    }
+
+    let closing;
+    try {
+      closing = await this.prisma.$transaction(async (tx) => {
+        const created = await tx.counterClosing.create({
+          data: {
+            companyId,
+            date: toDbDate(day),
+            counterId: COUNTER_ID,
+            closedBy: user.id,
+            changeFloat: opening.changeFloat,
+            floatDenominations: nonZero(dto.floatDenominations),
+            cashSales: totals.salesCash,
+            cashCollections: totals.collectionsCash,
+            driverCash: totals.driverCash,
+            expenses,
+            expectedCash,
+            denominations: nonZero(dto.denominations),
+            countedCash,
+            variance,
+            cashHandedToMd: countedCash,
+            notes,
+          },
+        });
+        const refs = { closingId: created.id, closingDate: day };
+        await this.audit(
+          tx,
+          companyId,
+          user,
+          CUSTOMER_AUDIT_ACTIONS.COUNTER_CLOSED,
+          `${day}: expected ${formatInr(expectedCash)}, counted ${formatInr(countedCash)}; ${formatInr(countedCash)} handed to MD; change float ${formatInr(opening.changeFloat)} set aside (not in the books)`,
+          refs,
+        );
+        if (!variance.isZero()) {
+          await this.audit(
+            tx,
+            companyId,
+            user,
+            CUSTOMER_AUDIT_ACTIONS.CASH_VARIANCE,
+            `${variance.lt(0) ? 'Shortage' : 'Excess'} of ${formatInr(variance.abs())} in collected cash at ${COUNTER_ID} on ${day} — ${notes}`,
+            refs,
+          );
+        }
+
+        await this.outbox.add(tx, {
+          topic: KAFKA_TOPICS.RECEIVABLE_EVENTS,
+          key: created.id,
+          headers: { eventType: KAFKA_EVENTS.COUNTER_CLOSED },
+          value: {
+            eventType: KAFKA_EVENTS.COUNTER_CLOSED,
+            closingId: created.id,
+            companyId,
+            date: day,
+            expectedCash: toNumber(created.expectedCash),
+            countedCash: toNumber(created.countedCash),
+            variance: toNumber(created.variance),
+            cashHandedToMd: toNumber(created.cashHandedToMd),
+            closedBy: created.closedBy,
+            timestamp: created.closedAt.toISOString(),
+          },
+        });
+
+        return created;
+      });
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        throw new ConflictException({ error: ERROR_CODES.COUNTER_ALREADY_CLOSED, message: `The counter for ${day} is already closed.` });
+      }
+      throw err;
+    }
+
+    if (!variance.isZero()) {
+      this.logger.warn(`Counter ${day} of ${companyId} closed with variance ${formatInr(variance)} by ${user.id}`);
+    }
+    return this.closingView(closing, day);
+  }
+
+  private closingView(c: Prisma.CounterClosingGetPayload<object>, date: string) {
+    return {
+      id: c.id,
+      date,
+      counterId: c.counterId,
+      changeFloat: toNumber(c.changeFloat),
+      floatDenominations: c.floatDenominations,
+      cashSales: toNumber(c.cashSales),
+      cashCollections: toNumber(c.cashCollections),
+      driverCash: toNumber(c.driverCash),
+      expenses: c.expenses,
+      expectedCash: toNumber(c.expectedCash),
+      denominations: c.denominations,
+      countedCash: toNumber(c.countedCash),
+      variance: toNumber(c.variance),
+      cashHandedToMd: toNumber(c.cashHandedToMd),
+      notes: c.notes,
+      closedBy: c.closedBy,
+      closedAt: c.closedAt.toISOString(),
+    };
+  }
+
+  private handoverRow(h: CashHandover) {
+    return {
+      id: h.id,
+      sourceType: h.sourceType,
+      tripId: h.tripId,
+      tripNumber: h.tripNumber,
+      driverId: h.driverId,
+      collectorId: h.collectorId,
+      expected: h.expected === null ? null : toNumber(h.expected),
+      amount: toNumber(h.amount),
+      variance: h.expected === null ? null : toNumber(h.amount.minus(h.expected)),
+      note: h.note,
+      receivedBy: h.receivedBy,
+      at: h.receivedAt.toISOString(),
+      billingAmount: h.billingAmount === null ? null : toNumber(h.billingAmount),
+      billingNote: h.billingNote,
+      billingReceivedBy: h.billingReceivedBy,
+      billingAt: h.billingAt?.toISOString() ?? null,
+    };
+  }
+
+  private handoverView(h: CashHandover, trips: Map<string, unknown>, names: Map<string, string>) {
+    const person = (id: string | null) => (id ? { id, fullName: names.get(id) ?? id } : null);
+    return {
+      ...this.handoverRow(h),
+      trip: h.tripId ? trips.get(h.tripId) ?? null : null,
+      driver: person(h.driverId),
+      collector: person(h.collectorId),
+    };
+  }
+
+  /** Billing's own act: the supervisor's wildcard does not stand in for it, as the demo's role check. */
+  private assertBilling(user: RequestUser, message: string) {
+    if (!(user.permissions ?? []).includes(PERMISSIONS.CASH_DESK_RECONCILE)) {
+      throw new ForbiddenException({ error: ERROR_CODES.BILLING_ONLY, message });
+    }
+  }
+
+  private async assertNotClosedToday(companyId: string) {
+    const closed = await this.prisma.counterClosing.findUnique({
+      where: { companyId_date_counterId: { companyId, date: toDbDate(businessDate()), counterId: COUNTER_ID } },
+      select: { id: true },
+    });
+    if (closed) {
+      throw new ConflictException({
+        error: ERROR_CODES.COUNTER_ALREADY_CLOSED,
+        message: "Today's counter is already closed; receive this cash in tomorrow's drawer.",
+      });
+    }
+  }
+
+  private audit(tx: Prisma.TransactionClient, companyId: string, user: RequestUser, action: string, detail: string, refs: Record<string, string | number | boolean | null>) {
+    return tx.customerAuditLog.create({
+      data: { companyId, action, detail, refs, actorId: user.id, actorRole: user.roleCode ?? 'UNKNOWN' },
+    });
+  }
+
+  /** Cash and cheques on one trip's delivery receipts. */
+  private async tripTakings(companyId: string, tripId: string) {
+    const receipts = await this.prisma.receipt.findMany({
+      where: { companyId, tripId, context: RECEIPT_CONTEXT.DELIVERY },
+      include: { components: true },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    });
+    const cash = receipts.reduce((acc, r) => acc.plus(r.cashAmount), ZERO);
+    const cheques: TripCheque[] = receipts.flatMap((r) =>
+      r.components
+        .filter((c) => c.mode === TenderMode.CHEQUE)
+        .map((c) => ({
+          receiptId: r.id,
+          receiptNo: r.receiptNo,
+          orderId: r.orderId,
+          number: c.reference ?? '',
+          bankName: c.bankName ?? '',
+          chequeDate: c.chequeDate ? c.chequeDate.toISOString().slice(0, 10) : '',
+          amount: toNumber(c.amount),
+          photoUrl: c.photoUrl ?? '',
+        })),
+    );
+    return { cash, cheques };
+  }
+
+  /** Closed or on-the-road trips whose driver still has cash or cheques no one has received yet. */
+  private async tripsWithDriverCash(companyId: string): Promise<CrewTrip[]> {
+    const held = await this.prisma.receipt.findMany({
+      where: {
+        companyId,
+        context: RECEIPT_CONTEXT.DELIVERY,
+        cashCustody: CASH_CUSTODY.HELD,
+        tripId: { not: null },
+        OR: [{ cashAmount: { gt: 0 } }, { components: { some: { mode: TenderMode.CHEQUE } } }],
+      },
+      select: { tripId: true },
+      distinct: ['tripId'],
+    });
+    const trips = await this.logistics.tripsOf(companyId, held.map((r) => r.tripId!));
+    return [...trips.values()].filter((t) => t.status === OUT_FOR_DELIVERY || t.status === TRIP_CLOSED);
+  }
+
+  private async tripViews(companyId: string, tripIds: string[]) {
+    const ids = [...new Set(tripIds.filter(Boolean))];
+    const trips = await this.logistics.tripsOf(companyId, ids);
+    const names = await this.staff.namesOf([...trips.values()].flatMap((t) => [t.driverId, t.collectorId ?? '']));
+    const views = await Promise.all(
+      [...trips.values()].map(async (t) => {
+        const { cash, cheques } = await this.tripTakings(companyId, t.id);
+        return [
+          t.id,
+          {
+            id: t.id,
+            tripNumber: t.tripNumber,
+            status: t.status,
+            routeName: t.routeName,
+            vehicle: { regNumber: t.vehicleReg },
+            driverId: t.driverId,
+            driver: { id: t.driverId, fullName: names.get(t.driverId) ?? t.driverId },
+            collectorId: t.collectorId,
+            collector: t.collectorId ? { id: t.collectorId, fullName: names.get(t.collectorId) ?? t.collectorId } : null,
+            cashCollected: toNumber(cash),
+            cheques,
+            chequeTotal: cheques.reduce((s, c) => s + c.amount, 0),
+          },
+        ] as const;
+      }),
+    );
+    return new Map(views);
+  }
+
+  /** The day's cash supplier payments as counter expense lines, labelled with the PAY voucher. */
+  private async supplierCashLines(companyId: string, day: string) {
+    const payments = await this.procurement.counterPayments(companyId, day);
+    return payments.map((p) => ({ note: `Supplier payment ${p.voucherNo} · ${p.supplierName}`, amount: toNumber(p.amount), paymentId: p.paymentId }));
+  }
+
+  /**
+   * Cash that reached the drawer during a business day. The change float is never included, and neither is cash a driver
+   * or collector still holds. Receipts carry the cash kept, change already out of it.
+   */
+  private async computeDayTotals(companyId: string, day: string): Promise<DayTotals> {
+    const { start, end } = businessDayRange(day);
+    const createdAt = { gte: start, lt: end };
+
+    const [sales, deskCollections, collectorHandovers, driverHandovers] = await Promise.all([
+      this.prisma.receipt.aggregate({
+        where: { companyId, context: RECEIPT_CONTEXT.COUNTER, createdAt },
+        _sum: { cashAmount: true },
+      }),
+      this.prisma.receipt.aggregate({
+        where: { companyId, context: RECEIPT_CONTEXT.COLLECTION, cashCustody: CASH_CUSTODY.DESK, createdAt },
+        _sum: { cashAmount: true },
+      }),
+      this.prisma.cashHandover.aggregate({
+        where: { companyId, sourceType: HANDOVER_SOURCE.FIELD_COLLECTOR, billingAt: createdAt },
+        _sum: { billingAmount: true },
+      }),
+      this.prisma.cashHandover.aggregate({
+        where: { companyId, sourceType: HANDOVER_SOURCE.DRIVER_TRIP, billingAt: createdAt },
+        _sum: { billingAmount: true },
+      }),
+    ]);
+
+    return {
+      salesCash: dec(sales._sum.cashAmount),
+      collectionsCash: dec(deskCollections._sum.cashAmount).plus(dec(collectorHandovers._sum.billingAmount)),
+      driverCash: dec(driverHandovers._sum.billingAmount),
+    };
+  }
+
+  private sumExpenses(expenses: Prisma.JsonValue): Prisma.Decimal {
+    if (!Array.isArray(expenses)) return ZERO;
+    return expenses.reduce<Prisma.Decimal>((acc, e) => {
+      const amount = e && typeof e === 'object' && !Array.isArray(e) ? (e as any).amount : 0;
+      return acc.plus(dec(amount ?? 0));
+    }, ZERO);
+  }
+
+  private assertValidDenominations(denominations: DenominationMap) {
+    const unknown = Object.keys(denominations).filter((note) => !COUNTER_RULES.VALID_DENOMINATIONS.includes(note));
+    if (unknown.length > 0) {
+      throw new BadRequestException({ error: ERROR_CODES.INVALID_DENOMINATIONS, message: `Unknown denomination ₹${unknown[0]}.` });
+    }
+    const bad = Object.entries(denominations).filter(([, count]) => typeof count !== 'number' || !Number.isInteger(count) || count < 0);
+    if (bad.length > 0) {
+      throw new BadRequestException({
+        error: ERROR_CODES.INVALID_DENOMINATIONS,
+        message: 'Counts are whole notes / coins',
+        details: { invalid: Object.fromEntries(bad) },
+      });
+    }
+  }
+}
