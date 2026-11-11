@@ -1,4 +1,4 @@
-import { PrismaClient, ChannelSource, CustomerChannel, CustomerPriceSource, CustomerType, OfficeCashKind, Prisma, PriceLevel } from '@prisma/client';
+import { PrismaClient, ChannelSource, CustomerChannel, CustomerPriceSource, CustomerType, OfficeCashKind, Prisma, PriceLevel, TenderMode } from '@prisma/client';
 import { seriesPrefixFor, UNASSIGNED_GROUP } from '../src/common/constants/business.constants';
 import { financialYearLabel } from '../src/common/utils/date.util';
 
@@ -387,6 +387,42 @@ async function main() {
       update: {},
       create: { key: `CN:${companyId}:${fy}`, lastValue: last, highestIssued: last },
     });
+  }
+
+  // The receipt of the seed's counter sale CR-03008/26-27 (order-sales' seed, ord-2026-0006: ₹299 cash, ₹300 tendered, ₹1
+  // change, dated the seed day). Without it the books disagreed on the seed day: net sales counted the ₹299, and the counter
+  // closing and office cash never saw it (API test, 11 Nov 2026). The same shape a counter sale mints (receivables.service.ts,
+  // counter receipt): the cash kept, at the desk. Skipped when that order already has a counter receipt or the number is
+  // taken, and the series only ever moves forward, so a re-seed on a used book changes nothing.
+  {
+    const receiptNo = `RCT-00001/${fy}`;
+    const taken = await prisma.receipt.findFirst({
+      where: { OR: [{ orderId: 'ord-2026-0006', context: 'COUNTER' }, { companyId: 'CTL', receiptNo }] },
+      select: { id: true },
+    });
+    if (!taken) {
+      const key = `RCT:CTL:${fy}`;
+      await prisma.$transaction([
+        prisma.receipt.create({
+          data: {
+            companyId: 'CTL',
+            receiptNo,
+            orderId: 'ord-2026-0006',
+            customerId: 'cust-006',
+            total: new Prisma.Decimal(299),
+            change: new Prisma.Decimal(1),
+            cashAmount: new Prisma.Decimal(299),
+            context: 'COUNTER',
+            cashCustody: 'DESK',
+            createdBy: 'usr-anjali',
+            createdAt: new Date(),
+            components: { create: [{ mode: TenderMode.CASH, amount: new Prisma.Decimal(299) }] },
+          },
+        }),
+        prisma.documentSequence.upsert({ where: { key }, update: {}, create: { key, lastValue: 1, highestIssued: 1 } }),
+      ]);
+      console.log(`✅ Seeded the counter receipt ${receiptNo} of CR-03008`);
+    }
   }
 
   // 4. Demo customer prices, on pairs the seeded orders do not bill. Items live in inventory-godown-service.
