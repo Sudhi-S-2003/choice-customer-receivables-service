@@ -26,6 +26,7 @@ import {
   CREDIT_NOTE_REASON_LABEL,
   EarlierCredit,
   refundableCash,
+  sameRaiseRequest,
 } from './credit-note.rules';
 import {
   ApproveCreditNoteDto,
@@ -225,9 +226,13 @@ export class CreditNotesService {
       throw new ForbiddenException({ error: ERROR_CODES.BILLING_ONLY, message: 'Only billing raises credit notes.' });
     }
     const find = async (client: Tx = this.prisma) => {
-      const row = await client.creditNote.findUnique({ where: { companyId_sourceRequestId: { companyId, sourceRequestId: dto.sourceRequestId } } });
+      const row = await client.creditNote.findUnique({
+        where: { companyId_sourceRequestId: { companyId, sourceRequestId: dto.sourceRequestId } },
+        include: { lines: { orderBy: { lineNo: 'asc' } } },
+      });
       if (!row) return null;
-      if (row.createdBy !== user.id || row.kind !== dto.kind || row.orderId !== (dto.orderId ?? null)) {
+      // The same key returns the note only for the same request: same raiser, and the same kind, invoice, reason and lines
+      if (row.createdBy !== user.id || !sameRaiseRequest(dto, row)) {
         throw new ConflictException({ error: ERROR_CODES.REQUEST_KEY_REUSED, message: 'This sourceRequestId was already used for a different request.' });
       }
       return row;

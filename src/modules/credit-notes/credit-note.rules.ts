@@ -94,6 +94,46 @@ const qtyText = (n: Prisma.Decimal) => n.toDecimalPlaces(3).toString();
 /** Value-only line: the taxable value and its GST at the line's rate. */
 const valueLine = (value: Prisma.Decimal, gstRate: Prisma.Decimal, interState: boolean) => lineAmounts(1, round2(value), gstRate, interState);
 
+/** What a saved note holds that its request decided, for comparing a repeat of the same sourceRequestId. */
+export interface SavedNoteRequest {
+  kind: CreditNoteKind;
+  orderId: string | null;
+  customerId: string;
+  reason: CreditNoteReason;
+  note: string | null;
+  refundCash: boolean;
+  lines: { lineNo: number; itemId: string; orderItemId: string | null; qty: Prisma.Decimal | null; rate: Prisma.Decimal | null; taxableAmount: Prisma.Decimal }[];
+}
+
+/**
+ * Whether a raise repeated with the same sourceRequestId asks for the note already saved: the same kind, invoice or
+ * customer, reason, note, refund and lines. Anything else is a different request, refused with REQUEST_KEY_REUSED rather
+ * than answered with the first note (API test, 11 Nov 2026: the key reused with 1 back instead of 2 returned the 2-back note).
+ * The saved lines are in the request's order (lineNo is index + 1), and hold what buildNote made of each request line.
+ */
+export function sameRaiseRequest(dto: CreditNotePreviewDto, saved: SavedNoteRequest): boolean {
+  const sameDec = (a: Prisma.Decimal | null, b: Prisma.Decimal | null) => (a === null || b === null ? a === b : a.equals(b));
+  if (saved.kind !== dto.kind || saved.reason !== dto.reason) return false;
+  if (saved.orderId !== (dto.orderId ?? null)) return false;
+  if (dto.kind === CreditNoteKind.ON_ACCOUNT && saved.customerId !== dto.customerId) return false;
+  if ((saved.note ?? null) !== (dto.note?.trim() || null)) return false;
+  if (saved.refundCash !== !!dto.refundCash) return false;
+  const lines = [...saved.lines].sort((a, b) => a.lineNo - b.lineNo);
+  if (lines.length !== dto.lines.length) return false;
+  return dto.lines.every((l, i) => {
+    const s = lines[i];
+    const hasQty = l.qty !== undefined && l.qty !== null;
+    if (dto.kind === CreditNoteKind.ON_ACCOUNT) {
+      if (s.itemId !== l.itemId) return false;
+      if (hasQty) return sameDec(s.qty, round3(dec(l.qty as number))) && sameDec(s.rate, l.rate === undefined || l.rate === null ? null : round2(dec(l.rate)));
+      return s.qty === null && l.value !== undefined && l.value !== null && s.taxableAmount.equals(round2(dec(l.value)));
+    }
+    if (s.orderItemId !== (l.orderItemId ?? null)) return false;
+    if (dto.kind === CreditNoteKind.GOODS_RETURN) return hasQty && sameDec(s.qty, round3(dec(l.qty as number)));
+    return s.qty === null && l.value !== undefined && l.value !== null && s.taxableAmount.equals(round2(dec(l.value)));
+  });
+}
+
 /** The reason's own rule, before anything is read. */
 export function assertReasonNote(dto: Pick<CreditNotePreviewDto, 'reason' | 'note'>) {
   if (dto.reason === CreditNoteReason.OTHER && !dto.note?.trim()) {

@@ -555,6 +555,10 @@ async function main() {
     assert.strictEqual(await outstanding(), before);
     assert.strictEqual(await prisma.creditNote.count(), 1);
     await refused(notes.raise(ANJALI, 'CTL', { ...body, kind: 'PRICE_CORRECTION', lines: [{ orderItemId: o.lines[0].lineId, value: 1 }] }), 'REQUEST_KEY_REUSED');
+    // The same kind and invoice with other lines is another request too (API test, 11 Nov 2026: it returned the 2-back note)
+    await refused(notes.raise(ANJALI, 'CTL', { ...body, lines: [{ orderItemId: o.lines[0].lineId, qty: 1 }] }), 'REQUEST_KEY_REUSED');
+    await refused(notes.raise(ANJALI, 'CTL', { ...body, reason: 'DAMAGED_IN_TRANSIT' }), 'REQUEST_KEY_REUSED');
+    assert.strictEqual(await prisma.creditNote.count(), 1);
     const otherBilling = person('usr-meera', [PERMISSIONS.CREDIT_NOTE_RAISE]);
     await refused(notes.raise(otherBilling, 'CTL', body), 'REQUEST_KEY_REUSED');
 
