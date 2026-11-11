@@ -2,7 +2,7 @@ import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Pool } from 'pg';
 import { Prisma } from '@prisma/client';
-import { COUNTER_RULES, CREDIT_RULES } from '../../common/constants/business.constants';
+import { CASH_RULES, COUNTER_RULES, CREDIT_RULES, SELLER_STATE_CODE } from '../../common/constants/business.constants';
 
 export interface CreditRules {
   warnPct: number;
@@ -11,6 +11,25 @@ export interface CreditRules {
 
 export interface ReceivablesSettings extends CreditRules {
   changeFloat: Prisma.Decimal;
+  creditNoteLimit: Prisma.Decimal;
+  pettyCashLimit: Prisma.Decimal;
+  officeCashLedger: string;
+  mdCashLedger: string;
+  companyStateCode: string;
+}
+
+/** A credit note's statutory document in compliance. No row yet: compliance has not handled the note's event. */
+export interface CreditNoteDocument {
+  creditNoteId: string;
+  documentId: string;
+  status: string;
+  irn: string | null;
+  ackNo: string | null;
+  ackDate: string | null;
+  signedQr: string | null;
+  isSandbox: boolean;
+  lastError: string | null;
+  reversalFlag: string | null;
 }
 
 /**
@@ -31,7 +50,9 @@ export class ComplianceSettingsReaderService implements OnModuleDestroy {
       idleTimeoutMillis: 30_000,
       // Short: every failure here costs a waiting user this long before the fallback applies
       connectionTimeoutMillis: 1_000,
-      statement_timeout: 1_000,
+      // PostgreSQL stops the query at 2 s (the reader role's default; PgBouncer passes no startup setting). Settings
+      // must answer sooner, so the client gives up at 1 s and falls back as before
+      query_timeout: 1_000,
       application_name: 'customer-receivables-service',
     });
     this.pool.on('error', (err) => this.logger.error(`Compliance read pool error: ${err.message}`));
@@ -44,7 +65,7 @@ export class ComplianceSettingsReaderService implements OnModuleDestroy {
   async getSettings(companyId: string): Promise<ReceivablesSettings> {
     try {
       const { rows } = await this.pool.query(
-        `SELECT credit_warn_pct, overdue_grace_days, change_float FROM v_system_settings WHERE company_id = $1`,
+        `SELECT credit_warn_pct, overdue_grace_days, change_float, credit_note_limit, petty_cash_limit, office_cash_ledger, md_cash_ledger, company_state_code FROM v_system_settings WHERE company_id = $1`,
         [companyId],
       );
       const row = rows[0];
@@ -54,6 +75,11 @@ export class ComplianceSettingsReaderService implements OnModuleDestroy {
           warnPct: Number(row.credit_warn_pct),
           overdueGraceDays: Number(row.overdue_grace_days),
           changeFloat: new Prisma.Decimal(row.change_float),
+          creditNoteLimit: new Prisma.Decimal(row.credit_note_limit),
+          pettyCashLimit: new Prisma.Decimal(row.petty_cash_limit),
+          officeCashLedger: row.office_cash_ledger,
+          mdCashLedger: row.md_cash_ledger,
+          companyStateCode: row.company_state_code,
         };
       }
       this.logger.warn(`v_system_settings has no row for ${companyId}: using the env constants`);
@@ -64,6 +90,46 @@ export class ComplianceSettingsReaderService implements OnModuleDestroy {
       warnPct: CREDIT_RULES.WARN_PCT,
       overdueGraceDays: CREDIT_RULES.OVERDUE_GRACE_DAYS,
       changeFloat: new Prisma.Decimal(COUNTER_RULES.CHANGE_FLOAT),
+      creditNoteLimit: new Prisma.Decimal(CASH_RULES.CREDIT_NOTE_LIMIT),
+      pettyCashLimit: new Prisma.Decimal(CASH_RULES.PETTY_CASH_LIMIT),
+      officeCashLedger: CASH_RULES.OFFICE_CASH_LEDGER,
+      mdCashLedger: CASH_RULES.MD_CASH_LEDGER,
+      companyStateCode: SELLER_STATE_CODE,
     };
+  }
+
+  /**
+   * The statutory documents of these notes, from v_credit_note_documents. Display only: a compliance outage shows the IRN as
+   * pending and never stops a note, which is why this one fails soft.
+   */
+  async creditNoteDocuments(creditNoteIds: string[]): Promise<Map<string, CreditNoteDocument>> {
+    if (creditNoteIds.length === 0) return new Map();
+    try {
+      const { rows } = await this.pool.query(
+        `SELECT credit_note_id, document_id, status, irn, ack_no, to_char(ack_date, 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS ack_date, signed_qr, is_sandbox, last_error, reversal_flag
+           FROM v_credit_note_documents WHERE credit_note_id = ANY($1::text[])`,
+        [creditNoteIds],
+      );
+      return new Map(
+        rows.map((r) => [
+          r.credit_note_id,
+          {
+            creditNoteId: r.credit_note_id,
+            documentId: r.document_id,
+            status: r.status,
+            irn: r.irn,
+            ackNo: r.ack_no,
+            ackDate: r.ack_date,
+            signedQr: r.signed_qr,
+            isSandbox: r.is_sandbox,
+            lastError: r.last_error,
+            reversalFlag: r.reversal_flag,
+          },
+        ]),
+      );
+    } catch (err: any) {
+      this.logger.warn(`v_credit_note_documents read failed: ${err.code ?? err.name}`);
+      return new Map();
+    }
   }
 }

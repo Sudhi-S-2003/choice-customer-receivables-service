@@ -21,6 +21,16 @@ export const COUNTER_RULES = {
   VALID_DENOMINATIONS: ['500', '200', '100', '50', '20', '10', '5', '2', '1'] as string[],
 } as const;
 
+// Office cash and credit note rules: only the fallback when compliance's v_system_settings cannot be read
+export const CASH_RULES = {
+  // A petty voucher above this waits for the supervisor
+  PETTY_CASH_LIMIT: Number(process.env.PETTY_CASH_LIMIT ?? 2000),
+  // A credit note above this, or any refund, waits for the supervisor
+  CREDIT_NOTE_LIMIT: Number(process.env.CREDIT_NOTE_LIMIT ?? 5000),
+  OFFICE_CASH_LEDGER: process.env.OFFICE_CASH_LEDGER ?? 'CASH IN HAND - OFFICE',
+  MD_CASH_LEDGER: process.env.MD_CASH_LEDGER ?? 'CASH TAKEN BY MD',
+} as const;
+
 // Business day boundaries (Asia/Kolkata = UTC+05:30)
 export const BUSINESS_TZ_OFFSET_MINUTES = Number(
   process.env.BUSINESS_TIMEZONE_OFFSET_MINUTES ?? 330,
@@ -64,6 +74,26 @@ export const CUSTOMER_AUDIT_ACTIONS = {
   CASH_VARIANCE: 'CASH_VARIANCE',
   CASH_HANDOVER: 'CASH_HANDOVER',
   COLLECTOR_CASH_RECEIVED: 'COLLECTOR_CASH_RECEIVED',
+  CASH_TO_MD: 'CASH_TO_MD',
+  CONTRA: 'CONTRA',
+  PETTY_RAISED: 'PETTY_RAISED',
+  PETTY_PAID: 'PETTY_PAID',
+  PETTY_REJECTED: 'PETTY_REJECTED',
+  OFFICE_CASH_REVERSED: 'OFFICE_CASH_REVERSED',
+  BANK_LIST_CHANGED: 'BANK_LIST_CHANGED',
+  EXPENSE_HEAD_CHANGED: 'EXPENSE_HEAD_CHANGED',
+  CREDIT_NOTE_RAISED: 'CREDIT_NOTE_RAISED',
+  CREDIT_NOTE_ISSUED: 'CREDIT_NOTE_ISSUED',
+  CREDIT_NOTE_APPROVED: 'CREDIT_NOTE_APPROVED',
+  CREDIT_NOTE_REJECTED: 'CREDIT_NOTE_REJECTED',
+  CREDIT_NOTE_SET_OFF: 'CREDIT_NOTE_SET_OFF',
+  CREDIT_NOTE_REVERSED: 'CREDIT_NOTE_REVERSED',
+  // tally-sync-service reported that the ledger group move reached Tally
+  TALLY_GROUP_SYNCED: 'CUSTOMER_TALLY_GROUP_SYNCED',
+  // A FROM_TALLY office cash line another owner's bring-in asked for (a cash supplier payment entered in Tally). The documents
+  // this service brings in are audited under their own action (COLLECTION, CREDIT_NOTE_ISSUED, CASH_TO_MD, CONTRA, PETTY_PAID)
+  // with refs.fromTally = true
+  OFFICE_CASH_FROM_TALLY: 'OFFICE_CASH_FROM_TALLY',
 } as const;
 
 // Plain strings on purpose: defaultPriceLevel is a String column. MRP is the item's MRP; the others are price lists.
@@ -86,6 +116,8 @@ export const CASH_CUSTODY = {
   HELD: 'HELD',
   // Held cash has been handed over to the counter
   HANDED_OVER: 'HANDED_OVER',
+  // Brought in from Tally: the cash went straight to office cash (FROM_TALLY), never through a drawer, driver or collector
+  OFFICE: 'OFFICE',
 } as const;
 
 export const HANDOVER_SOURCE = {
@@ -97,20 +129,43 @@ export const KAFKA_TOPICS = {
   RECEIVABLE_EVENTS: 'financial-receivable-events',
   LOGISTICS_TRIP_EVENTS: 'logistics-trip-events',
   ORDER_LIFECYCLE: 'order-lifecycle-events',
+  INVENTORY_STOCK_EVENTS: 'inventory-stock-events',
 } as const;
 
 export const KAFKA_EVENTS = {
   RECEIPT_MINTED: 'choice.customer.receipt_minted',
   COUNTER_CLOSED: 'choice.customer.counter_closed',
+  OFFICE_CASH_POSTED: 'choice.customer.office_cash_posted',
   CREDIT_LIMIT_BREACHED: 'choice.customer.credit_limit_breached',
   TRIP_RELEASED: 'choice.logistics.trip_released',
   DELIVERED: 'choice.logistics.delivered',
   ORDER_CHARGED_TO_ACCOUNT: 'choice.order.charged_to_account',
+  PETTY_RAISED: 'choice.customer.petty_raised',
+  CREDIT_NOTE_RAISED: 'choice.customer.credit_note_raised',
+  CREDIT_NOTE_ISSUED: 'choice.customer.credit_note_issued',
+  CREDIT_NOTE_REVERSED: 'choice.customer.credit_note_reversed',
+  RETURN_INSPECTED: 'choice.inventory.return_inspected',
+  RETURN_FLAG_ACKNOWLEDGED: 'choice.inventory.return_flag_acknowledged',
 } as const;
 
 export const DOCUMENT_SERIES = {
   RECEIPT: 'RCT',
+  CASH_TO_MD: 'CMD',
+  CONTRA: 'CTR',
+  PETTY_CASH: 'PCV',
+  CREDIT_NOTE: 'CN',
 } as const;
+
+// Every series this service mints per company and year: published on v_document_sequences, moved by compliance's numbering event
+export const NUMBERED_SERIES: string[] = Object.values(DOCUMENT_SERIES);
+
+// The credit note series' prefix per company. Its number is not zero-filled: CTL/CN-281/26-27
+export const CREDIT_NOTE_PREFIXES: Record<string, string> = { CTL: 'CTL/CN', FS: 'FS/CN' };
+// Rule 46(b): a tax document's number may not pass 16 characters
+export const DOC_NO_MAX_LENGTH = 16;
+
+// Fallback only, when compliance's v_system_settings cannot be read
+export const SELLER_STATE_CODE = process.env.SELLER_STATE_CODE ?? '32';
 
 export const ERROR_CODES = {
   CUSTOMER_NOT_FOUND: 'CUSTOMER_NOT_FOUND',
@@ -158,4 +213,59 @@ export const ERROR_CODES = {
   INVALID_ROWS: 'INVALID_ROWS',
   OPENING_BLOCKED: 'OPENING_BLOCKED',
   CONFIRM_REPLACE: 'CONFIRM_REPLACE',
+  OFFICE_CASH_SHORT: 'OFFICE_CASH_SHORT',
+  BANK_REQUIRED: 'BANK_REQUIRED',
+  BANK_NOT_FOUND: 'BANK_NOT_FOUND',
+  BANK_INACTIVE: 'BANK_INACTIVE',
+  SAME_BANK: 'SAME_BANK',
+  HEAD_NOT_FOUND: 'HEAD_NOT_FOUND',
+  HEAD_INACTIVE: 'HEAD_INACTIVE',
+  DUPLICATE_NAME: 'DUPLICATE_NAME',
+  DUPLICATE_TALLY_NAME: 'DUPLICATE_TALLY_NAME',
+  PETTY_VOUCHER_NOT_FOUND: 'PETTY_VOUCHER_NOT_FOUND',
+  VOUCHER_NOT_FOUND: 'VOUCHER_NOT_FOUND',
+  INVALID_STATE: 'INVALID_STATE',
+  ALREADY_REVERSED: 'ALREADY_REVERSED',
+  SELF_APPROVAL: 'SELF_APPROVAL',
+  REQUEST_KEY_REUSED: 'REQUEST_KEY_REUSED',
+  CREDIT_NOTE_NOT_FOUND: 'CREDIT_NOTE_NOT_FOUND',
+  ORDER_NOT_FOUND: 'ORDER_NOT_FOUND',
+  CUSTOMER_REQUIRED: 'CUSTOMER_REQUIRED',
+  INVOICE_REQUIRED: 'INVOICE_REQUIRED',
+  ITEM_REQUIRED: 'ITEM_REQUIRED',
+  LINE_REQUIRED: 'LINE_REQUIRED',
+  LINE_TWICE: 'LINE_TWICE',
+  NO_QTY: 'NO_QTY',
+  RATE_REQUIRED: 'RATE_REQUIRED',
+  VALUE_REQUIRED: 'VALUE_REQUIRED',
+  NOTHING_TO_CREDIT: 'NOTHING_TO_CREDIT',
+  NOT_INVOICED: 'NOT_INVOICED',
+  NOT_DELIVERED: 'NOT_DELIVERED',
+  OVER_RETURN: 'OVER_RETURN',
+  OVER_CREDIT: 'OVER_CREDIT',
+  REFUND_INVOICE: 'REFUND_INVOICE',
+  NOT_CASH_SALE: 'NOT_CASH_SALE',
+  REFUND_ABOVE_CASH: 'REFUND_ABOVE_CASH',
+  NO_CREDIT: 'NO_CREDIT',
+  OVER_SET_OFF: 'OVER_SET_OFF',
+  NO_OPEN_BILLS: 'NO_OPEN_BILLS',
+  BALANCE_NOT_RESTORABLE: 'BALANCE_NOT_RESTORABLE',
+  DOC_NO_TOO_LONG: 'DOC_NO_TOO_LONG',
+  SERVICE_TOKEN_REQUIRED: 'SERVICE_TOKEN_REQUIRED',
+  INVALID_DATE: 'INVALID_DATE',
+  // Stage 3: an entry made only in Tally that the app's rules refuse. details.reason holds the rule's own code
+  BRING_IN_REFUSED: 'BRING_IN_REFUSED',
+  // details.reason values of a refusal that no other route raises
+  CREDIT_NOTE_NUMBER_USED: 'CREDIT_NOTE_NUMBER_USED',
+  TALLY_TOTAL_DIFFERS: 'TALLY_TOTAL_DIFFERS',
 } as const;
+
+// Stage 3 (tally-bring-in-contract.md): the words a brought-in document carries, as the demo's bringIn.ts
+export const TALLY_BRING_IN = {
+  NOTE: 'Brought in from Tally',
+  PAID_TO: 'Entered in Tally',
+  CREDIT_NOTE_NOTE: 'Entered directly in Tally',
+} as const;
+
+// The actor role written on an audit entry made by another service's token (svc:<service>), which has no role
+export const SERVICE_ACTOR_ROLE = 'SERVICE';

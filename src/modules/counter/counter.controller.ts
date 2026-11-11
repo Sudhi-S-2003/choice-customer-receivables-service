@@ -55,7 +55,7 @@ export class CounterController {
     return this.counterService.getMyCash(companyId, user.id);
   }
 
-  // Daily closing & MD cash reconciliation
+  // Daily closing: the counted cash moves to office cash
   @Post('close')
   @HttpCode(HttpStatus.OK)
   @RequirePermissions(PERMISSIONS.CASH_DESK_CLOSE)

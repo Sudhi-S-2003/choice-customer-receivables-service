@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { Pool } from 'pg';
 import { Prisma } from '@prisma/client';
 import { ERROR_CODES } from '../../common/constants/business.constants';
+import { businessDayRange } from '../../common/utils/date.util';
 
 export interface CounterSupplierPayment {
   paymentId: string;
@@ -26,7 +27,9 @@ export class ProcurementReaderService implements OnModuleDestroy {
       max: Number(config.get<string>('PROCUREMENT_READ_POOL_MAX', '5')),
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 3_000,
-      statement_timeout: 2_000,
+      // 2 s: the reader role's own default, set by its owner (contract-views.sql). PgBouncer passes no startup setting,
+      // so the limit lives in PostgreSQL. This is only the client's own wait, a little longer
+      query_timeout: 3_000,
       application_name: 'customer-receivables-service',
     });
     this.pool.on('error', (err) => this.logger.error(`Procurement read pool error: ${err.message}`));
@@ -38,13 +41,16 @@ export class ProcurementReaderService implements OnModuleDestroy {
 
   /** The cash this company paid to suppliers from the counter on one business day. */
   async counterPayments(companyId: string, date: string): Promise<CounterSupplierPayment[]> {
+    // The IST business day as a UTC created_at range, so procurement's partial index on ("createdAt") WHERE "fromCounter"
+    // serves it (a filter on the computed business_date cannot use an index). created_at is timestamp(3) holding UTC.
+    const { start, end } = businessDayRange(date);
     try {
       const { rows } = await this.pool.query(
         `SELECT payment_id, voucher_no, supplier_name, amount
            FROM v_supplier_counter_payments
-          WHERE company_id = $1 AND business_date = ($2::text)::date
+          WHERE company_id = $1 AND created_at >= $2::timestamp AND created_at < $3::timestamp
           ORDER BY created_at, payment_id`,
-        [companyId, date],
+        [companyId, start.toISOString(), end.toISOString()],
       );
       return rows.map((r) => ({ paymentId: r.payment_id, voucherNo: r.voucher_no, supplierName: r.supplier_name, amount: new Prisma.Decimal(r.amount) }));
     } catch (err: any) {

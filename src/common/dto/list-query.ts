@@ -68,6 +68,24 @@ export const SortBy = (allowed: readonly string[]) => applyDecorators(IsOptional
 export const SortOrder = () => applyDecorators(IsOptional(), IsIn(['asc', 'desc']));
 
 /**
+ * Keyset cursor (AGENT.md §3.3): the previous page's nextCursor, sent instead of page. Both together are refused,
+ * because the request would not say which position it means. decodeCursor checks the content.
+ */
+export const Cursor = () =>
+  applyDecorators(
+    IsOptional(),
+    Transform(({ value, obj }) => {
+      if (obj?.page !== undefined) {
+        throw new BadRequestException({ error: 'CURSOR_WITH_PAGE', message: 'Send page or cursor, not both' });
+      }
+      return value;
+    }),
+    IsString(),
+    MaxLength(512),
+    Matches(/^[A-Za-z0-9_-]+$/, { message: 'cursor is not valid' }),
+  );
+
+/**
  * Escapes LIKE wildcards. Prisma binds `contains` as a parameter, but % and _ inside the value are
  * still wildcards: searching "%" would match, and page through, every row.
  */

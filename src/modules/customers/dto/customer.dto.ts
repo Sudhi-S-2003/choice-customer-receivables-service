@@ -12,17 +12,22 @@ import {
   ArrayMinSize,
   ArrayMaxSize,
   MinLength,
+  MaxLength,
   Min,
   Max,
   Matches,
   ValidateBy,
   ValidateIf,
 } from 'class-validator';
+import { isValidGstin } from '../../../common/utils/gstin.util';
 import { Transform, Type } from 'class-transformer';
+
+/** Trimmed and lower-cased; blank is undefined. Any other value is left for the validator to refuse. */
+export const normaliseEmail = (value: unknown) => (typeof value === 'string' ? value.trim().toLowerCase() || undefined : value);
 import { PartialType, OmitType } from '@nestjs/swagger';
 import { CustomerChannel, CustomerType, Prisma, PriceLevel } from '@prisma/client';
 import { PaginationQueryDto } from '../../../common/dto/pagination.dto';
-import { BusinessDate, FilterId, SearchText, SortBy, SortOrder } from '../../../common/dto/list-query';
+import { BusinessDate, Cursor, FilterId, SearchText, SortBy, SortOrder } from '../../../common/dto/list-query';
 import { COMPANIES, MAX_UNIT_PRICE, PRICE_LEVELS } from '../../../common/constants/business.constants';
 
 export const CUSTOMER_SORT_COLUMNS = ['name', 'code', 'currentOutstanding', 'createdAt'] as const;
@@ -66,7 +71,7 @@ export class CustomerLedgerQueryDto extends PaginationQueryDto {
   @FilterId()
   orderId?: string;
 
-  // Only bills past their due date. Reads the raw value: implicit conversion turns "false" into true
+  // Only bills past their due date. A query string always arrives as text
   @IsOptional()
   @Transform(({ obj, key }) => (obj[key] === 'true' ? true : obj[key] === 'false' ? false : obj[key]))
   @IsBoolean()
@@ -85,6 +90,10 @@ export class CustomerLedgerQueryDto extends PaginationQueryDto {
 
   @SortOrder()
   sortOrder?: 'asc' | 'desc';
+
+  // Continues the running ledger (entries) from the previous response's nextCursor. Open bills (items) stay on page
+  @Cursor()
+  cursor?: string;
 }
 
 export class ListOwnersQueryDto extends PaginationQueryDto {
@@ -145,7 +154,7 @@ const isUnitPrice = (value: unknown) =>
   new Prisma.Decimal(value).decimalPlaces() <= 2;
 
 export class SetCustomerPriceDto extends RemoveCustomerPriceDto {
-  // Reads the raw value: implicit conversion turns "12" and true into numbers
+  // The raw value: isUnitPrice below refuses text and true
   @Transform(({ obj, key }) => obj[key])
   @ValidateBy({
     name: 'isUnitPrice',
@@ -174,6 +183,15 @@ export class AssignCustomerOwnerDto {
   @IsString()
   @MinLength(3, { message: 'reason must be at least 3 characters' })
   reason: string;
+}
+
+// tally-sync-service's report that a ledger group move reached Tally: the group Tally now holds the ledger under
+export class TallyGroupSyncedDto {
+  @Transform(trimmed)
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  tallyGroup: string;
 }
 
 export class LinkOwnerStaffDto {
@@ -212,8 +230,12 @@ export class CreateCustomerDto {
   customerType: CustomerType;
 
   @IsOptional()
-  @Matches(/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/, {
-    message: 'gstin must be a valid 15-character GSTIN',
+  @ValidateBy({
+    name: 'isGstin',
+    validator: {
+      validate: (value) => typeof value === 'string' && isValidGstin(value),
+      defaultMessage: () => 'gstin must be a valid 15-character GSTIN, with the right check digit',
+    },
   })
   gstin?: string;
 
@@ -256,7 +278,9 @@ export class CreateCustomerDto {
   @IsIn(PRICE_LEVELS)
   defaultPriceLevel: PriceLevel;
 
+  // Stored and compared lower-cased, as the demo: Accounts@X.in and accounts@x.in are one mailbox
   @IsOptional()
+  @Transform(({ value }) => normaliseEmail(value))
   @IsEmail()
   email?: string;
 }
@@ -264,8 +288,8 @@ export class CreateCustomerDto {
 export class UpdateCustomerDto extends PartialType(OmitType(CreateCustomerDto, ['code'] as const)) {}
 
 export class UpdateCustomerEmailDto {
-  // A valid email; blank or null clears it
-  @Transform(({ value }) => (typeof value === 'string' ? value.trim() || null : value))
+  // A valid email; blank or null clears it. Lower-cased, as the demo
+  @Transform(({ value }) => normaliseEmail(value) ?? null)
   @ValidateIf((o) => o.email !== null)
   @IsEmail({}, { message: 'Enter a valid e-mail address' })
   email: string | null;

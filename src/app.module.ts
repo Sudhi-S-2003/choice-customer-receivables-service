@@ -10,6 +10,8 @@ import { CustomersModule } from './modules/customers/customers.module';
 import { CounterModule } from './modules/counter/counter.module';
 import { ReceivablesModule } from './modules/receivables/receivables.module';
 import { OpeningModule } from './modules/opening/opening.module';
+import { OfficeCashModule } from './modules/office-cash/office-cash.module';
+import { CreditNotesModule } from './modules/credit-notes/credit-notes.module';
 import { HealthModule } from './modules/health/health.module';
 
 @Module({
@@ -25,6 +27,8 @@ import { HealthModule } from './modules/health/health.module';
     CounterModule,
     ReceivablesModule,
     OpeningModule,
+    OfficeCashModule,
+    CreditNotesModule,
     HealthModule,
   ],
 })

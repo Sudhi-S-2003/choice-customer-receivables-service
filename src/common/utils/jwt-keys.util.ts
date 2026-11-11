@@ -2,15 +2,30 @@ import { createHash, createPrivateKey, createPublicKey, KeyObject } from 'crypto
 import * as jwt from 'jsonwebtoken';
 
 /**
- * RS256 tokens: auth-staff-service alone signs user tokens, notification-email-service alone signs service tokens, and
- * everyone else holds public keys only. Copied unchanged between services. Keys are PEM in the environment, with \n
- * escapes accepted. A key's id is its own thumbprint, so verifiers need no list to keep in step.
+ * RS256 tokens: auth-staff-service alone signs user tokens, notification-email-service, tally-sync-service and
+ * auth-staff-service sign service tokens (each its own pair), and everyone else holds public keys only. Copied unchanged between services. Keys
+ * are PEM in the environment, with \n escapes accepted. A key's id is its own thumbprint, so verifiers need no list to keep in step.
  */
 export const JWT_ALGORITHM = 'RS256';
 
 /** Who signed a person's token and who it is for. Service tokens have their own audience and their own keys. */
 export const USER_TOKEN = { issuer: 'auth-staff-service', audience: 'choice-erp' } as const;
 export const SERVICE_TOKEN = { audience: 'choice-internal', maxAge: '5m' } as const;
+/**
+ * Who may sign service tokens: one key pair each, never shared. A verifier reads each signer's public key from that
+ * signer's own variables (the current key, and the previous one during a rotation), and sets only the signers it accepts.
+ * The token's kid picks the key, and the key decides the one `sub` the token may carry: a token signed with
+ * tally-sync-service's key must say svc:tally-sync-service, and can never speak as notification-email-service.
+ * SERVICE_JWT_PUBLIC_KEY keeps its first meaning, notification-email-service's key. A new signer is a new line here.
+ */
+export const SERVICE_TOKEN_SIGNERS = {
+  'notification-email-service': { current: 'SERVICE_JWT_PUBLIC_KEY', previous: 'SERVICE_JWT_PUBLIC_KEY_PREVIOUS' },
+  'tally-sync-service': { current: 'SERVICE_JWT_PUBLIC_KEY_TALLY', previous: 'SERVICE_JWT_PUBLIC_KEY_TALLY_PREVIOUS' },
+  // Its own pair, apart from the user-token pair: staff security mail (reset codes) to notification-email-service
+  'auth-staff-service': { current: 'SERVICE_JWT_PUBLIC_KEY_AUTH', previous: 'SERVICE_JWT_PUBLIC_KEY_AUTH_PREVIOUS' },
+} as const;
+export type ServiceTokenSigner = keyof typeof SERVICE_TOKEN_SIGNERS;
+export const SERVICE_SUBJECT_PREFIX = 'svc:';
 
 /** What a signed token is for, required on every one: a person's request or a service's. */
 export const TOKEN_USE = { ACCESS: 'access', SERVICE: 'service' } as const;
@@ -66,8 +81,25 @@ function keySet(current: string, previous: string): Map<string, KeyObject> {
   return new Map(keys.map((key) => [keyId(key), key]));
 }
 
+/** Every service-token public key set here, by kid, with the one signer it belongs to. Throws when a key is set for two signers. */
+export function serviceKeySet(): Map<string, { key: KeyObject; signer: ServiceTokenSigner }> {
+  const keys = new Map<string, { key: KeyObject; signer: ServiceTokenSigner }>();
+  for (const signer of Object.keys(SERVICE_TOKEN_SIGNERS) as ServiceTokenSigner[]) {
+    const names = SERVICE_TOKEN_SIGNERS[signer];
+    for (const name of [names.current, names.previous]) {
+      const key = readPublicKey(name);
+      if (!key) continue;
+      const kid = keyId(key);
+      const known = keys.get(kid);
+      if (known && known.signer !== signer) throw new Error(`${name} holds the key of ${known.signer}: each signer needs its own key pair`);
+      keys.set(kid, { key, signer });
+    }
+  }
+  return keys;
+}
+
 let userKeys: Map<string, KeyObject> | undefined;
-let serviceKeys: Map<string, KeyObject> | undefined;
+let serviceKeys: Map<string, { key: KeyObject; signer: ServiceTokenSigner }> | undefined;
 
 // Refresh and remember-me tokens are random values for two auth routes only, and are refused here before any other work
 function assertNotOpaqueToken(token: string): void {
@@ -93,9 +125,18 @@ export function verifyUserToken(token: string): any {
   return assertTokenUse(jwt.verify(token, keyNamedBy(token, userKeys), { algorithms: [JWT_ALGORITHM], ...USER_TOKEN }), TOKEN_USE.ACCESS);
 }
 
-/** Throws as above. maxAge holds it to five minutes whatever `exp` it claims. */
+/**
+ * Throws as above, and when `sub` is not svc:<the signer whose key verified it>. maxAge holds it to five minutes whatever
+ * `exp` it claims.
+ */
 export function verifyServiceToken(token: string): any {
   assertNotOpaqueToken(token);
-  serviceKeys ??= keySet('SERVICE_JWT_PUBLIC_KEY', 'SERVICE_JWT_PUBLIC_KEY_PREVIOUS');
-  return assertTokenUse(jwt.verify(token, keyNamedBy(token, serviceKeys), { algorithms: [JWT_ALGORITHM], ...SERVICE_TOKEN }), TOKEN_USE.SERVICE);
+  serviceKeys ??= serviceKeySet();
+  const kid = jwt.decode(token, { complete: true })?.header?.kid;
+  const entry = kid ? serviceKeys.get(kid) : undefined;
+  if (!entry) throw new Error('Unknown key id');
+  return assertTokenUse(
+    jwt.verify(token, entry.key, { algorithms: [JWT_ALGORITHM], ...SERVICE_TOKEN, subject: `${SERVICE_SUBJECT_PREFIX}${entry.signer}` }),
+    TOKEN_USE.SERVICE,
+  );
 }

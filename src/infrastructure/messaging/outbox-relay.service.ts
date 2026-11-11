@@ -11,6 +11,8 @@ const MAX_BACKOFF_MS = 60_000;
 const WARN_EVERY_ATTEMPTS = 20;
 const RETENTION_DAYS = 30;
 const PRUNE_EVERY_MS = 60 * 60 * 1000;
+const PRUNE_BATCH_SIZE = 1000;
+const PRUNE_MAX_BATCHES = 100; // The rest waits for the next hour
 
 interface ClaimedEvent {
   id: string;
@@ -134,8 +136,29 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  private async prune(): Promise<void> {
+  /**
+   * Deletes published events past retention in seq batches, oldest first, so no single statement holds locks on, or
+   * writes WAL for, a month of events at once.
+   */
+  async prune(): Promise<number> {
     const before = new Date(Date.now() - RETENTION_DAYS * 24 * 60 * 60 * 1000);
-    await this.prisma.outboxEvent.deleteMany({ where: { publishedAt: { lt: before } } }).catch(() => undefined);
+    let deleted = 0;
+    try {
+      for (let round = 0; round < PRUNE_MAX_BATCHES; round += 1) {
+        const n = await this.prisma.$executeRaw`
+          DELETE FROM outbox_events
+           WHERE seq IN (
+             SELECT seq FROM outbox_events
+              WHERE "publishedAt" < ${before}
+              ORDER BY seq ASC
+              LIMIT ${PRUNE_BATCH_SIZE}::int
+           )`;
+        deleted += n;
+        if (n < PRUNE_BATCH_SIZE) break;
+      }
+    } catch (err: any) {
+      this.logger.debug(`Outbox prune failed: ${err?.code ?? err?.name}`);
+    }
+    return deleted;
   }
 }

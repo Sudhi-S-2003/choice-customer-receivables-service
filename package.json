@@ -15,7 +15,11 @@
     "db:reader-password": "node scripts/set-reader-password.js",
     "db:views": "prisma db execute --file prisma/sql/contract-views.sql --schema prisma/schema.prisma",
     "lint": "eslint \"{src,apps,libs,test}/**/*.ts\"",
-    "test": "jest"
+    "test": "jest",
+    "test:uuidv7": "ts-node test/uuidv7-check.ts",
+    "test:exercise": "npm run test:uuidv7 && ts-node test/exercise.ts",
+    "test:credit-notes": "ts-node test/credit-notes-exercise.ts",
+    "test:office-cash-concurrency": "ts-node test/office-cash-concurrency.ts"
   },
   "dependencies": {
     "@fastify/cookie": "^9.4.0",
@@ -39,7 +43,8 @@
     "pino": "^10.4.0",
     "pino-http": "^11.0.0",
     "reflect-metadata": "^0.2.2",
-    "rxjs": "^7.8.1"
+    "rxjs": "^7.8.1",
+    "uuid": "11.1.1"
   },
   "devDependencies": {
     "@nestjs/cli": "^10.4.0",

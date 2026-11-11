@@ -5,9 +5,10 @@ import { CreditStandingService } from './credit-standing.service';
 import { CustomerPricesService } from './customer-prices.service';
 import { OwnersController } from './owners.controller';
 import { OwnersService } from './owners.service';
+import { InternalCustomersController } from './internal-customers.controller';
 
 @Module({
-  controllers: [CustomersController, OwnersController],
+  controllers: [CustomersController, OwnersController, InternalCustomersController],
   providers: [CustomersService, CreditStandingService, CustomerPricesService, OwnersService],
   exports: [CustomersService, CreditStandingService],
 })

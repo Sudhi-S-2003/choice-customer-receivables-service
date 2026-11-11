@@ -151,15 +151,17 @@ export class CreditStandingService {
   }
 
   /**
-   * The open bills of a page of customers. Bounded by the page: a customer's open bills are few.
+   * The open bills of a page of customers. Bounded by the page: a customer's open bills are few. Raw SQL with the literal
+   * "pending" > 0, so the partial index customer_bills_customerId_open_idx serves it in any plan (a bound "pending" > $n under
+   * a generic plan cannot prove the index's predicate, and would fall back to the full ("customerId", "dueDate") index).
    */
   async loadOpenBills(customerIds: string[], db: Prisma.TransactionClient = this.prisma): Promise<Map<string, BillFacts[]>> {
     const result = new Map<string, BillFacts[]>();
     if (customerIds.length === 0) return result;
-    const bills = await db.customerBill.findMany({
-      where: { customerId: { in: customerIds }, pending: { gt: 0 } },
-      select: { id: true, customerId: true, ref: true, billDate: true, dueDate: true, amount: true, pending: true, orderId: true },
-    });
+    const bills = await db.$queryRaw<BillFacts[]>`
+      SELECT id, "customerId", ref, "billDate", "dueDate", amount, pending, "orderId"
+        FROM customer_bills
+       WHERE "customerId" = ANY(${customerIds}::text[]) AND pending > 0`;
     for (const b of bills) {
       const list = result.get(b.customerId);
       if (list) list.push(b);

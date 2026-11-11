@@ -1,9 +1,11 @@
-import { PrismaClient, ChannelSource, CustomerChannel, CustomerPriceSource, CustomerType, Prisma, PriceLevel } from '@prisma/client';
+import { PrismaClient, ChannelSource, CustomerChannel, CustomerPriceSource, CustomerType, OfficeCashKind, Prisma, PriceLevel } from '@prisma/client';
 import { seriesPrefixFor, UNASSIGNED_GROUP } from '../src/common/constants/business.constants';
+import { financialYearLabel } from '../src/common/utils/date.util';
 
 const prisma = new PrismaClient();
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const DEMO_OFFICE_CASH = 10000;
 const daysFromNow = (days: number) => new Date(Date.now() + days * DAY_MS);
 
 // Tally Sundry Debtors sub-groups per company. One table holds both books, so FS ids carry the company.
@@ -36,7 +38,7 @@ async function main() {
       code: 'CUST-001',
       name: 'Hotel Royal Suites',
       customerType: CustomerType.HORECA,
-      gstin: '32AABCR1234F1Z5',
+      gstin: '32AABCR1234F1Z1',
       address: 'MG Road, Statue Junction',
       area: 'Statue',
       pincode: '695001',
@@ -56,7 +58,7 @@ async function main() {
       code: 'CUST-002',
       name: 'ABC Food Services',
       customerType: CustomerType.HORECA,
-      gstin: '32AAJFO9812K1Z4',
+      gstin: '32AAJFO9812K1ZZ',
       address: 'Opp. Technopark Phase 1, Kazhakkoottam',
       area: 'Kazhakkoottam',
       pincode: '695582',
@@ -76,7 +78,7 @@ async function main() {
       code: 'CUST-003',
       name: 'Fresh Mart Supermarket',
       customerType: CustomerType.SUPERMARKET,
-      gstin: '32AAFFM4567C1Z2',
+      gstin: '32AAFFM4567C1ZK',
       address: 'NH 66 Bypass, Chackai',
       area: 'Chackai',
       pincode: '695024',
@@ -156,7 +158,7 @@ async function main() {
       code: 'CUST-007',
       name: 'Lulu Hypermarket (Kottiyam)',
       customerType: CustomerType.SUPERMARKET,
-      gstin: '32AACCL2341M1Z1',
+      gstin: '32AACCL2341M1ZP',
       address: 'Lulu Mall Road, Kottiyam',
       area: 'Kottiyam',
       pincode: '691571',
@@ -300,7 +302,7 @@ async function main() {
       code: 'SIS-CTL',
       name: 'Choice Trade Links (sister company)',
       customerType: CustomerType.HORECA,
-      gstin: '32AAAPX****F1Z3',
+      gstin: '32AACCC9988L1Z1',
       address: 'Chackai Bypass Road, Chackai',
       area: 'Sister company',
       pincode: '695024',
@@ -377,6 +379,16 @@ async function main() {
   }
   console.log(`✅ Seeded ${bills.length} open customer bills`);
 
+  // The credit note series continues from Tally: next CTL/CN-281, FS/CN-41. A re-seed never moves a counter.
+  const fy = financialYearLabel();
+  for (const [companyId, last] of [['CTL', 280], ['FS', 40]] as const) {
+    await prisma.documentSequence.upsert({
+      where: { key: `CN:${companyId}:${fy}` },
+      update: {},
+      create: { key: `CN:${companyId}:${fy}`, lastValue: last, highestIssued: last },
+    });
+  }
+
   // 4. Demo customer prices, on pairs the seeded orders do not bill. Items live in inventory-godown-service.
   // A re-seed leaves a price alone, so an edit made since survives.
   const customerPrices: [string, string, string, number][] = [
@@ -402,6 +414,44 @@ async function main() {
     });
   }
   console.log(`✅ Seeded ${customerPrices.length} customer prices`);
+
+  // 5. Office cash: invented banks with no account numbers, generic expense heads, and each book opens at ₹10,000.
+  // A real deployment opens from the opening import's CASH rows instead. A re-seed leaves a book that exists alone.
+  const banks: Record<string, string[]> = {
+    CTL: ['Anantha Demo Bank', 'Malabar Demo Bank', 'Kerala Demo Co-op Bank'],
+    FS: ['Pettah Demo Bank', 'Kovalam Demo Co-op Bank'],
+  };
+  const heads = ['Loading and unloading', 'Local conveyance', 'Delivery expenses', 'Travel', 'Tea and snacks', 'Office expenses', 'Staff welfare', 'Courier', 'Stationery', 'Miscellaneous'];
+  for (const companyId of Object.keys(banks)) {
+    const scope = companyId.toLowerCase();
+    for (const [i, name] of banks[companyId].entries()) {
+      const id = `bank-${scope}-${i + 1}`;
+      await prisma.bankAccount.upsert({ where: { id }, update: {}, create: { id, companyId, name } });
+    }
+    for (const [i, name] of heads.entries()) {
+      const id = `head-${scope}-${String(i + 1).padStart(2, '0')}`;
+      await prisma.expenseHead.upsert({ where: { id }, update: {}, create: { id, companyId, name } });
+    }
+    if (await prisma.officeCashBook.findUnique({ where: { companyId } })) continue;
+    const opened = daysFromNow(-40);
+    await prisma.$transaction([
+      prisma.officeCashBook.create({ data: { companyId, balance: new Prisma.Decimal(DEMO_OFFICE_CASH) } }),
+      prisma.officeCashEntry.create({
+        data: {
+          id: `ofc-opening-${scope}`,
+          companyId,
+          at: opened,
+          date: new Date(`${opened.toISOString().slice(0, 10)}T00:00:00.000Z`),
+          kind: OfficeCashKind.OPENING,
+          ref: 'OPENING',
+          cashIn: new Prisma.Decimal(DEMO_OFFICE_CASH),
+          narration: 'Opening balance (DEMO)',
+          actorId: 'usr-arun',
+        },
+      }),
+    ]);
+  }
+  console.log('✅ Seeded banks, expense heads and office cash');
 
   console.log('🎉 customer-receivables-service seed completed successfully!');
 }

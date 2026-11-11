@@ -6,19 +6,20 @@ import {
   IsIn,
   IsNumber,
   IsArray,
-  IsDateString,
   ArrayMinSize,
   ArrayUnique,
   ValidateNested,
   Min,
   Max,
   ArrayMaxSize,
+  MaxLength,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { CustomerChannel, CustomerType, TenderMode } from '@prisma/client';
 import { PaginationQueryDto } from '../../../common/dto/pagination.dto';
-import { BusinessDate, CsvIn, FilterId, SearchText, SortBy, SortOrder } from '../../../common/dto/list-query';
+import { BusinessDate, CsvIn, Cursor, FilterId, SearchText, SortBy, SortOrder } from '../../../common/dto/list-query';
 import { RECEIPT_CONTEXT } from '../../../common/constants/business.constants';
+import { TallyAmount, TallyBringInDto, TallyId } from '../../../common/dto/tally-bring-in.dto';
 
 export const ALLOCATION_STRATEGIES = ['OLDEST_FIRST', 'SELECTED'] as const;
 export type AllocationStrategy = (typeof ALLOCATION_STRATEGIES)[number];
@@ -41,8 +42,7 @@ export class PaymentComponentDto {
   @IsString()
   bankName?: string;
 
-  @IsOptional()
-  @IsDateString()
+  @BusinessDate()
   chequeDate?: string;
 
   @IsOptional()
@@ -136,6 +136,10 @@ export class ListReceiptsQueryDto extends PaginationQueryDto {
 
   @SortOrder()
   sortOrder?: 'asc' | 'desc';
+
+  // Keyset: the previous page's nextCursor, instead of page (AGENT.md §3.3)
+  @Cursor()
+  cursor?: string;
 }
 
 export class ReceivablesOverviewQueryDto extends PaginationQueryDto {
@@ -160,4 +164,53 @@ export class ReceivablesOverviewQueryDto extends PaginationQueryDto {
 
   @SortOrder()
   sortOrder?: 'asc' | 'desc';
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3: bring-in from Tally (tally-bring-in-contract.md). tally-sync-service resolves the party and banks to ids
+// ---------------------------------------------------------------------------
+
+export class TallyReceiptAllocationDto {
+  // The bill's reference as Tally names it (Agst Ref): the invoice number, or an opening bill's reference
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  billRef: string;
+
+  @TallyAmount()
+  amount: number;
+}
+
+export const TALLY_TENDER_MODES = [TenderMode.CASH, TenderMode.BANK] as const;
+
+export class TallyReceiptTenderDto {
+  // CASH: the office cash ledger; BANK: a bank ledger on the list
+  @IsIn(TALLY_TENDER_MODES)
+  mode: (typeof TALLY_TENDER_MODES)[number];
+
+  @FilterId()
+  bankId?: string;
+
+  @TallyAmount()
+  amount: number;
+}
+
+/** POST /receivables/tally-bring-in/receipt: a collection receipt entered in Tally, Agst Ref only. */
+export class TallyReceiptDto extends TallyBringInDto {
+  @TallyId('customerId')
+  customerId: string;
+
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(1000)
+  @ValidateNested({ each: true })
+  @Type(() => TallyReceiptAllocationDto)
+  allocations: TallyReceiptAllocationDto[];
+
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(20)
+  @ValidateNested({ each: true })
+  @Type(() => TallyReceiptTenderDto)
+  tenders: TallyReceiptTenderDto[];
 }

@@ -8,28 +8,23 @@ import {
   ArrayMinSize,
   ArrayUnique,
   ValidateIf,
-  ValidateNested,
-  Matches,
   Min,
   Max,
   ArrayMaxSize,
 } from 'class-validator';
 import { Type } from 'class-transformer';
+import { BusinessDate } from '../../../common/dto/list-query';
 
 export type DenominationMap = Record<string, number>; // { "500": 4, "200": 5 } note value -> count
 
-const BUSINESS_DATE = /^\d{4}-\d{2}-\d{2}$/;
-
 export class CounterDayQueryDto {
-  @IsOptional()
-  @Matches(BUSINESS_DATE, { message: 'date must be in YYYY-MM-DD format' })
+  @BusinessDate()
   date?: string;
 }
 
 export class OpenCounterDto {
   // Absent: today. A past day may be opened; a day to come may not
-  @IsOptional()
-  @Matches(BUSINESS_DATE, { message: 'date must be in YYYY-MM-DD format' })
+  @BusinessDate()
   date?: string;
 
   @IsObject()
@@ -85,36 +80,16 @@ export class CollectorHandoverDto {
   note?: string;
 }
 
-export class CounterExpenseDto {
-  @IsString()
-  @IsNotEmpty()
-  note: string;
-
-  @Type(() => Number)
-  @IsNumber({ maxDecimalPlaces: 2 })
-  @Min(0.01)
-  @Max(9999999999)
-  amount: number;
-}
-
 export class CloseCounterDto {
   // Absent: today. A past day may be closed; a day to come may not
-  @IsOptional()
-  @Matches(BUSINESS_DATE, { message: 'date must be in YYYY-MM-DD format' })
+  @BusinessDate()
   date?: string;
 
   @IsObject()
   floatDenominations: DenominationMap; // ₹4,000 float set aside in the drawer reserve
 
   @IsObject()
-  denominations: DenominationMap; // Collected cash handed to the MD
-
-  @IsOptional()
-  @IsArray()
-  @ArrayMaxSize(200)
-  @ValidateNested({ each: true })
-  @Type(() => CounterExpenseDto)
-  expenses?: CounterExpenseDto[];
+  denominations: DenominationMap; // Collected cash: all of it moves to office cash
 
   // Required when the count differs from what the books expect
   @IsOptional()

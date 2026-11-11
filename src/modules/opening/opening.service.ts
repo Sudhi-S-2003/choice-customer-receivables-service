@@ -7,6 +7,9 @@ import { CsvCell, parseCsv, toCsv } from '../../common/utils/csv.util';
 import { addDays, businessDate, financialYearLabel, formatDbDate, isRealDate, toDbDate } from '../../common/utils/date.util';
 import { formatInr, toNumber, ZERO } from '../../common/utils/money.util';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
+import { maskBankName } from '../../common/utils/mask.util';
+import { OfficeCashBookService } from '../office-cash/office-cash-book.service';
+import { TALLY_NAME } from '../office-cash/dto/office-cash.dto';
 import { PostOpeningDto } from './dto/opening.dto';
 
 type Tx = Prisma.TransactionClient;
@@ -15,9 +18,14 @@ type OpeningKind = 'CUSTOMER_BILLS' | 'CASH_BANK';
 const LABEL: Record<OpeningKind, string> = { CUSTOMER_BILLS: 'Customer outstandings', CASH_BANK: 'Cash and bank balances' };
 const COLUMNS: Record<OpeningKind, string[]> = {
   CUSTOMER_BILLS: ['customer', 'bill_ref', 'bill_date', 'due_date', 'amount'],
-  CASH_BANK: ['account', 'kind', 'amount'],
+  // group and sampled_count are optional, for EXPENSE rows: the demo's real-data builder loads Tally's bank ledgers and the
+  // ledgers under its expense groups (with how often sampled cash payments used them) into the bank and expense head lists
+  CASH_BANK: ['account', 'kind', 'amount', 'group', 'sampled_count'],
 };
-const OPTIONAL_COLUMNS = ['due_date'];
+const OPTIONAL_COLUMNS = ['due_date', 'group', 'sampled_count'];
+/** A row naming a Tally expense ledger: it registers an expense head and carries no balance. */
+const EXPENSE_KIND = 'EXPENSE';
+const MAX_SAMPLED_COUNT = 1_000_000;
 const MAX_OPENING_ROWS = 20_000;
 const MAX_REF_LENGTH = 100; // Far above any real bill number; a unique index cannot hold an arbitrarily long one
 const MAX_ACCOUNT_LENGTH = 200;
@@ -45,8 +53,19 @@ interface BillLine {
 
 interface CashBankLine {
   account: string;
-  kind: CashBankKind;
+  kind: CashBankKind | typeof EXPENSE_KIND;
   amount: Prisma.Decimal;
+  group: string | null; // EXPENSE only
+  sampledCount: number | null; // EXPENSE only
+}
+
+/** What the import did to the bank and expense head lists, for the audit line. */
+interface LedgerTally {
+  banksAdded: number;
+  banksNamed: number;
+  headsAdded: number;
+  headsUpdated: number;
+  kept: string[]; // Rows whose list entry already posts to another Tally ledger: left alone, masked
 }
 
 interface Parsed<L> {
@@ -110,7 +129,10 @@ function summarise<L>(rows: OpeningRow[], lines: L[], amountOf: (l: L) => Prisma
  */
 @Injectable()
 export class OpeningService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly officeCash: OfficeCashBookService,
+  ) {}
 
   previewBills(companyId: string, csv: string, query: PaginationQueryDto) {
     return this.parseBills(this.prisma, companyId, csv).then((parsed) => this.toPreview('CUSTOMER_BILLS', parsed, query));
@@ -147,12 +169,13 @@ export class OpeningService {
     return toCsv(COLUMNS.CUSTOMER_BILLS, candidates.filter((_, i) => checked.rows.find((r) => r.line === i + 2)?.ok));
   }
 
-  /** Fixed example rows: a cash ledger, a bank ledger and an overdraft. No master holds these accounts. */
+  /** Fixed example rows: a cash ledger, a bank ledger, an overdraft and an expense ledger. No master holds these accounts. */
   cashBankSampleCsv(): string {
     return toCsv(COLUMNS.CASH_BANK, [
-      ['CASH IN HAND - OFFICE', 'CASH', 25000],
-      ['Bank account (Tally ledger name)', 'BANK', 150000],
-      ['Overdraft account (Tally ledger name)', 'BANK', -50000],
+      ['CASH IN HAND - OFFICE', 'CASH', 25000, '', ''],
+      ['Bank account (Tally ledger name)', 'BANK', 150000, '', ''],
+      ['Overdraft account (Tally ledger name)', 'BANK', -50000, '', ''],
+      ['Expense ledger (Tally ledger name)', EXPENSE_KIND, 0, 'Indirect Expenses', 12],
     ]);
   }
 
@@ -175,6 +198,10 @@ export class OpeningService {
         for (const e of earlier) shift(e.customerId, (e._sum.pending ?? ZERO).negated());
         for (const l of parsed.lines) shift(l.customerId, l.amount);
 
+        const credited = await tx.creditNoteAllocation.count({ where: { bill: { companyId, opening: true } } });
+        if (credited > 0) {
+          throw new ConflictException({ error: ERROR_CODES.OPENING_BLOCKED, message: 'A credit note was already set against an opening bill, so the opening bills can no longer be replaced.' });
+        }
         await tx.customerBill.deleteMany({ where: { companyId, opening: true } });
         await tx.customerBill.createMany({
           data: parsed.lines.map((l) => ({
@@ -209,11 +236,20 @@ export class OpeningService {
 
         const asOf = toDbDate(businessDate());
         await tx.cashBankOpening.deleteMany({ where: { companyId } });
+        const balances = parsed.lines.filter((l): l is CashBankLine & { kind: CashBankKind } => l.kind !== EXPENSE_KIND);
         await tx.cashBankOpening.createMany({
-          data: parsed.lines.map((l) => ({ companyId, account: l.account, kind: l.kind, amount: l.amount, asOf, createdBy: user.id })),
+          data: balances.map((l) => ({ companyId, account: l.account, kind: l.kind, amount: l.amount, asOf, createdBy: user.id })),
         });
 
-        const detail = parsed.lines.map((l) => `${l.account} ${formatInr(l.amount)}`).join(', ');
+        // The CASH rows open the office cash book; a re-import replaces them, or is refused if too much was paid out since
+        const cash = balances.filter((l) => l.kind === CashBankKind.CASH).map((l) => ({ account: l.account, amount: l.amount }));
+        await this.officeCash.replaceOpening(tx, companyId, user.id, businessDate(), cash);
+
+        // BANK rows join the bank list and EXPENSE rows the expense heads, with their Tally names
+        const ledgers = await this.registerTallyLedgers(tx, companyId, parsed.lines);
+
+        // A bank ledger's name can hold its account number
+        const detail = `${balances.map((l) => `${maskBankName(l.account)} ${formatInr(l.amount)}`).join(', ') || 'no balances'}${this.ledgerDetail(ledgers)}`;
         return this.record(tx, companyId, user, 'CASH_BANK', parsed, detail);
       },
       { timeout: POST_TIMEOUT_MS },
@@ -394,8 +430,8 @@ export class OpeningService {
     const seen = new Set<string>();
     dataRows.forEach((r, i) => {
       const line = i + 2;
-      const [account, kindRaw, amountRaw] = COLUMNS.CASH_BANK.map((c) => col(r, c));
-      const cells = [account, kindRaw, amountRaw];
+      const [account, kindRaw, amountRaw, groupRaw, sampledRaw] = COLUMNS.CASH_BANK.map((c) => col(r, c));
+      const cells = [account, kindRaw, amountRaw, groupRaw, sampledRaw];
       const fail = (error: string) => {
         rows.push({ line, ok: false, error, cells, amount: 0 });
       };
@@ -403,15 +439,32 @@ export class OpeningService {
       const kind = kindRaw.toUpperCase();
       if (!account) return fail('Name the cash or bank account (as the Tally ledger)');
       if (account.length > MAX_ACCOUNT_LENGTH) return fail(`The account name is longer than ${MAX_ACCOUNT_LENGTH} characters`);
-      if (kind !== CashBankKind.CASH && kind !== CashBankKind.BANK) return fail('Kind is CASH or BANK');
+      if (!TALLY_NAME.test(account)) return fail('The account name holds a character Tally cannot take');
+      if (kind !== CashBankKind.CASH && kind !== CashBankKind.BANK && kind !== EXPENSE_KIND) return fail('Kind is CASH, BANK or EXPENSE');
+      if (seen.has(norm(account))) return fail(`${account} is on an earlier line`);
+
+      if (kind === EXPENSE_KIND) {
+        const amount = amountRaw ? parseAmount(amountRaw) : ZERO;
+        if (!amount || !amount.isZero()) return fail('An expense ledger carries no opening balance: leave the amount 0');
+        if (groupRaw.length > MAX_ACCOUNT_LENGTH) return fail(`The group is longer than ${MAX_ACCOUNT_LENGTH} characters`);
+        if (groupRaw && !TALLY_NAME.test(groupRaw)) return fail('The group holds a character Tally cannot take');
+        if (sampledRaw && !/^\d+$/.test(sampledRaw)) return fail('sampled_count is a whole number, 0 or more');
+        const sampledCount = sampledRaw ? Number(sampledRaw) : null;
+        if (sampledCount !== null && sampledCount > MAX_SAMPLED_COUNT) return fail('sampled_count is too large');
+        seen.add(norm(account));
+        lines.push({ account, kind, amount: ZERO, group: groupRaw || null, sampledCount });
+        rows.push({ line, ok: true, error: null, cells: [account, kind, '0.00', groupRaw, sampledCount === null ? '' : String(sampledCount)], amount: 0 });
+        return;
+      }
+
+      if (groupRaw || sampledRaw) return fail('group and sampled_count are for EXPENSE rows only');
       const amount = parseAmount(amountRaw);
       if (!amount) return fail('Amount is a number (negative for an overdraft)');
       if (amount.abs().greaterThan(MAX_AMOUNT)) return fail('Amount is too large');
-      if (seen.has(norm(account))) return fail(`${account} is on an earlier line`);
       seen.add(norm(account));
 
-      lines.push({ account, kind, amount });
-      rows.push({ line, ok: true, error: null, cells: [account, kind, amount.toFixed(2)], amount: toNumber(amount) });
+      lines.push({ account, kind, amount, group: null, sampledCount: null });
+      rows.push({ line, ok: true, error: null, cells: [account, kind, amount.toFixed(2), '', ''], amount: toNumber(amount) });
     });
 
     const [state, replaces] = await Promise.all([
@@ -419,6 +472,68 @@ export class OpeningService {
       tx.cashBankOpening.count({ where: { companyId } }),
     ]);
     return summarise(rows, lines, (l) => l.amount, replaces, state?.goLiveAt ? this.goLiveMessage(state.goLiveAt) : null);
+  }
+
+  /**
+   * The demo's real-data builder: a BANK row's account is a Tally bank ledger, an EXPENSE row's a ledger under an expense group.
+   * Matched case-insensitively by Tally name, then by name: a row already on the list gets its Tally name if it had none (and a
+   * head its group and sampled count); a new one is added with name and Tally name alike. A row whose list entry already posts
+   * to another Tally ledger is left alone: the supervisor chose that. Nothing is removed, as vouchers point at these rows.
+   */
+  private async registerTallyLedgers(tx: Tx, companyId: string, lines: CashBankLine[]): Promise<LedgerTally> {
+    const out: LedgerTally = { banksAdded: 0, banksNamed: 0, headsAdded: 0, headsUpdated: 0, kept: [] };
+    const banks = lines.filter((l) => l.kind === CashBankKind.BANK);
+    const heads = lines.filter((l) => l.kind === EXPENSE_KIND);
+    const key = (s: string | null) => (s ?? '').toUpperCase().replace(/\s+/g, ' ').trim();
+    const find = <T extends { name: string; tallyName: string | null }>(rows: T[], account: string) =>
+      rows.find((r) => r.tallyName && key(r.tallyName) === key(account)) ?? rows.find((r) => key(r.name) === key(account)) ?? null;
+
+    if (banks.length) {
+      const rows = await tx.bankAccount.findMany({ where: { companyId } });
+      for (const l of banks) {
+        const hit = find(rows, l.account);
+        if (!hit) {
+          rows.push(await tx.bankAccount.create({ data: { companyId, name: l.account, tallyName: l.account } }));
+          out.banksAdded++;
+        } else if (!hit.tallyName) {
+          Object.assign(hit, await tx.bankAccount.update({ where: { id: hit.id }, data: { tallyName: l.account } }));
+          out.banksNamed++;
+        } else if (key(hit.tallyName) !== key(l.account)) out.kept.push(maskBankName(l.account));
+      }
+    }
+    if (heads.length) {
+      const rows = await tx.expenseHead.findMany({ where: { companyId } });
+      for (const l of heads) {
+        const hit = find(rows, l.account);
+        if (!hit) {
+          rows.push(await tx.expenseHead.create({ data: { companyId, name: l.account, tallyName: l.account, group: l.group, sampledCount: l.sampledCount ?? 0 } }));
+          out.headsAdded++;
+          continue;
+        }
+        if (hit.tallyName && key(hit.tallyName) !== key(l.account)) {
+          out.kept.push(l.account);
+          continue;
+        }
+        const data: Prisma.ExpenseHeadUpdateInput = {};
+        if (!hit.tallyName) data.tallyName = l.account;
+        if (l.group !== null && l.group !== hit.group) data.group = l.group;
+        if (l.sampledCount !== null && l.sampledCount !== hit.sampledCount) data.sampledCount = l.sampledCount;
+        if (Object.keys(data).length) {
+          Object.assign(hit, await tx.expenseHead.update({ where: { id: hit.id }, data }));
+          out.headsUpdated++;
+        }
+      }
+    }
+    return out;
+  }
+
+  private ledgerDetail(t: LedgerTally) {
+    const parts = [
+      t.banksAdded || t.banksNamed ? `bank list: ${t.banksAdded} added, ${t.banksNamed} given a Tally name` : '',
+      t.headsAdded || t.headsUpdated ? `expense heads: ${t.headsAdded} added, ${t.headsUpdated} updated` : '',
+      t.kept.length ? `kept on another Tally ledger: ${t.kept.join(', ')}` : '',
+    ].filter(Boolean);
+    return parts.length ? `; ${parts.join('; ')}` : '';
   }
 
   /** Resolves file references by code, then Tally ledger name, then name. Only the customers the file names are loaded. */

@@ -11,6 +11,8 @@ import { runWithLogContext } from '../../infrastructure/logging/log-context';
 import { requestLogContext, requestPath, requestRoute } from '../../infrastructure/logging/request-logging';
 
 const JSON_PARSE_ERROR = /\b(in|after) JSON\b|JSON input|not valid JSON/;
+// Prisma gave up on a transaction, usually a burst on one cash book. It rolled back, so the same request can simply be sent again.
+const PRISMA_TRANSACTION_TIMEOUT = 'P2028';
 
 function clientErrorStatus(exception: unknown): number | null {
   if (exception instanceof HttpException || !(exception instanceof Error)) return null;
@@ -29,10 +31,11 @@ export class HttpExceptionFilter implements ExceptionFilter {
 
     // Fastify and its plugins raise their own errors for a client's mistake: too large, bad media type, empty JSON
     const clientStatus = clientErrorStatus(exception);
+    const busy = (exception as { code?: unknown } | null)?.code === PRISMA_TRANSACTION_TIMEOUT;
     const status =
       exception instanceof HttpException
         ? exception.getStatus()
-        : clientStatus ?? HttpStatus.INTERNAL_SERVER_ERROR;
+        : clientStatus ?? (busy ? HttpStatus.SERVICE_UNAVAILABLE : HttpStatus.INTERNAL_SERVER_ERROR);
 
     const exceptionResponse =
       exception instanceof HttpException ? exception.getResponse() : null;
@@ -40,6 +43,11 @@ export class HttpExceptionFilter implements ExceptionFilter {
     let errorCode = 'INTERNAL_SERVER_ERROR';
     let errorMessage = 'An unexpected error occurred';
     let details: any = null;
+
+    if (busy) {
+      errorCode = 'SERVICE_BUSY';
+      errorMessage = 'Too many requests at once. Nothing was saved: send the same request again.';
+    }
 
     if (clientStatus) {
       errorCode = (exception as { code?: string }).code ?? 'BAD_REQUEST';

@@ -1,0 +1,1157 @@
+/**
+ * In-process exercise of what can run without PostgreSQL, Redis or Kafka: the demo's office cash and closing cases (a4.test.ts),
+ * reversal, idempotency, company scope, masking and validation, on a fake Prisma. The fake models the row semantics the real SQL
+ * promises; it does not prove the SQL itself. test/office-cash-concurrency.ts does, on a throwaway database.
+ *
+ *   npx ts-node test/exercise.ts
+ */
+import 'reflect-metadata';
+import * as assert from 'assert';
+import { readdirSync, readFileSync, statSync } from 'fs';
+import { join } from 'path';
+import { ForbiddenException, HttpException, Logger, ValidationPipe } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import { CashBankKind, Prisma } from '@prisma/client';
+import { dec, ZERO } from '../src/common/utils/money.util';
+import { businessDate, financialYearLabel, toDbDate } from '../src/common/utils/date.util';
+import { maskBankName } from '../src/common/utils/mask.util';
+import { CASH_RULES, ERROR_CODES, KAFKA_EVENTS } from '../src/common/constants/business.constants';
+import { PERMISSIONS } from '../src/common/constants/permissions.constant';
+import { PERMISSIONS_KEY } from '../src/common/decorators/permissions.decorator';
+import { RequestUser } from '../src/common/decorators/current-user.decorator';
+import { PermissionsGuard } from '../src/common/guards/permissions.guard';
+import { OutboxService } from '../src/infrastructure/messaging/outbox.service';
+import { ComplianceSettingsReaderService } from '../src/infrastructure/readers/compliance-settings-reader.service';
+import { CounterService } from '../src/modules/counter/counter.service';
+import { CloseCounterDto } from '../src/modules/counter/dto/counter.dto';
+import { OpeningService } from '../src/modules/opening/opening.service';
+import { OfficeCashBookService } from '../src/modules/office-cash/office-cash-book.service';
+import { OfficeCashController } from '../src/modules/office-cash/office-cash.controller';
+import { OfficeCashService } from '../src/modules/office-cash/office-cash.service';
+import { ApprovePettyDto, CashToMdDto, ContraDto, RaisePettyDto, RejectPettyDto, ReverseVoucherDto, SaveBankDto, SaveHeadDto, SaveListItemDto } from '../src/modules/office-cash/dto/office-cash.dto';
+import { UpdateCustomerDto, UpdateCustomerEmailDto } from '../src/modules/customers/dto/customer.dto';
+
+Logger.overrideLogger(false);
+
+const results: { name: string; ok: boolean; error?: string }[] = [];
+
+async function check(name: string, run: () => unknown | Promise<unknown>) {
+  try {
+    await run();
+    results.push({ name, ok: true });
+  } catch (err: any) {
+    results.push({ name, ok: false, error: err?.message ?? String(err) });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// A fake Prisma: rows in arrays, unique keys, rollback on a throw
+// ---------------------------------------------------------------------------
+
+type Row = Record<string, any>;
+
+const isDecimal = (v: unknown) => Prisma.Decimal.isDecimal(v);
+const isPlain = (v: unknown) => !!v && typeof v === 'object' && !(v instanceof Date) && !isDecimal(v) && !Array.isArray(v);
+
+function same(a: any, b: any) {
+  if (a instanceof Date && b instanceof Date) return a.getTime() === b.getTime();
+  if (isDecimal(a) || isDecimal(b)) return a !== null && a !== undefined && b !== null && b !== undefined && dec(a).equals(dec(b));
+  return (a ?? null) === (b ?? null);
+}
+
+function compare(a: any, b: any) {
+  if (a instanceof Date) return a.getTime() - b.getTime();
+  if (isDecimal(a) || isDecimal(b)) return dec(a).comparedTo(dec(b));
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function matches(row: Row, where: Row = {}): boolean {
+  return Object.entries(where).every(([key, want]) => {
+    if (key === 'OR') return (want as Row[]).some((w) => matches(row, w));
+    if (!isPlain(want)) return same(row[key], want);
+    return Object.entries(want as Row).every(([op, value]) => {
+      if (op === 'not') return !same(row[key], value);
+      if (op === 'in') return (value as any[]).some((x) => same(row[key], x));
+      if (row[key] === null || row[key] === undefined) return false;
+      if (op === 'gt') return compare(row[key], value) > 0;
+      if (op === 'gte') return compare(row[key], value) >= 0;
+      if (op === 'lt') return compare(row[key], value) < 0;
+      if (op === 'some') return true;
+      throw new Error(`fake where: ${op}`);
+    });
+  });
+}
+
+/** { companyId_sourceRequestId: { ... } } and { id } alike */
+function flatten(where: Row): Row {
+  const out: Row = {};
+  for (const [k, v] of Object.entries(where)) {
+    if (k.includes('_') && isPlain(v)) Object.assign(out, v);
+    else out[k] = v;
+  }
+  return out;
+}
+
+function sorted(rows: Row[], orderBy?: Row | Row[]) {
+  const orders = orderBy ? (Array.isArray(orderBy) ? orderBy : [orderBy]) : [];
+  return [...rows].sort((a, b) => {
+    for (const order of orders) {
+      const [field, dir] = Object.entries(order)[0] as [string, string];
+      const c = compare(a[field], b[field]);
+      if (c) return dir === 'asc' ? c : -c;
+    }
+    return 0;
+  });
+}
+
+function uniqueError(target: string) {
+  return new Prisma.PrismaClientKnownRequestError('Unique constraint failed', { code: 'P2002', clientVersion: 'fake', meta: { target: [target] } });
+}
+
+interface TableOptions {
+  unique?: ((r: Row) => string | null)[];
+  uniqueNames?: string[];
+  defaults?: () => Row;
+  include?: Record<string, (row: Row) => Row | null>;
+}
+
+class FakeDb {
+  tables: Record<string, Row[]> = {};
+  sequences: Record<string, number> = {};
+  private seq = 0;
+  private ids = 0;
+
+  constructor(private readonly opts: Record<string, TableOptions>) {}
+
+  rows(name: string) {
+    return (this.tables[name] ??= []);
+  }
+
+  nextSeq() {
+    return ++this.seq;
+  }
+
+  nextId(prefix: string) {
+    return `${prefix}-${++this.ids}`;
+  }
+
+  table(name: string) {
+    const db = this;
+    const o = db.opts[name] ?? {};
+    const withIncludes = (row: Row | null, include?: Row) => {
+      if (!row || !include) return row;
+      const out = { ...row };
+      for (const key of Object.keys(include)) {
+        if (o.include?.[key]) out[key] = o.include[key](row);
+      }
+      return out;
+    };
+    const assertUnique = (row: Row, except?: Row) => {
+      (o.unique ?? []).forEach((key, i) => {
+        const value = key(row);
+        if (value === null) return;
+        if (db.rows(name).some((r) => r !== except && key(r) === value)) throw uniqueError(o.uniqueNames?.[i] ?? `${name}_unique_${i}`);
+      });
+    };
+    return {
+      findUnique: async ({ where, include }: Row) => withIncludes(db.rows(name).find((r) => matches(r, flatten(where))) ?? null, include),
+      findUniqueOrThrow: async ({ where, include }: Row) => {
+        const row = db.rows(name).find((r) => matches(r, flatten(where)));
+        if (!row) throw new Error(`${name} not found`);
+        return withIncludes(row, include);
+      },
+      findFirst: async ({ where, orderBy, include }: Row) => withIncludes(sorted(db.rows(name).filter((r) => matches(r, where)), orderBy)[0] ?? null, include),
+      findMany: async ({ where, orderBy, take, include }: Row = {}) =>
+        sorted(db.rows(name).filter((r) => matches(r, where)), orderBy)
+          .slice(0, take ?? undefined)
+          .map((r) => withIncludes(r, include)!),
+      count: async ({ where }: Row = {}) => db.rows(name).filter((r) => matches(r, where)).length,
+      aggregate: async ({ where, _sum, _count }: Row) => {
+        const rows = db.rows(name).filter((r) => matches(r, where));
+        const sum: Row = {};
+        for (const field of Object.keys(_sum ?? {})) {
+          const present = rows.filter((r) => r[field] !== null && r[field] !== undefined);
+          sum[field] = present.length ? present.reduce((acc, r) => acc.plus(dec(r[field])), ZERO) : null;
+        }
+        return { _sum: sum, _count: _count ? { _all: rows.length } : undefined };
+      },
+      create: async ({ data }: Row) => {
+        const row: Row = { id: db.nextId(name), createdAt: new Date(), ...(o.defaults?.() ?? {}), ...data };
+        assertUnique(row);
+        db.rows(name).push(row);
+        return row;
+      },
+      createMany: async ({ data }: Row) => {
+        for (const d of data) db.rows(name).push({ id: db.nextId(name), createdAt: new Date(), ...d });
+        return { count: data.length };
+      },
+      update: async ({ where, data }: Row) => {
+        const row = db.rows(name).find((r) => matches(r, flatten(where)));
+        if (!row) throw new Error(`${name} not found`);
+        assertUnique({ ...row, ...data }, row);
+        Object.assign(row, data);
+        return row;
+      },
+      updateMany: async ({ where, data }: Row) => {
+        const rows = db.rows(name).filter((r) => matches(r, where));
+        rows.forEach((r) => Object.assign(r, data));
+        return { count: rows.length };
+      },
+      deleteMany: async ({ where }: Row) => {
+        const keep = db.rows(name).filter((r) => !matches(r, where));
+        const count = db.rows(name).length - keep.length;
+        db.tables[name] = keep;
+        return { count };
+      },
+      upsert: async ({ where, create, update }: Row) => {
+        const row = db.rows(name).find((r) => matches(r, flatten(where)));
+        if (row) return Object.assign(row, update);
+        const made = { id: db.nextId(name), ...create };
+        db.rows(name).push(made);
+        return made;
+      },
+    };
+  }
+}
+
+function bookSql(db: FakeDb, sql: string, values: any[]): any {
+  const book = (companyId: string) => db.rows('officeCashBook').find((b) => b.companyId === companyId);
+  if (sql.includes('INSERT INTO document_sequences')) {
+    const key = values[0] as string;
+    db.sequences[key] = (db.sequences[key] ?? 0) + 1;
+    return [{ issued: db.sequences[key] }];
+  }
+  if (sql.includes('balance = balance -')) {
+    const [amount, companyId] = [dec(values[0]), values[1] as string];
+    const row = book(companyId);
+    if (!row || dec(row.balance).lt(amount)) return [];
+    row.balance = dec(row.balance).minus(amount);
+    return [{ balance: row.balance, at: new Date() }];
+  }
+  if (sql.includes('INSERT INTO office_cash_books') && sql.includes('DO NOTHING')) {
+    if (!book(values[0])) db.rows('officeCashBook').push({ companyId: values[0], balance: ZERO });
+    return 1;
+  }
+  if (sql.includes('INSERT INTO office_cash_books')) {
+    const [companyId, amount] = [values[0] as string, dec(values[1])];
+    let row = book(companyId);
+    if (!row) db.rows('officeCashBook').push((row = { companyId, balance: ZERO }));
+    row.balance = dec(row.balance).plus(amount);
+    return [{ balance: row.balance, at: new Date() }];
+  }
+  if (sql.includes('balance = balance +')) {
+    const [delta, companyId] = [dec(values[0]), values[1] as string];
+    const row = book(companyId);
+    if (!row || dec(row.balance).plus(delta).lt(0)) return [];
+    row.balance = dec(row.balance).plus(delta);
+    return [{ balance: row.balance }];
+  }
+  if (sql.includes('NULL::numeric AS moved')) return [{ moved: null }];
+  if (sql.includes('FROM office_cash_entries')) {
+    let balance = ZERO;
+    const lines = sorted(db.rows('officeCashEntry').filter((e) => e.companyId === values[0]), [{ at: 'asc' }, { seq: 'asc' }]).map((e) => {
+      balance = balance.plus(e.cashIn).minus(e.cashOut);
+      return { ...e, balance };
+    });
+    // Keyset reads of GET /office-cash/entries: [companyId, at, at, seq(, limit)]
+    const newer = (e: Row) => e.at.getTime() > new Date(values[1]).getTime() || (e.at.getTime() === new Date(values[1]).getTime() && Number(e.seq) >= Number(values[3]));
+    if (sql.includes('SUM(')) return [{ moved: lines.filter(newer).reduce((acc, e: Row) => acc.plus(e.cashIn).minus(e.cashOut), ZERO) }];
+    const newestFirst = values.length === 5 ? lines.reverse().filter((e) => !newer(e)) : lines.reverse();
+    return newestFirst.slice(0, values[values.length - 1] as number);
+  }
+  if (sql.includes('FOR UPDATE')) return [];
+  throw new Error(`fake SQL: ${sql.slice(0, 80)}`);
+}
+
+const MODELS = ['officeCashBook', 'officeCashEntry', 'mdCashVoucher', 'contraVoucher', 'pettyVoucher', 'bankAccount', 'expenseHead', 'customerAuditLog', 'outboxEvent', 'counterOpening', 'counterClosing', 'receipt', 'cashHandover', 'openingBalanceState', 'cashBankOpening', 'openingImportLog', 'documentSequence'];
+
+function fakePrisma() {
+  const voucherKeys = [(r: Row) => `${r.companyId}:${r.voucherNo}`, (r: Row) => `${r.companyId}:${r.sourceRequestId}`];
+  const voucherNames = ['voucherNo', 'sourceRequestId'];
+  const listKeys = [
+    (r: Row) => `${r.companyId}:${String(r.name).toUpperCase()}`,
+    (r: Row) => (r.sourceRequestId ? `${r.companyId}:${r.sourceRequestId}` : null),
+    (r: Row) => (r.tallyName ? `${r.companyId}:${String(r.tallyName).toUpperCase()}` : null),
+  ];
+  const listNames = ['bank_accounts_companyId_name_ci', 'sourceRequestId', 'bank_accounts_companyId_tallyName_ci'];
+  const db: FakeDb = new FakeDb({
+    officeCashEntry: { defaults: () => ({ seq: db.nextSeq(), at: new Date(), cashIn: ZERO, cashOut: ZERO, reversesEntryId: null }), unique: [(r) => r.reversesEntryId ?? null], uniqueNames: ['reversesEntryId'] },
+    mdCashVoucher: { unique: voucherKeys, uniqueNames: voucherNames, defaults: () => ({ reversedAt: null, reversedBy: null, reversalReason: null, reversalRequestId: null }) },
+    contraVoucher: {
+      unique: voucherKeys,
+      uniqueNames: voucherNames,
+      defaults: () => ({ reversedAt: null, reversedBy: null, reversalReason: null, reversalRequestId: null }),
+      include: { fromBank: (r) => db.rows('bankAccount').find((b) => b.id === r.fromBankId) ?? null, toBank: (r) => db.rows('bankAccount').find((b) => b.id === r.toBankId) ?? null },
+    },
+    pettyVoucher: {
+      unique: voucherKeys,
+      uniqueNames: voucherNames,
+      defaults: () => ({ decidedBy: null, decidedAt: null, decisionNote: null, decisionRequestId: null, paidAt: null, reversedAt: null, reversedBy: null, reversalReason: null, reversalRequestId: null }),
+      include: { head: (r) => db.rows('expenseHead').find((h) => h.id === r.headId) ?? null },
+    },
+    bankAccount: { unique: listKeys, uniqueNames: listNames, defaults: () => ({ active: true, tallyName: null }) },
+    expenseHead: { unique: listKeys, uniqueNames: listNames, defaults: () => ({ active: true, tallyName: null, group: null, sampledCount: 0 }) },
+    counterOpening: { defaults: () => ({ openedAt: new Date() }) },
+    counterClosing: { unique: [(r) => `${r.companyId}:${r.date.toISOString()}:${r.counterId}`], uniqueNames: ['date'], defaults: () => ({ closedAt: new Date() }) },
+  });
+
+  const prisma: any = {
+    db,
+    $queryRaw: async (strings: TemplateStringsArray, ...values: any[]) => bookSql(db, strings.join('?'), values),
+    $executeRaw: async (strings: TemplateStringsArray, ...values: any[]) => bookSql(db, strings.join('?'), values),
+    $transaction: async (arg: any) => {
+      if (Array.isArray(arg)) return Promise.all(arg);
+      const saved = Object.fromEntries(Object.entries(db.tables).map(([k, rows]) => [k, rows.map((r) => ({ ...r }))]));
+      const sequences = { ...db.sequences };
+      try {
+        return await arg(prisma);
+      } catch (err) {
+        db.tables = saved;
+        db.sequences = sequences;
+        throw err;
+      }
+    },
+  };
+  for (const model of MODELS) prisma[model] = db.table(model);
+  return prisma;
+}
+
+// ---------------------------------------------------------------------------
+// The people and the services
+// ---------------------------------------------------------------------------
+
+const person = (id: string, name: string, roleCode: string, permissions: string[], companies = ['CTL', 'FS']): RequestUser => ({ id, code: id, name, email: `${id}@x`, roleId: roleCode, roleCode, roleName: roleCode, permissions, sessionId: 's', companies });
+
+const BILLING_PERMISSIONS = [PERMISSIONS.OFFICE_CASH_VIEW, PERMISSIONS.OFFICE_CASH_MD_PAYOUT, PERMISSIONS.OFFICE_CASH_CONTRA, PERMISSIONS.PETTY_CASH_RAISE, PERMISSIONS.CASH_DESK_RECONCILE, PERMISSIONS.CASH_DESK_CLOSE];
+const ANJALI = person('usr-anjali', 'Anjali M (Billing)', 'BILLING', BILLING_PERMISSIONS);
+const ARUN = person('usr-arun', 'Arun (Supervisor)', 'ADMIN', ['*']);
+const MOHAN = person('usr-mohan', 'Mohan (MD)', 'MD', [PERMISSIONS.OFFICE_CASH_VIEW]);
+const MANOJ = person('usr-manoj', 'Manoj K (Inventory)', 'INVENTORY', []);
+
+const FY = financialYearLabel();
+const today = () => businessDate();
+const FLOAT = { '500': 8 };
+const SETTINGS = { warnPct: 80, overdueGraceDays: 30, changeFloat: dec(4000), creditNoteLimit: dec(5000), pettyCashLimit: dec(2000), officeCashLedger: 'CASH IN HAND - OFFICE', mdCashLedger: 'CASH TAKEN BY MD' };
+
+let keySeq = 0;
+const key = () => `req-${++keySeq}`;
+
+function world(opening = 10000) {
+  const prisma = fakePrisma();
+  const db: FakeDb = prisma.db;
+  const settings: any = { getSettings: async () => SETTINGS };
+  const staff: any = { namesOf: async (ids: string[]) => new Map(ids.filter(Boolean).map((id) => [id, `${id} (Role)`])) };
+  const book = new OfficeCashBookService(new OutboxService());
+  const office = new OfficeCashService(prisma, book, settings, staff, new OutboxService());
+  const supplierPayments: any[] = [];
+  const procurement: any = { counterPayments: async () => supplierPayments };
+  const logistics: any = { tripsOf: async () => new Map(), countCollectorTrips: async () => 0 };
+  const orders: any = { ordersOf: async () => new Map() };
+  const counter = new CounterService(prisma, new OutboxService(), settings, logistics, orders, procurement, staff, book);
+  const openingService = new OpeningService(prisma, book);
+
+  for (const companyId of ['CTL', 'FS']) {
+    if (opening > 0) {
+      db.rows('officeCashBook').push({ companyId, balance: dec(opening) });
+      db.rows('officeCashEntry').push({ id: `ofc-opening-${companyId}`, seq: db.nextSeq(), companyId, at: new Date(Date.now() - 86400000), date: toDbDate(today()), kind: 'OPENING', ref: 'OPENING', cashIn: dec(opening), cashOut: ZERO, narration: 'Opening balance (DEMO)', actorId: 'usr-arun', closingId: null, voucherId: null, creditNoteId: null, reversesEntryId: null });
+    }
+  }
+  db.rows('bankAccount').push(
+    { id: 'bank-1', companyId: 'CTL', name: 'Anantha Demo Bank', tallyName: null, active: true },
+    { id: 'bank-2', companyId: 'CTL', name: 'Malabar Demo Bank', tallyName: null, active: true },
+    { id: 'bank-fs', companyId: 'FS', name: 'Pettah Demo Bank', tallyName: null, active: true },
+  );
+  db.rows('expenseHead').push(
+    { id: 'head-01', companyId: 'CTL', name: 'Loading and unloading', tallyName: null, group: null, sampledCount: 0, active: true },
+    { id: 'head-05', companyId: 'CTL', name: 'Tea and snacks', tallyName: null, group: null, sampledCount: 0, active: true },
+    { id: 'head-fs', companyId: 'FS', name: 'Courier', tallyName: null, group: null, sampledCount: 0, active: true },
+  );
+
+  const balance = (companyId = 'CTL') => Number(dec(db.rows('officeCashBook').find((b) => b.companyId === companyId)?.balance).toFixed(2));
+  const lines = (companyId = 'CTL') => sorted(db.rows('officeCashEntry').filter((e) => e.companyId === companyId), [{ at: 'asc' }, { seq: 'asc' }]);
+  const events = () => db.rows('outboxEvent').map((e) => e.value as Row);
+  const auditTexts = () => db.rows('customerAuditLog').map((a) => a.detail as string);
+  const cashToMd = (amount: number, user = ANJALI, note?: string) => office.cashToMd('CTL', user, { sourceRequestId: key(), amount, note });
+  const contra = (body: Partial<ContraDto>, user = ANJALI) => office.recordContra('CTL', user, { sourceRequestId: key(), type: 'DEPOSIT', amount: 1, ...body } as ContraDto);
+  const petty = (amount: number, headId = 'head-01', paidTo = 'Crew', user = ANJALI) => office.raisePetty('CTL', user, { sourceRequestId: key(), headId, paidTo, amount });
+  const openToday = () => counter.openCounter('CTL', ANJALI, { denominations: FLOAT });
+  return { prisma, db, office, counter, book, openingService, supplierPayments, balance, lines, events, auditTexts, cashToMd, contra, petty, openToday };
+}
+
+async function refuses(run: () => unknown, status: number, code: string, message?: RegExp) {
+  try {
+    await run();
+  } catch (err: any) {
+    assert.ok(err instanceof HttpException, `expected an HTTP refusal, got ${err?.message}`);
+    assert.strictEqual(err.getStatus(), status, `status ${err.getStatus()}: ${err.message}`);
+    const body = err.getResponse() as Row;
+    assert.strictEqual(body.error, code);
+    if (message) assert.match(String(body.message), message);
+    return body;
+  }
+  throw new Error(`expected ${status} ${code}, but it went through`);
+}
+
+async function validates(dto: any, value: Row) {
+  const pipe = new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true });
+  return pipe.transform(value, { type: 'body', metatype: dto });
+}
+
+async function invalid(dto: any, value: Row) {
+  try {
+    await validates(dto, value);
+  } catch {
+    return;
+  }
+  throw new Error(`expected 400 for ${JSON.stringify(value)}`);
+}
+
+function guardAllows(method: keyof OfficeCashController, user: RequestUser) {
+  const guard = new PermissionsGuard(new Reflector());
+  const handler = OfficeCashController.prototype[method] as any;
+  const context: any = { getHandler: () => handler, getClass: () => OfficeCashController, switchToHttp: () => ({ getRequest: () => ({ user }) }) };
+  try {
+    return guard.canActivate(context);
+  } catch (err) {
+    if (err instanceof ForbiddenException) return false;
+    throw err;
+  }
+}
+
+async function main() {
+  // ----------------------------------------------------------------
+  // Closing (a4.test.ts: counter closing moves the counted cash in)
+  // ----------------------------------------------------------------
+  await check('closing moves the counted cash in, float outside, supplier cash off the expected figure, petty cash not in it', async () => {
+    const w = world();
+    w.db.rows('receipt').push({ id: 'r1', companyId: 'CTL', context: 'COUNTER', cashCustody: 'DESK', cashAmount: dec(544), createdAt: new Date(), receiptNo: 'RCT-1', orderId: null, total: dec(544), change: ZERO });
+    w.supplierPayments.push({ paymentId: 'pay-1', voucherNo: 'PAY-00001/26-27', supplierName: 'Supplier', amount: dec(44) });
+    await w.openToday();
+    await w.petty(120, 'head-05', 'Tea stall');
+    const day: any = await w.counter.getDay('CTL');
+    assert.strictEqual(day.cashSales, 544);
+    assert.strictEqual(day.supplierCash, 44);
+    assert.strictEqual(day.officeCash, 9880);
+    assert.deepStrictEqual(day.pettyToday.map((p: Row) => p.amount), [120]);
+    assert.strictEqual(day.expectedCash, 500);
+    assert.ok(!('expensesCash' in day));
+    const c: any = await w.counter.closeCounter('CTL', ANJALI, { floatDenominations: FLOAT, denominations: { '500': 1 } });
+    assert.strictEqual(c.expectedCash, 500);
+    assert.strictEqual(c.countedCash, 500);
+    assert.strictEqual(c.variance, 0);
+    assert.strictEqual(c.cashToOffice, 500);
+    assert.ok(!('cashHandedToMd' in c));
+    assert.deepStrictEqual(c.expenses.map((e: Row) => [e.paymentId, e.amount]), [['pay-1', 44]]);
+    assert.strictEqual(w.balance(), 10380);
+    const last = w.lines().at(-1)!;
+    assert.strictEqual(last.kind, 'COUNTER_CLOSING');
+    assert.strictEqual(last.ref, today());
+    assert.ok(dec(last.cashIn).equals(500));
+    assert.strictEqual(last.closingId, c.id);
+    assert.ok(w.auditTexts().some((t) => t.includes('moved to office cash')));
+    const closed = w.events().find((e) => e.eventType === KAFKA_EVENTS.COUNTER_CLOSED)!;
+    assert.strictEqual(closed.cashToOffice, 500);
+    assert.ok(!('cashHandedToMd' in closed));
+  });
+
+  await check('a shortage needs a note; the count, not the expected figure, reaches the book', async () => {
+    const w = world();
+    w.db.rows('receipt').push({ id: 'r1', companyId: 'CTL', context: 'COUNTER', cashCustody: 'DESK', cashAmount: dec(500), createdAt: new Date() });
+    await w.openToday();
+    await refuses(() => w.counter.closeCounter('CTL', ANJALI, { floatDenominations: FLOAT, denominations: { '200': 2 } }), 400, ERROR_CODES.NOTE_REQUIRED);
+    assert.strictEqual(w.balance(), 10000);
+    const c: any = await w.counter.closeCounter('CTL', ANJALI, { floatDenominations: FLOAT, denominations: { '200': 2 }, notes: 'Short' });
+    assert.strictEqual(c.variance, -100);
+    assert.strictEqual(w.balance(), 10400);
+  });
+
+  await check('a closing with nothing counted posts no line; a second closing of the day is refused and moves nothing', async () => {
+    const w = world();
+    await w.openToday();
+    await w.counter.closeCounter('CTL', ANJALI, { floatDenominations: FLOAT, denominations: {} });
+    assert.strictEqual(w.lines().filter((e) => e.kind === 'COUNTER_CLOSING').length, 0);
+    await refuses(() => w.counter.closeCounter('CTL', ANJALI, { floatDenominations: FLOAT, denominations: { '500': 1 } }), 409, ERROR_CODES.COUNTER_ALREADY_CLOSED);
+    assert.strictEqual(w.balance(), 10000);
+  });
+
+  await check('a backdated closing keeps its own date but takes its place in posting order', async () => {
+    const w = world();
+    const yesterday = businessDate(new Date(Date.now() - 86400000));
+    await w.cashToMd(100);
+    await w.counter.openCounter('CTL', ANJALI, { date: yesterday, denominations: FLOAT });
+    w.db.rows('receipt').push({ id: 'r1', companyId: 'CTL', context: 'COUNTER', cashCustody: 'DESK', cashAmount: dec(500), createdAt: new Date(Date.now() - 86400000) });
+    await w.counter.closeCounter('CTL', ANJALI, { date: yesterday, floatDenominations: FLOAT, denominations: { '500': 1 }, notes: 'Late' });
+    const last = w.lines().at(-1)!;
+    assert.strictEqual(last.kind, 'COUNTER_CLOSING');
+    assert.strictEqual(last.ref, yesterday);
+    assert.ok(same(last.date, toDbDate(yesterday)));
+    assert.ok(last.seq > w.lines().find((e) => e.kind === 'CASH_TO_MD')!.seq);
+  });
+
+  await check('free-text expenses are gone: the closing body refuses them', async () => {
+    await invalid(CloseCounterDto, { floatDenominations: FLOAT, denominations: {}, expenses: [{ note: 'Tea', amount: 10 }] });
+    await validates(CloseCounterDto, { floatDenominations: FLOAT, denominations: {} });
+  });
+
+  // ----------------------------------------------------------------
+  // Cash to the MD
+  // ----------------------------------------------------------------
+  await check('cash to the MD: a numbered Payment, any amount the office holds, never below zero', async () => {
+    const w = world();
+    const v: any = await w.cashToMd(4000);
+    assert.strictEqual(v.voucherNo, `CMD-00001/${FY}`);
+    assert.strictEqual(v.debitLedger, 'CASH TAKEN BY MD');
+    assert.strictEqual(v.creditLedger, 'CASH IN HAND - OFFICE');
+    assert.strictEqual(v.createdBy, ANJALI.id);
+    assert.strictEqual(((await w.cashToMd(1000, ARUN, 'Rent')) as any).voucherNo, `CMD-00002/${FY}`);
+    assert.strictEqual(w.balance(), 5000);
+    await refuses(() => w.cashToMd(5001), 409, ERROR_CODES.OFFICE_CASH_SHORT, /Office cash holds ₹5,000\.00/);
+    assert.strictEqual(w.balance(), 5000);
+    assert.strictEqual(w.db.rows('mdCashVoucher').length, 2);
+    // A refused payment burns no number
+    assert.strictEqual(((await w.cashToMd(5000)) as any).voucherNo, `CMD-00003/${FY}`);
+    assert.strictEqual(w.balance(), 0);
+    assert.ok(w.auditTexts().some((t) => t.startsWith(`CMD-00001/${FY}: ₹4,000.00 to the MD`)));
+  });
+
+  await check('who may do what: billing and the supervisor pay the MD, godown and the MD itself cannot', async () => {
+    assert.ok(guardAllows('cashToMd', ANJALI));
+    assert.ok(guardAllows('cashToMd', ARUN));
+    assert.ok(!guardAllows('cashToMd', MANOJ));
+    assert.ok(!guardAllows('cashToMd', MOHAN));
+    assert.ok(guardAllows('overview', MOHAN));
+    assert.ok(!guardAllows('overview', MANOJ));
+    assert.ok(!guardAllows('reverse', ANJALI));
+    assert.ok(guardAllows('reverse', ARUN));
+    assert.ok(!guardAllows('approvePetty', ANJALI));
+    assert.ok(guardAllows('approvePetty', ARUN));
+    assert.ok(!guardAllows('saveBank', ANJALI));
+    assert.ok(guardAllows('saveBank', ARUN));
+    assert.ok(guardAllows('lists', ANJALI));
+    assert.ok(!guardAllows('lists', MANOJ));
+    for (const method of ['overview', 'lists', 'cashToMd', 'contra', 'raisePetty', 'approvePetty', 'rejectPetty', 'reverse', 'saveBank', 'saveHead'] as const) {
+      assert.ok(Reflect.getMetadata(PERMISSIONS_KEY, OfficeCashController.prototype[method])?.length > 0, `${method} has no permission`);
+    }
+  });
+
+  // ----------------------------------------------------------------
+  // Contra
+  // ----------------------------------------------------------------
+  await check('Contra: cash to a bank, from a bank, and bank to bank, which moves no office cash', async () => {
+    const w = world();
+    const dep: any = await w.contra({ type: 'DEPOSIT', amount: 3000, toBankId: 'bank-1', reference: 'Slip 44' });
+    assert.strictEqual(dep.voucherNo, `CTR-00001/${FY}`);
+    assert.strictEqual(dep.fromBankId, null);
+    assert.strictEqual(dep.toBankId, 'bank-1');
+    assert.strictEqual(w.balance(), 7000);
+    await w.contra({ type: 'WITHDRAWAL', amount: 500, fromBankId: 'bank-2' }, ARUN);
+    assert.strictEqual(w.balance(), 7500);
+    const lineCount = w.lines().length;
+    const eventCount = w.events().length;
+    await w.contra({ type: 'BANK_TO_BANK', amount: 99999, fromBankId: 'bank-1', toBankId: 'bank-2' });
+    assert.strictEqual(w.balance(), 7500);
+    assert.strictEqual(w.lines().length, lineCount);
+    assert.strictEqual(w.events().length, eventCount);
+    assert.strictEqual(w.lines().filter((r) => r.kind === 'BANK_DEPOSIT' || r.kind === 'BANK_WITHDRAWAL').length, 2);
+    await refuses(() => w.contra({ type: 'DEPOSIT', amount: 9000, toBankId: 'bank-1' }), 409, ERROR_CODES.OFFICE_CASH_SHORT, /Office cash holds/);
+    await refuses(() => w.contra({ type: 'DEPOSIT', amount: 1 }), 400, ERROR_CODES.BANK_REQUIRED, /Choose the bank/);
+    await refuses(() => w.contra({ type: 'WITHDRAWAL', amount: 1 }), 400, ERROR_CODES.BANK_REQUIRED);
+    await refuses(() => w.contra({ type: 'BANK_TO_BANK', amount: 1, fromBankId: 'bank-1', toBankId: 'bank-1' }), 400, ERROR_CODES.SAME_BANK, /two different banks/);
+    // Another company's bank is the same as no bank
+    await refuses(() => w.contra({ type: 'DEPOSIT', amount: 1, toBankId: 'bank-fs' }), 400, ERROR_CODES.BANK_REQUIRED);
+  });
+
+  // ----------------------------------------------------------------
+  // Petty cash
+  // ----------------------------------------------------------------
+  await check('petty cash: billing pays up to the limit, above it the supervisor approves or rejects', async () => {
+    const w = world();
+    const small: any = await w.petty(2000);
+    assert.strictEqual(small.voucherNo, `PCV-00001/${FY}`);
+    assert.strictEqual(small.status, 'PAID');
+    assert.ok(small.paidAt);
+    assert.strictEqual(w.balance(), 8000);
+    const big: any = await w.petty(2000.5);
+    assert.strictEqual(big.status, 'AWAITING_APPROVAL');
+    assert.strictEqual(big.paidAt, null);
+    assert.strictEqual(w.balance(), 8000);
+    const raised = w.db.rows('outboxEvent').filter((e) => e.value.eventType === KAFKA_EVENTS.PETTY_RAISED);
+    assert.strictEqual(raised.length, 1, 'only the voucher that waits asks the supervisor');
+    assert.strictEqual(raised[0].value.voucherId, big.id);
+    assert.strictEqual(raised[0].value.amount, 2000.5);
+    const approved: any = await w.office.approvePetty('CTL', ARUN, big.id, { sourceRequestId: key(), note: 'Festival' });
+    assert.strictEqual(approved.status, 'PAID');
+    assert.strictEqual(approved.decidedBy, ARUN.id);
+    assert.strictEqual(approved.decisionNote, 'Festival');
+    assert.strictEqual(w.balance(), 5999.5);
+    const rejected: any = await w.petty(3000, 'head-01', 'Anyone');
+    const r: any = await w.office.rejectPetty('CTL', ARUN, rejected.id, { sourceRequestId: key(), note: 'Pay by bank' });
+    assert.strictEqual(r.status, 'REJECTED');
+    assert.strictEqual(w.balance(), 5999.5);
+    await refuses(() => w.office.approvePetty('CTL', ARUN, rejected.id, { sourceRequestId: key() }), 409, ERROR_CODES.INVALID_STATE, /not waiting/);
+    await refuses(() => w.petty(9000), 409, ERROR_CODES.OFFICE_CASH_SHORT, /Office cash holds/);
+    await refuses(() => w.petty(10, 'head-01', 'x', ARUN), 403, ERROR_CODES.BILLING_ONLY, /Only billing/);
+    await invalid(RaisePettyDto, { sourceRequestId: 'k', headId: 'head-01', paidTo: '   ', amount: 10 });
+  });
+
+  await check('a voucher waiting can lose out to other payments: the approval checks the balance again and it stays waiting', async () => {
+    const w = world();
+    const later: any = await w.petty(5000, 'head-01', 'Painter');
+    await w.cashToMd(6000);
+    await refuses(() => w.office.approvePetty('CTL', ARUN, later.id, { sourceRequestId: key() }), 409, ERROR_CODES.OFFICE_CASH_SHORT, /Office cash holds/);
+    assert.strictEqual(w.db.rows('pettyVoucher')[0].status, 'AWAITING_APPROVAL');
+    assert.strictEqual(w.db.rows('pettyVoucher')[0].decidedBy ?? null, null);
+    assert.strictEqual(w.balance(), 4000);
+  });
+
+  await check('the raiser cannot approve their own voucher, but someone else can', async () => {
+    const w = world();
+    const both = person('usr-both', 'Both', 'CUSTOM', [PERMISSIONS.PETTY_CASH_RAISE, PERMISSIONS.PETTY_CASH_APPROVE]);
+    const v: any = await w.petty(3000, 'head-01', 'Painter', both);
+    await refuses(() => w.office.approvePetty('CTL', both, v.id, { sourceRequestId: key() }), 403, ERROR_CODES.SELF_APPROVAL);
+    assert.strictEqual(w.balance(), 10000);
+    assert.strictEqual(((await w.office.approvePetty('CTL', ARUN, v.id, { sourceRequestId: key() })) as any).status, 'PAID');
+  });
+
+  await check('a rejection needs a note; an approval does not', async () => {
+    await invalid(RejectPettyDto, { sourceRequestId: 'k' });
+    await invalid(RejectPettyDto, { sourceRequestId: 'k', note: '   ' });
+    await validates(RejectPettyDto, { sourceRequestId: 'k', note: 'No' });
+    await validates(ApprovePettyDto, { sourceRequestId: 'k' });
+  });
+
+  await check('an inactive or unknown head is refused; a head of another company is unknown', async () => {
+    const w = world();
+    const head: any = await w.office.saveHead('CTL', ARUN, { sourceRequestId: key(), name: 'Generator diesel' });
+    assert.strictEqual(((await w.petty(100, head.id, 'Pump')) as any).status, 'PAID');
+    await w.office.saveHead('CTL', ARUN, { sourceRequestId: key(), id: head.id, name: 'Generator diesel', active: false });
+    await refuses(() => w.petty(100, head.id, 'Pump'), 409, ERROR_CODES.HEAD_INACTIVE, /no longer in use/);
+    await refuses(() => w.petty(100, 'head-fs', 'Pump'), 404, ERROR_CODES.HEAD_NOT_FOUND);
+  });
+
+  // ----------------------------------------------------------------
+  // Banks and heads
+  // ----------------------------------------------------------------
+  await check('banks and heads are per company and the supervisor keeps them', async () => {
+    const w = world();
+    assert.ok(!guardAllows('saveHead', ANJALI));
+    const bank: any = await w.office.saveBank('CTL', ARUN, { sourceRequestId: key(), name: 'New Demo Bank' });
+    await refuses(() => w.office.saveBank('CTL', ARUN, { sourceRequestId: key(), name: 'new demo bank' }), 409, ERROR_CODES.DUPLICATE_NAME, /already on the list/);
+    // The same name is fine in the other book
+    await w.office.saveBank('FS', ARUN, { sourceRequestId: key(), name: 'New Demo Bank' });
+    await refuses(() => w.office.saveBank('FS', ARUN, { sourceRequestId: key(), id: bank.id, name: 'Stolen' }), 404, ERROR_CODES.BANK_NOT_FOUND);
+    await w.office.saveBank('CTL', ARUN, { sourceRequestId: key(), id: bank.id, name: 'New Demo Bank', active: false });
+    await refuses(() => w.contra({ type: 'DEPOSIT', amount: 1, toBankId: bank.id }), 409, ERROR_CODES.BANK_INACTIVE, /no longer in use/);
+    const lists: any = await w.office.lists('CTL');
+    assert.ok(lists.banks.every((b: Row) => b.name !== 'Pettah Demo Bank'));
+    assert.ok(lists.heads.every((h: Row) => h.name !== 'Courier'));
+  });
+
+  await check('saving the same list row again changes and audits nothing', async () => {
+    const w = world();
+    const k = key();
+    const a: any = await w.office.saveBank('CTL', ARUN, { sourceRequestId: k, name: 'Retry Bank' });
+    const b: any = await w.office.saveBank('CTL', ARUN, { sourceRequestId: k, name: 'Retry Bank' });
+    assert.strictEqual(a.id, b.id);
+    const before = w.auditTexts().length;
+    await w.office.saveBank('CTL', ARUN, { sourceRequestId: key(), id: a.id, name: 'Retry Bank' });
+    assert.strictEqual(w.auditTexts().length, before);
+  });
+
+  await check('banks and heads take their Tally ledger names (and a head its group): validated, audited, masked, one ledger per row', async () => {
+    const w = world();
+    const acct = '50100123456789';
+    const bank: any = await w.office.saveBank('CTL', ARUN, { sourceRequestId: key(), name: 'HDFC current', tallyName: `HDFC Bank A/c ${acct}` });
+    assert.strictEqual(bank.tallyName, `HDFC Bank A/c ${acct}`, 'the screen sees the real Tally name');
+    // Left out keeps it; null clears it
+    const renamed: any = await w.office.saveBank('CTL', ARUN, { sourceRequestId: key(), id: bank.id, name: 'HDFC main' });
+    assert.strictEqual(renamed.tallyName, `HDFC Bank A/c ${acct}`);
+    const cleared: any = await w.office.saveBank('CTL', ARUN, { sourceRequestId: key(), id: bank.id, name: 'HDFC main', tallyName: null });
+    assert.strictEqual(cleared.tallyName, null);
+    await w.office.saveBank('CTL', ARUN, { sourceRequestId: key(), id: bank.id, name: 'HDFC main', tallyName: `HDFC Bank A/c ${acct}` });
+    // Two banks cannot post to one Tally ledger, whatever the case
+    const other: any = await w.office.saveBank('CTL', ARUN, { sourceRequestId: key(), name: 'Federal' });
+    const dup = await refuses(() => w.office.saveBank('CTL', ARUN, { sourceRequestId: key(), id: other.id, name: 'Federal', tallyName: `hdfc bank a/c ${acct}` }), 409, ERROR_CODES.DUPLICATE_TALLY_NAME);
+    const head: any = await w.office.saveHead('CTL', ARUN, { sourceRequestId: key(), name: 'Diesel', tallyName: 'Generator Diesel Exp', group: 'Indirect Expenses' });
+    assert.deepStrictEqual([head.tallyName, head.group], ['Generator Diesel Exp', 'Indirect Expenses']);
+    const regrouped: any = await w.office.saveHead('CTL', ARUN, { sourceRequestId: key(), id: head.id, name: 'Diesel', group: 'Direct Expenses' });
+    assert.deepStrictEqual([regrouped.tallyName, regrouped.group], ['Generator Diesel Exp', 'Direct Expenses']);
+    const texts = w.auditTexts();
+    assert.ok(texts.some((t) => t.includes('Tally ledger Generator Diesel Exp under Indirect Expenses → Tally ledger Generator Diesel Exp under Direct Expenses')));
+    assert.ok(texts.some((t) => t.includes('Tally ledger HDFC Bank A/c ****6789')), 'the Tally change is audited, masked');
+    assert.ok(!JSON.stringify([texts, dup]).includes(acct), 'the full account number leaked');
+    // Validation: a bank takes no group, a Tally name is printable and not too long, blank clears
+    await invalid(SaveBankDto, { sourceRequestId: 'k', name: 'x', group: 'Bank Accounts' });
+    await invalid(SaveBankDto, { sourceRequestId: 'k', name: 'x', tallyName: 'HDFC\u0007' });
+    await invalid(SaveHeadDto, { sourceRequestId: 'k', name: 'x', tallyName: 'y'.repeat(201) });
+    await invalid(SaveHeadDto, { sourceRequestId: 'k', name: 'x', group: 7 });
+    assert.strictEqual((await validates(SaveHeadDto, { sourceRequestId: 'k', name: 'x', tallyName: '  ', group: ' Indirect Expenses ' })).tallyName, null);
+    assert.strictEqual((await validates(SaveHeadDto, { sourceRequestId: 'k', name: 'x', group: ' Indirect Expenses ' })).group, 'Indirect Expenses');
+  });
+
+  await check('the opening import puts BANK rows on the bank list and EXPENSE rows on the expense heads, with Tally names (demo real data v4)', async () => {
+    const w = world(0);
+    const csv = (...rows: string[]) => ['account,kind,amount,group,sampled_count', ...rows].join('\n');
+    // A seeded bank of the same name gets its Tally name; a new ledger is added; a head is added with group and count
+    const seeded = w.db.rows('bankAccount').find((b) => b.companyId === 'CTL')!;
+    const before = w.db.rows('bankAccount').filter((b) => b.companyId === 'CTL').length;
+    await w.openingService.postCashBank('CTL', ARUN, {
+      csv: csv('CASH IN HAND - OFFICE,CASH,1000,,', `${seeded.name},BANK,500,,`, 'SBI OD 5010012345,BANK,-200,,', 'Loading Charges,EXPENSE,0,Indirect Expenses,41', 'Tea Expenses,EXPENSE,,Indirect Expenses,'),
+    } as any);
+    const banks = w.db.rows('bankAccount').filter((b) => b.companyId === 'CTL');
+    assert.strictEqual(banks.length, before + 1);
+    assert.strictEqual(banks.find((b) => b.id === seeded.id)!.tallyName, seeded.name);
+    assert.deepStrictEqual(banks.filter((b) => b.name === 'SBI OD 5010012345').map((b) => b.tallyName), ['SBI OD 5010012345']);
+    const loading = w.db.rows('expenseHead').find((h) => h.companyId === 'CTL' && h.name === 'Loading Charges')!;
+    assert.deepStrictEqual([loading.tallyName, loading.group, loading.sampledCount], ['Loading Charges', 'Indirect Expenses', 41]);
+    assert.strictEqual(w.db.rows('cashBankOpening').filter((c) => c.companyId === 'CTL').length, 3, 'EXPENSE rows carry no balance');
+    assert.strictEqual(w.balance(), 1000);
+    const audit = w.auditTexts().find((t) => t.includes('Cash and bank balances imported'))!;
+    assert.ok(audit.includes('bank list: 1 added, 1 given a Tally name') && audit.includes('expense heads: 2 added, 0 updated'), audit);
+    assert.ok(!audit.includes('5010012345'), 'audit text masks the account number');
+    // A re-import updates the count and adds nothing twice; a row whose bank already posts elsewhere is left alone
+    w.db.rows('bankAccount').find((b) => b.id === seeded.id)!.tallyName = 'Chosen By Supervisor';
+    await w.openingService.postCashBank('CTL', ARUN, { csv: csv('CASH IN HAND - OFFICE,CASH,1000,,', `${seeded.name},BANK,500,,`, 'loading charges,EXPENSE,0,,55'), replace: true } as any);
+    assert.strictEqual(w.db.rows('expenseHead').filter((h) => h.companyId === 'CTL' && h.name === 'Loading Charges').length, 1);
+    assert.strictEqual(loading.sampledCount, 55);
+    assert.strictEqual(w.db.rows('bankAccount').find((b) => b.id === seeded.id)!.tallyName, 'Chosen By Supervisor');
+    // Refused rows: an expense ledger with a balance, group on a BANK row, a bad count, an unknown kind
+    const preview: any = await w.openingService.previewCashBank('CTL', csv('Tea,EXPENSE,10,,', 'HDFC,BANK,5,Bank Accounts,', 'Rent,EXPENSE,0,,-3', 'X,LOAN,1,,'), { page: 1, limit: 25, skip: 0 } as any);
+    assert.strictEqual(preview.invalid, 4);
+    assert.deepStrictEqual(preview.columns, ['account', 'kind', 'amount', 'group', 'sampled_count']);
+  });
+
+  // ----------------------------------------------------------------
+  // Opening (a4.test.ts: the opening import brings the cash balance in)
+  // ----------------------------------------------------------------
+  await check('the opening import brings the cash in, BANK rows stay out; a re-import replaces it or is refused', async () => {
+    const w = world(0);
+    assert.strictEqual(w.balance(), 0);
+    await refuses(() => w.cashToMd(1), 409, ERROR_CODES.OFFICE_CASH_SHORT, /Office cash holds ₹0\.00/);
+    const csv = (...rows: string[]) => ['account,kind,amount', ...rows].join('\n');
+    await w.openingService.postCashBank('CTL', ARUN, { csv: csv('CASH IN HAND - OFFICE,CASH,15000', 'Bank OD 50100123456789,BANK,-2500') } as any);
+    assert.strictEqual(w.balance(), 15000);
+    assert.deepStrictEqual(w.lines().map((e) => [e.kind, Number(dec(e.cashIn).toFixed(2))]), [['OPENING', 15000]]);
+    assert.ok(w.db.rows('cashBankOpening').some((c) => c.kind === CashBankKind.BANK), 'BANK rows stay on the opening table');
+    assert.ok(!w.auditTexts().some((t) => t.includes('50100123456789')), 'audit text masks the account number');
+    await w.cashToMd(10000);
+    await refuses(() => w.openingService.postCashBank('CTL', ARUN, { csv: csv('CASH IN HAND - OFFICE,CASH,9000'), replace: true } as any), 409, ERROR_CODES.OFFICE_CASH_SHORT, /already paid out/);
+    assert.strictEqual(w.balance(), 5000);
+    await w.openingService.postCashBank('CTL', ARUN, { csv: csv('CASH IN HAND - OFFICE,CASH,12000'), replace: true } as any);
+    assert.strictEqual(w.balance(), 2000);
+    const lines = w.lines();
+    assert.strictEqual(lines.filter((e) => e.kind === 'OPENING').length, 1);
+    assert.strictEqual(lines[0].kind, 'OPENING', 'the opening comes ahead of what was posted');
+  });
+
+  // ----------------------------------------------------------------
+  // Reversal (added to the demo)
+  // ----------------------------------------------------------------
+  await check('a reversal posts the opposite line under the same number and deletes nothing', async () => {
+    const w = world();
+    const v: any = await w.cashToMd(1000);
+    assert.strictEqual(w.balance(), 9000);
+    const before = w.lines().length;
+    const r: any = await w.office.reverse('CTL', ARUN, v.id, { sourceRequestId: key(), reason: 'Entered twice' });
+    assert.strictEqual(w.balance(), 10000);
+    assert.strictEqual(r.voucherType, 'MD');
+    assert.strictEqual(r.voucherNo, v.voucherNo);
+    assert.strictEqual(r.reversedBy, ARUN.id);
+    assert.strictEqual(r.reversalReason, 'Entered twice');
+    assert.strictEqual(w.lines().length, before + 1);
+    assert.strictEqual(w.db.rows('mdCashVoucher').length, 1);
+    const [original, opposite] = w.lines().slice(-2);
+    assert.strictEqual(opposite.reversesEntryId, original.id);
+    assert.strictEqual(opposite.ref, v.voucherNo);
+    assert.strictEqual(opposite.kind, 'CASH_TO_MD');
+    assert.ok(dec(opposite.cashIn).equals(1000));
+    assert.ok(w.auditTexts().some((t) => t.includes('Entered twice')));
+  });
+
+  await check('no double reversal; only a paid petty voucher can be reversed; reversal is the supervisor\'s', async () => {
+    const w = world();
+    const v: any = await w.cashToMd(1000);
+    await w.office.reverse('CTL', ARUN, v.id, { sourceRequestId: key(), reason: 'One' });
+    await refuses(() => w.office.reverse('CTL', ARUN, v.id, { sourceRequestId: key(), reason: 'Two' }), 409, ERROR_CODES.ALREADY_REVERSED);
+    assert.strictEqual(w.balance(), 10000);
+    const waiting: any = await w.petty(3000);
+    await refuses(() => w.office.reverse('CTL', ARUN, waiting.id, { sourceRequestId: key(), reason: 'No' }), 409, ERROR_CODES.INVALID_STATE);
+    const paid: any = await w.petty(500);
+    const r: any = await w.office.reverse('CTL', ARUN, paid.id, { sourceRequestId: key(), reason: 'Wrong head' });
+    assert.strictEqual(r.status, 'REVERSED');
+    assert.strictEqual(w.balance(), 10000);
+    await invalid(ReverseVoucherDto, { sourceRequestId: 'k' });
+    await invalid(ReverseVoucherDto, { sourceRequestId: 'k', reason: '  ' });
+    assert.ok(!guardAllows('reverse', ANJALI));
+  });
+
+  await check('a reversal that would take the book below zero is refused and changes nothing', async () => {
+    const w = world();
+    const wd: any = await w.contra({ type: 'WITHDRAWAL', amount: 5000, fromBankId: 'bank-1' });
+    await w.cashToMd(15000);
+    assert.strictEqual(w.balance(), 0);
+    await refuses(() => w.office.reverse('CTL', ARUN, wd.id, { sourceRequestId: key(), reason: 'Wrong' }), 409, ERROR_CODES.OFFICE_CASH_SHORT);
+    assert.strictEqual(w.balance(), 0);
+    assert.strictEqual(w.db.rows('contraVoucher')[0].reversedAt, null);
+  });
+
+  await check('reversing a deposit brings the cash back; reversing bank to bank moves none', async () => {
+    const w = world();
+    const dep: any = await w.contra({ type: 'DEPOSIT', amount: 2000, toBankId: 'bank-1' });
+    await w.office.reverse('CTL', ARUN, dep.id, { sourceRequestId: key(), reason: 'Bounced' });
+    assert.strictEqual(w.balance(), 10000);
+    const b2b: any = await w.contra({ type: 'BANK_TO_BANK', amount: 500, fromBankId: 'bank-1', toBankId: 'bank-2' });
+    const lines = w.lines().length;
+    const r: any = await w.office.reverse('CTL', ARUN, b2b.id, { sourceRequestId: key(), reason: 'Wrong' });
+    assert.strictEqual(r.voucherType, 'CONTRA');
+    assert.ok(r.reversedAt);
+    assert.strictEqual(w.lines().length, lines);
+    assert.strictEqual(w.balance(), 10000);
+  });
+
+  // ----------------------------------------------------------------
+  // Security
+  // ----------------------------------------------------------------
+  await check('every lookup is scoped by company: another book\'s voucher is the same 404 as none', async () => {
+    const w = world();
+    const v: any = await w.petty(3000);
+    await refuses(() => w.office.approvePetty('FS', ARUN, v.id, { sourceRequestId: key() }), 404, ERROR_CODES.PETTY_VOUCHER_NOT_FOUND);
+    await refuses(() => w.office.rejectPetty('FS', ARUN, v.id, { sourceRequestId: key(), note: 'No' }), 404, ERROR_CODES.PETTY_VOUCHER_NOT_FOUND);
+    const md: any = await w.cashToMd(100);
+    await refuses(() => w.office.reverse('FS', ARUN, md.id, { sourceRequestId: key(), reason: 'No' }), 404, ERROR_CODES.VOUCHER_NOT_FOUND);
+    await w.office.cashToMd('FS', ANJALI, { sourceRequestId: key(), amount: 100 });
+    assert.strictEqual(w.balance('CTL'), 9900);
+    assert.strictEqual(w.balance('FS'), 9900);
+    const overview: any = await w.office.overview('FS');
+    assert.strictEqual(overview.petty.length, 0);
+    assert.strictEqual(overview.mdVouchers.length, 1);
+    assert.strictEqual(overview.rows.length, 2);
+  });
+
+  await check('the actor comes from the token: a body naming one is refused', async () => {
+    await invalid(CashToMdDto, { sourceRequestId: 'k', amount: 1, createdBy: 'usr-arun' });
+    await invalid(RaisePettyDto, { sourceRequestId: 'k', headId: 'h', paidTo: 'x', amount: 1, actorId: 'usr-arun' });
+    await invalid(ReverseVoucherDto, { sourceRequestId: 'k', reason: 'x', reversedBy: 'usr-arun' });
+    await invalid(CashToMdDto, { sourceRequestId: 'k', amount: 1, companyId: 'FS' });
+  });
+
+  await check('every write takes an idempotency key, in the safe id shape, and amounts are real', async () => {
+    await invalid(CashToMdDto, { amount: 1 });
+    await invalid(ContraDto, { type: 'DEPOSIT', amount: 1 });
+    await invalid(RaisePettyDto, { headId: 'h', paidTo: 'x', amount: 1 });
+    await invalid(ApprovePettyDto, {});
+    await invalid(RejectPettyDto, { note: 'x' });
+    await invalid(ReverseVoucherDto, { reason: 'x' });
+    await invalid(SaveListItemDto, { name: 'x' });
+    await invalid(CashToMdDto, { sourceRequestId: 'bad key!', amount: 1 });
+    await invalid(CashToMdDto, { sourceRequestId: 'k', amount: 0 });
+    await invalid(CashToMdDto, { sourceRequestId: 'k', amount: -5 });
+    await invalid(CashToMdDto, { sourceRequestId: 'k', amount: 1.234 });
+    await invalid(ContraDto, { sourceRequestId: 'k', type: 'SIDEWAYS', amount: 1 });
+    const ok = await validates(ContraDto, { sourceRequestId: 'k', type: 'DEPOSIT', amount: '12.5', fromBankId: null, toBankId: 'bank-1' });
+    assert.strictEqual(ok.amount, 12.5);
+  });
+
+  await check('a customer e-mail is stored and compared lower-cased, as the demo (create, update, PUT /:id/email)', async () => {
+    assert.strictEqual((await validates(UpdateCustomerEmailDto, { email: '  Accounts@RoyalSuites.IN ' })).email, 'accounts@royalsuites.in');
+    assert.strictEqual((await validates(UpdateCustomerEmailDto, { email: '   ' })).email, null);
+    assert.strictEqual((await validates(UpdateCustomerDto, { email: 'Malabar@Gmail.com' })).email, 'malabar@gmail.com');
+    await invalid(UpdateCustomerEmailDto, { email: 'NOT AN EMAIL' });
+    const migration = readFileSync(join(__dirname, '../prisma/migrations/20261109000200_customer_email_lowercase/migration.sql'), 'utf8');
+    assert.ok(/lower\(trim\("email"\)\)/.test(migration), 'existing rows are lower-cased');
+    const schema = readFileSync(join(__dirname, '../prisma/schema.prisma'), 'utf8');
+    assert.ok(!/@@unique\([^)]*email/.test(schema), 'no unique key holds an e-mail, so lower-casing cannot collide');
+  });
+
+  await check('v_customer_ledger_moves appends ref and kind last; v_customer_bills and the tender reference are in the contract', async () => {
+    const sql = readFileSync(join(__dirname, '../prisma/sql/contract-views.sql'), 'utf8');
+    const ledger = sql.slice(sql.indexOf('CREATE OR REPLACE VIEW v_customer_ledger_moves'), sql.indexOf(';', sql.indexOf('CREATE OR REPLACE VIEW v_customer_ledger_moves')));
+    assert.ok(/AS customer_id, b\."billDate" AS at, b\.amount AS amount,\s+b\.ref AS ref, CASE WHEN b\.opening THEN 'OPENING_BILL' ELSE 'INVOICE' END AS kind/.test(ledger), 'existing columns keep their order');
+    for (const kind of ['RECEIPT', 'CREDIT_NOTE', 'CASH_REFUND', 'CREDIT_NOTE_REVERSAL']) assert.ok(ledger.includes(`'${kind}'`), kind);
+    assert.ok(/GRANT SELECT ON v_customer_bills TO choice_customer_reader/.test(sql));
+    assert.ok(/r\."createdAt"  AS created_at,\s+c\.reference    AS reference\s+FROM payment_components/.test(sql), 'reference is appended last');
+  });
+
+  await check('Stage 3: FROM_TALLY is labelled, migrated additively, and tally_master_id is appended last on the five scanned views', async () => {
+    const { OFFICE_CASH_KIND_LABEL } = await import('../src/modules/office-cash/office-cash.service');
+    assert.strictEqual(OFFICE_CASH_KIND_LABEL.FROM_TALLY, 'Entered in Tally');
+    const migration = readFileSync(join(__dirname, '../prisma/migrations/20261109200000_tally_bring_in/migration.sql'), 'utf8');
+    assert.match(migration, /ALTER TYPE "OfficeCashKind" ADD VALUE 'FROM_TALLY'/);
+    assert.ok(!/DROP|NOT NULL/.test(migration.replace(/--.*$/gm, '')), 'additive only: nullable columns, nothing dropped');
+    for (const table of ['receipts', 'credit_notes', 'md_cash_vouchers', 'contra_vouchers', 'petty_vouchers']) {
+      assert.match(migration, new RegExp(`ALTER TABLE "${table}"[^;]*"tallyMasterId" INTEGER[^;]*"tallyVoucherNo" TEXT`), table);
+    }
+    const sql = readFileSync(join(__dirname, '../prisma/sql/contract-views.sql'), 'utf8');
+    for (const [view, table] of [['v_tally_receipts', 'receipts'], ['v_tally_credit_notes', 'credit_notes'], ['v_tally_md_vouchers', 'md_cash_vouchers'], ['v_tally_contra_vouchers', 'contra_vouchers'], ['v_tally_petty_vouchers', 'petty_vouchers']]) {
+      const start = sql.indexOf(`CREATE OR REPLACE VIEW ${view} AS`);
+      const body = sql.slice(start, sql.indexOf(';', start));
+      assert.ok(new RegExp(`AS tally_master_id\\s+FROM ${table} [a-z]$`).test(body.trim()), `${view} ends with tally_master_id`);
+    }
+    // v_customer_bills keeps its regex anchors: the expressions of customer_bills_ref_serial_idx
+    assert.ok(sql.includes(`substring(b.ref FROM '^([^-/]+)-[0-9]+/[^/]+$') AS ref_prefix`));
+  });
+
+  await check('a retry with the same key returns the first result and moves no more cash', async () => {
+    const w = world();
+    const k = key();
+    const a: any = await w.office.cashToMd('CTL', ANJALI, { sourceRequestId: k, amount: 1000 });
+    const b: any = await w.office.cashToMd('CTL', ANJALI, { sourceRequestId: k, amount: 1000 });
+    assert.strictEqual(a.id, b.id);
+    assert.strictEqual(w.balance(), 9000);
+    assert.strictEqual(w.db.rows('mdCashVoucher').length, 1);
+    // The same key on another book is another request
+    const fs: any = await w.office.cashToMd('FS', ANJALI, { sourceRequestId: k, amount: 1000 });
+    assert.notStrictEqual(fs.id, a.id);
+    // The same key with another amount is a client bug, not a retry
+    await refuses(() => w.office.cashToMd('CTL', ANJALI, { sourceRequestId: k, amount: 2 }), 409, ERROR_CODES.REQUEST_KEY_REUSED);
+    await refuses(() => w.office.cashToMd('CTL', ARUN, { sourceRequestId: k, amount: 1000 }), 409, ERROR_CODES.REQUEST_KEY_REUSED);
+
+    const ck = key();
+    const c1: any = await w.office.recordContra('CTL', ANJALI, { sourceRequestId: ck, type: 'DEPOSIT', amount: 100, toBankId: 'bank-1' });
+    const c2: any = await w.office.recordContra('CTL', ANJALI, { sourceRequestId: ck, type: 'DEPOSIT', amount: 100, toBankId: 'bank-1' });
+    assert.strictEqual(c1.id, c2.id);
+    assert.strictEqual(w.balance(), 8900);
+
+    const pk = key();
+    const p1: any = await w.office.raisePetty('CTL', ANJALI, { sourceRequestId: pk, headId: 'head-01', paidTo: 'x', amount: 100 });
+    const p2: any = await w.office.raisePetty('CTL', ANJALI, { sourceRequestId: pk, headId: 'head-01', paidTo: 'x', amount: 100 });
+    assert.strictEqual(p1.id, p2.id);
+    assert.strictEqual(w.balance(), 8800);
+
+    const waiting: any = await w.petty(3000);
+    const ak = key();
+    await w.office.approvePetty('CTL', ARUN, waiting.id, { sourceRequestId: ak });
+    assert.strictEqual(((await w.office.approvePetty('CTL', ARUN, waiting.id, { sourceRequestId: ak })) as any).status, 'PAID');
+    assert.strictEqual(w.balance(), 5800);
+
+    const rk = key();
+    await w.office.reverse('CTL', ARUN, waiting.id, { sourceRequestId: rk, reason: 'x' });
+    assert.strictEqual(((await w.office.reverse('CTL', ARUN, waiting.id, { sourceRequestId: rk, reason: 'x' })) as any).status, 'REVERSED');
+    assert.strictEqual(w.balance(), 8800);
+  });
+
+  await check('a lost race on the key returns the winner', async () => {
+    const w = world();
+    const k = key();
+    let raced = false;
+    w.prisma.mdCashVoucher.findUnique = (() => {
+      const real = w.db.table('mdCashVoucher').findUnique;
+      return async (args: any) => {
+        // First look finds nothing, as if the other request had not committed yet
+        if (!raced) {
+          raced = true;
+          return null;
+        }
+        return real(args);
+      };
+    })();
+    await w.db.table('mdCashVoucher').create({ data: { id: 'winner', companyId: 'CTL', voucherNo: 'CMD-W', amount: dec(1000), note: null, debitLedger: 'a', creditLedger: 'b', sourceRequestId: k, createdBy: ANJALI.id } });
+    const r: any = await w.office.cashToMd('CTL', ANJALI, { sourceRequestId: k, amount: 1000 });
+    assert.strictEqual(r.id, 'winner');
+    assert.strictEqual(w.balance(), 10000);
+  });
+
+  await check('bank names are masked in audit text, book lines, errors and events', async () => {
+    assert.strictEqual(maskBankName('HDFC 50100123456789'), 'HDFC ****6789');
+    assert.strictEqual(maskBankName('SBI 5010 0123 4567 89'), 'SBI ****6789');
+    assert.strictEqual(maskBankName('SBI 5010-0123-4567'), 'SBI ****4567');
+    assert.strictEqual(maskBankName('A/C 1234'), 'A/C ****');
+    assert.strictEqual(maskBankName('Federal Bank'), 'Federal Bank');
+    assert.strictEqual(maskBankName('Canara 42'), 'Canara 42');
+    assert.strictEqual(maskBankName(null), '');
+
+    const w = world();
+    const acct = '50100123456789';
+    const bank: any = await w.office.saveBank('CTL', ARUN, { sourceRequestId: key(), name: `HDFC ${acct}` });
+    const other: any = await w.office.saveBank('CTL', ARUN, { sourceRequestId: key(), name: 'Federal 998877665544' });
+    await w.contra({ type: 'DEPOSIT', amount: 100, toBankId: bank.id, reference: `Slip to ${acct}` });
+    await w.contra({ type: 'WITHDRAWAL', amount: 100, fromBankId: bank.id });
+    await w.contra({ type: 'BANK_TO_BANK', amount: 100, fromBankId: bank.id, toBankId: other.id });
+    await w.office.saveBank('CTL', ARUN, { sourceRequestId: key(), id: bank.id, name: `HDFC New ${acct}` });
+    const body = await refuses(() => w.contra({ type: 'DEPOSIT', amount: 999999, toBankId: bank.id }), 409, ERROR_CODES.OFFICE_CASH_SHORT);
+    const dup = await refuses(() => w.office.saveBank('CTL', ARUN, { sourceRequestId: key(), name: `hdfc new ${acct}` }), 409, ERROR_CODES.DUPLICATE_NAME);
+    await w.office.saveBank('CTL', ARUN, { sourceRequestId: key(), id: bank.id, name: `HDFC New ${acct}`, active: false });
+    const off = await refuses(() => w.contra({ type: 'DEPOSIT', amount: 1, toBankId: bank.id }), 409, ERROR_CODES.BANK_INACTIVE);
+
+    const haystack = JSON.stringify([w.auditTexts(), w.lines().map((e) => e.narration), w.events(), body, dup, off]);
+    assert.ok(!haystack.includes(acct), 'the full account number leaked');
+    assert.ok(!haystack.includes('998877665544'), 'the full account number leaked');
+    assert.ok(haystack.includes('****6789'));
+    // A screen with office_cash:view still sees the real name, to choose the right bank
+    const overview: any = await w.office.overview('CTL');
+    assert.ok(overview.banks.some((b: Row) => b.name.includes(acct)));
+  });
+
+  await check('choice.customer.office_cash_posted goes through the outbox with each line, with no narration or bank', async () => {
+    const w = world();
+    await w.cashToMd(100, ANJALI, 'For HDFC 50100123456789');
+    const events = w.db.rows('outboxEvent').filter((e) => e.value.eventType === KAFKA_EVENTS.OFFICE_CASH_POSTED);
+    assert.strictEqual(events.length, 1);
+    const [e] = events;
+    assert.strictEqual(e.key, 'CTL');
+    assert.strictEqual(e.headers.eventType, KAFKA_EVENTS.OFFICE_CASH_POSTED);
+    assert.strictEqual(e.value.kind, 'CASH_TO_MD');
+    assert.strictEqual(e.value.cashOut, 100);
+    assert.strictEqual(e.value.balance, 9900);
+    assert.strictEqual(e.value.actorId, ANJALI.id);
+    assert.ok(!('narration' in e.value));
+    // A refused draw leaves no event, no number, no line
+    const lines = w.lines().length;
+    await refuses(() => w.cashToMd(999999), 409, ERROR_CODES.OFFICE_CASH_SHORT);
+    assert.strictEqual(w.db.rows('outboxEvent').length, 1);
+    assert.strictEqual(w.lines().length, lines);
+  });
+
+  // ----------------------------------------------------------------
+  // The method Phase 6 uses
+  // ----------------------------------------------------------------
+  await check('OfficeCashBookService.draw takes the caller\'s transaction and a credit note refund line', async () => {
+    const w = world();
+    const posted = await w.prisma.$transaction((tx: any) =>
+      w.book.draw(tx, { companyId: 'CTL', kind: 'CREDIT_NOTE_REFUND', ref: 'CN-1', amount: 544, narration: 'Refund', actorId: ANJALI.id, creditNoteId: 'cn-1' }, 'the refund on CN-1'),
+    );
+    assert.ok(posted.balance.equals(9456));
+    assert.strictEqual(posted.entry.creditNoteId, 'cn-1');
+    assert.strictEqual(w.balance(), 9456);
+    // When the rest of the caller's transaction fails, the draw goes with it
+    await assert.rejects(() =>
+      w.prisma.$transaction(async (tx: any) => {
+        await w.book.draw(tx, { companyId: 'CTL', kind: 'CREDIT_NOTE_REFUND', ref: 'CN-2', amount: 100, narration: 'Refund', actorId: ANJALI.id });
+        throw new Error('the credit note failed');
+      }),
+    );
+    assert.strictEqual(w.balance(), 9456);
+    await refuses(() => w.prisma.$transaction((tx: any) => w.book.draw(tx, { companyId: 'CTL', kind: 'CREDIT_NOTE_REFUND', ref: 'CN-3', amount: 99999, narration: 'Refund', actorId: ANJALI.id }, 'the refund on CN-3')), 409, ERROR_CODES.OFFICE_CASH_SHORT, /the refund on CN-3/);
+    // A negative amount must not turn a draw into money appearing
+    await refuses(() => w.prisma.$transaction((tx: any) => w.book.draw(tx, { companyId: 'CTL', kind: 'PETTY_CASH', ref: 'X', amount: -100, narration: 'x', actorId: 'x' })), 400, ERROR_CODES.NO_AMOUNT);
+    assert.strictEqual(w.balance(), 9456);
+  });
+
+  // ----------------------------------------------------------------
+  // Overview
+  // ----------------------------------------------------------------
+  await check('GET /office-cash follows the demo\'s shape: newest row first with its running balance', async () => {
+    const w = world();
+    await w.cashToMd(1000);
+    await w.petty(500);
+    const waiting: any = await w.petty(2500);
+    await w.contra({ type: 'DEPOSIT', amount: 200, toBankId: 'bank-1' });
+    const o: any = await w.office.overview('CTL');
+    assert.strictEqual(o.balance, 8300);
+    assert.strictEqual(o.pettyLimit, 2000);
+    assert.deepStrictEqual(o.ledgers, { office: 'CASH IN HAND - OFFICE', md: 'CASH TAKEN BY MD' });
+    assert.strictEqual(o.entries, 4);
+    assert.deepStrictEqual(o.rows.map((r: Row) => [r.kind, r.balance]), [['BANK_DEPOSIT', 8300], ['PETTY_CASH', 8500], ['CASH_TO_MD', 9000], ['OPENING', 10000]]);
+    assert.strictEqual(o.rows[0].kindLabel, 'Deposited to bank');
+    assert.strictEqual(o.rows[1].byName, ANJALI.id);
+    assert.strictEqual(o.outToday, 1700);
+    assert.strictEqual(o.inToday, 10000);
+    assert.deepStrictEqual(o.pettyWaiting.map((v: Row) => v.id), [waiting.id]);
+    assert.strictEqual(o.pettyWaiting[0].statusLabel, 'Awaiting approval');
+    assert.strictEqual(o.pettyWaiting[0].head.name, 'Loading and unloading');
+    assert.strictEqual(o.petty.length, 2);
+    assert.strictEqual(o.mdVouchers.length, 1);
+    assert.strictEqual(o.contras[0].fromName, 'Office cash');
+    assert.strictEqual(o.contras[0].toName, 'Anantha Demo Bank');
+    assert.strictEqual(o.contras[0].typeLabel, 'Cash deposited to bank');
+    assert.strictEqual(JSON.stringify(o).includes('sourceRequestId'), false);
+    assert.strictEqual(o.hasMore, false);
+    assert.strictEqual(o.nextCursor, null);
+  });
+
+  await check('GET /office-cash/entries walks the book newest first by (at, seq), balances counted back from the stored balance', async () => {
+    const w = world();
+    await w.cashToMd(1000);
+    await w.petty(500);
+    await w.contra({ type: 'DEPOSIT', amount: 200, toBankId: 'bank-1' });
+    const first: any = await w.office.entries('CTL', { limit: 2 } as any);
+    assert.deepStrictEqual(first.items.map((r: Row) => [r.kind, r.balance]), [['BANK_DEPOSIT', 8300], ['PETTY_CASH', 8500]]);
+    assert.strictEqual(first.pagination.totalItems, null);
+    assert.ok(first.nextCursor);
+    const second: any = await w.office.entries('CTL', { limit: 2, cursor: first.nextCursor } as any);
+    assert.deepStrictEqual(second.items.map((r: Row) => [r.kind, r.balance]), [['CASH_TO_MD', 9000], ['OPENING', 10000]]);
+    assert.strictEqual(second.nextCursor, null);
+    await refuses(() => w.office.entries('CTL', { limit: 2, cursor: 'not-a-cursor' } as any), 400, 'INVALID_CURSOR');
+  });
+
+  await check('the fallback constants are there when v_system_settings is down', async () => {
+    assert.strictEqual(CASH_RULES.PETTY_CASH_LIMIT, 2000);
+    assert.strictEqual(CASH_RULES.CREDIT_NOTE_LIMIT, 5000);
+    assert.strictEqual(CASH_RULES.OFFICE_CASH_LEDGER, 'CASH IN HAND - OFFICE');
+    assert.strictEqual(CASH_RULES.MD_CASH_LEDGER, 'CASH TAKEN BY MD');
+    const reader = new ComplianceSettingsReaderService({ get: (_: string, d?: string) => d } as any);
+    (reader as any).pool = { query: async () => { throw new Error('down'); }, end: async () => undefined };
+    const s = await reader.getSettings('CTL');
+    assert.ok(s.pettyCashLimit.equals(2000));
+    assert.ok(s.creditNoteLimit.equals(5000));
+    assert.strictEqual(s.mdCashLedger, 'CASH TAKEN BY MD');
+    (reader as any).pool = {
+      query: async () => ({ rows: [{ credit_warn_pct: 70, overdue_grace_days: 5, change_float: '3000', credit_note_limit: '100.50', petty_cash_limit: '250', office_cash_ledger: 'OFFICE', md_cash_ledger: 'MD' }] }),
+      end: async () => undefined,
+    };
+    const live = await reader.getSettings('CTL');
+    assert.ok(live.pettyCashLimit.equals(250));
+    assert.ok(live.creditNoteLimit.equals('100.50'));
+    assert.strictEqual(live.officeCashLedger, 'OFFICE');
+  });
+
+  // ----------------------------------------------------------------
+  // Source rules
+  // ----------------------------------------------------------------
+  await check('source rules: no Unsafe SQL, no raw permission strings, no Redis key outside its file, the old names gone', async () => {
+    const walk = (dir: string): string[] =>
+      readdirSync(dir).flatMap((name) => {
+        const path = join(dir, name);
+        return statSync(path).isDirectory() ? walk(path) : path.endsWith('.ts') ? [path] : [];
+      });
+    const files = walk(join(process.cwd(), 'src'));
+    const unsafe = ['$queryRaw', 'Unsafe'].join('');
+    const unsafeExec = ['$executeRaw', 'Unsafe'].join('');
+    const oldName = ['cashHanded', 'ToMd'].join('');
+    for (const file of files) {
+      const text = readFileSync(file, 'utf8');
+      assert.ok(!text.includes(unsafe) && !text.includes(unsafeExec), `${file} uses Unsafe SQL`);
+      assert.ok(!/RequirePermissions\([^)]*['"]/.test(text), `${file} has a raw permission string`);
+      assert.ok(!text.includes(oldName), `${file} still has the old column name`);
+      if (!file.endsWith('redis-keys.constant.ts')) assert.ok(!/choice:\$\{/.test(text), `${file} builds a Redis key`);
+    }
+    const views = readFileSync(join(process.cwd(), 'prisma', 'sql', 'contract-views.sql'), 'utf8');
+    assert.ok(views.includes('v_analytics_office_cash_entries') && views.includes('v_analytics_petty_vouchers'));
+    assert.ok(!views.includes(oldName));
+    const migration = readFileSync(join(process.cwd(), 'prisma', 'migrations', '20261107000100_office_cash', 'migration.sql'), 'utf8');
+    assert.match(migration, /CHECK \("balance" >= 0\)/);
+  });
+
+  // ----------------------------------------------------------------
+  await check('data access: the credit note list by issuedAt has a NULLS LAST index; open-bill reads say pending > 0 literally', async () => {
+    const sql = readFileSync(join(process.cwd(), 'prisma', 'migrations', '20261110100000_nulls_last_keyset_indexes', 'migration.sql'), 'utf8');
+    assert.match(sql, /DROP INDEX "credit_notes_companyId_issuedAt_idx";/);
+    assert.match(sql, /CREATE INDEX "credit_notes_companyId_issuedAt_nulls_last_id_idx" ON "credit_notes"\("companyId", "issuedAt" DESC NULLS LAST, "id" DESC\);/);
+    // The partial open-bill indexes stay, with no full ("companyId", "dueDate") index restored beside them
+    assert.doesNotMatch(sql, /CREATE INDEX "customer_bills_companyId_dueDate_idx"/);
+    const schema = readFileSync(join(process.cwd(), 'prisma', 'schema.prisma'), 'utf8');
+    assert.doesNotMatch(schema, /@@index\(\[companyId, issuedAt\(sort: Desc\)\]\)/);
+    // A generic plan cannot prove "pending" > $n against the partial index's WHERE "pending" > 0: the literal can
+    const overview = readFileSync(join(process.cwd(), 'src', 'modules', 'receivables', 'receivables.service.ts'), 'utf8');
+    assert.match(overview, /FROM customer_bills\s+WHERE "companyId" = \$\{companyId\} AND pending > 0/);
+    assert.doesNotMatch(overview, /customerBill\.aggregate/);
+    const standing = readFileSync(join(process.cwd(), 'src', 'modules', 'customers', 'credit-standing.service.ts'), 'utf8');
+    assert.match(standing, /WHERE "customerId" = ANY\(\$\{customerIds\}::text\[\]\) AND pending > 0/);
+  });
+
+  await check('views: each v_tally_* view with tally_master_id appends tally_brought_in_by after it, no column moved', async () => {
+    const views = readFileSync(join(process.cwd(), 'prisma', 'sql', 'contract-views.sql'), 'utf8');
+    for (const [view, alias, table] of [['v_tally_receipts', 'r', 'receipts'], ['v_tally_credit_notes', 'n', 'credit_notes'], ['v_tally_md_vouchers', 'v', 'md_cash_vouchers'], ['v_tally_contra_vouchers', 'v', 'contra_vouchers'], ['v_tally_petty_vouchers', 'v', 'petty_vouchers']]) {
+      const body = new RegExp(`CREATE OR REPLACE VIEW ${view} AS([\\s\\S]*?);`).exec(views)![1];
+      assert.match(body, new RegExp(`${alias}\\."tallyMasterId"\\s+AS tally_master_id,\\s+${alias}\\."tallyBroughtInBy"\\s+AS tally_brought_in_by\\s+FROM ${table} ${alias}$`), view);
+    }
+  });
+
+  // ----------------------------------------------------------------
+  const failed = results.filter((r) => !r.ok);
+  for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.error ? `\n      ${r.error}` : ''}`);
+  console.log(`\n${results.length - failed.length} of ${results.length} checks passed`);
+  process.exit(failed.length ? 1 : 0);
+}
+
+main();

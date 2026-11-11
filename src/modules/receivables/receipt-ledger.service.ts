@@ -40,6 +40,10 @@ export interface MintReceiptInput {
   createdBy: string;
   components: PaymentComponentDto[];
   allocations: BillAllocationPlan[];
+  /** A Tally bring-in only: when it happened (the voucher's date), its key and its Tally origin. */
+  createdAt?: Date;
+  sourceRequestId?: string;
+  tally?: { tallyMasterId: number; tallyVoucherNo: string | null; tallyBroughtInAt: Date; tallyBroughtInBy: string };
 }
 
 export type MintedReceipt = Prisma.ReceiptGetPayload<{
@@ -169,6 +173,9 @@ export class ReceiptLedgerService {
         cashAmount: this.sumCash(input.components),
         cashCustody: input.cashCustody,
         createdBy: input.createdBy,
+        ...(input.createdAt ? { createdAt: input.createdAt } : {}),
+        sourceRequestId: input.sourceRequestId ?? null,
+        ...(input.tally ?? {}),
         components: {
           create: input.components.map((c) => ({
             mode: c.mode,
@@ -215,6 +222,9 @@ export class ReceiptLedgerService {
           reference: c.reference,
         })),
         againstRefs: receipt.allocations.map((a) => a.ref),
+        // Entered only in Tally and brought in: already in Tally, so nothing is posted back
+        fromTally: receipt.tallyMasterId !== null,
+        tallyMasterId: receipt.tallyMasterId,
         timestamp: receipt.createdAt.toISOString(),
       },
     });
@@ -245,6 +255,9 @@ export class ReceiptLedgerService {
       })),
       createdBy: receipt.createdBy,
       createdAt: receipt.createdAt.toISOString(),
+      fromTally: receipt.tallyMasterId !== null,
+      tallyMasterId: receipt.tallyMasterId,
+      tallyVoucherNo: receipt.tallyVoucherNo,
     };
   }
 }

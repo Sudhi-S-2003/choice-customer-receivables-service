@@ -1,11 +1,13 @@
-import { Controller, Get, Post, Body, Query, UseGuards } from '@nestjs/common';
+import { Controller, Get, Post, Body, Query, UseGuards, HttpCode, HttpStatus } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { ReceivablesService } from './receivables.service';
+import { TallyReceiptService } from './tally-receipt.service';
 import {
   RecordCollectionDto,
   CounterSaleReceiptDto,
   ListReceiptsQueryDto,
   ReceivablesOverviewQueryDto,
+  TallyReceiptDto,
 } from './dto/receivables.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../../common/guards/permissions.guard';
@@ -19,7 +21,10 @@ import { PERMISSIONS } from '../../common/constants/permissions.constant';
 @Controller('receivables')
 @UseGuards(JwtAuthGuard, PermissionsGuard)
 export class ReceivablesController {
-  constructor(private readonly receivablesService: ReceivablesService) {}
+  constructor(
+    private readonly receivablesService: ReceivablesService,
+    private readonly tallyReceipts: TallyReceiptService,
+  ) {}
 
   // Receivables overview: totals, aging buckets and customers with outstanding (paginated)
   @Get()
@@ -40,6 +45,15 @@ export class ReceivablesController {
   @RequirePermissions(PERMISSIONS.ORDER_COUNTER_SALE)
   async recordCounterSale(@CurrentUser() user: RequestUser, @CompanyId() companyId: string, @Body() dto: CounterSaleReceiptDto) {
     return this.receivablesService.recordCounterSale(user, companyId, dto);
+  }
+
+  // Stage 3, bring-in from Tally (tally-bring-in-contract.md): called by tally-sync-service with the supervisor's token.
+  // dryRun answers { ok: true }; applied, { docId, docNo }. Refusals are 409 BRING_IN_REFUSED
+  @Post('tally-bring-in/receipt')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
+  async bringInReceipt(@CurrentUser() user: RequestUser, @CompanyId() companyId: string, @Body() dto: TallyReceiptDto) {
+    return this.tallyReceipts.bringIn(user, companyId, dto);
   }
 
   @Get('receipts')

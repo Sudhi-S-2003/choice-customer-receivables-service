@@ -12,6 +12,16 @@ export interface CatalogItem {
   mrp: Prisma.Decimal;
 }
 
+/** What a credit note line needs of an item: an on-account note takes its GST from here. */
+export interface CreditItemFacts {
+  id: string;
+  sku: string;
+  name: string;
+  primaryUom: string;
+  hsnCode: string | null;
+  gstRate: Prisma.Decimal;
+}
+
 /**
  * Direct read-only access to choice_inventory_db (AGENT.md §3.5): the published contract views
  * v_catalog_items and v_item_prices, as the read-only role. Never the owner's tables, never writes.
@@ -27,7 +37,9 @@ export class InventoryReaderService implements OnModuleDestroy {
       max: Number(config.get<string>('INVENTORY_READ_POOL_MAX', '10')),
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 3_000,
-      statement_timeout: 2_000,
+      // 2 s: the reader role's own default, set by its owner (contract-views.sql). PgBouncer passes no startup setting,
+      // so the limit lives in PostgreSQL. This is only the client's own wait, a little longer
+      query_timeout: 3_000,
       application_name: 'customer-receivables-service',
     });
     this.pool.on('error', (err) => this.logger.error(`Inventory read pool error: ${err.message}`));
@@ -47,6 +59,20 @@ export class InventoryReaderService implements OnModuleDestroy {
       rows.map((r) => [
         r.item_id,
         { id: r.item_id, sku: r.sku, name: r.name, primaryUom: r.primary_uom, mrp: new Prisma.Decimal(r.mrp) },
+      ]),
+    );
+  }
+
+  async creditItemFacts(itemIds: string[]): Promise<Map<string, CreditItemFacts>> {
+    if (itemIds.length === 0) return new Map();
+    const rows = await this.query(
+      `SELECT item_id, sku, name, primary_uom, hsn_code, gst_rate FROM v_catalog_items WHERE item_id = ANY($1::text[])`,
+      [itemIds],
+    );
+    return new Map(
+      rows.map((r) => [
+        r.item_id,
+        { id: r.item_id, sku: r.sku, name: r.name, primaryUom: r.primary_uom, hsnCode: r.hsn_code, gstRate: new Prisma.Decimal(r.gst_rate) },
       ]),
     );
   }

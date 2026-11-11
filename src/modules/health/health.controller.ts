@@ -8,6 +8,7 @@ import { RedisService } from '../../infrastructure/cache/redis.service';
 
 // Under Kubernetes' default 1 second probe timeout, so the answer is a clean 503 rather than a probe timeout
 const CHECK_TIMEOUT_MS = 800;
+const SECONDS_PER_DAY = 86400;
 
 /** Resolves to null when healthy, otherwise an error code. The error text stays out of logs and the response. */
 async function check(run: () => PromiseLike<unknown>): Promise<string | null> {
@@ -41,10 +42,18 @@ export class HealthController {
     private readonly redis: RedisService,
   ) {}
 
+  // Public, so it names only the service. Whole days, so that it never shows when the service last restarted.
+  // Never add a port, host, environment or version here.
+  @Get()
+  @ApiOperation({ summary: 'Service name, status and uptime in whole days.' })
+  root(@Res() reply: FastifyReply) {
+    reply.code(200).send({ service: SERVICE_METADATA.name, status: 'ok', uptimeDays: Math.floor(process.uptime() / SECONDS_PER_DAY) });
+  }
+
   @Get('healthz')
   @ApiOperation({ summary: 'Liveness: the process responds. No dependency checks.' })
   liveness(@Res() reply: FastifyReply) {
-    reply.code(200).send({ status: 'ok', service: SERVICE_METADATA.name, version: SERVICE_METADATA.version });
+    reply.code(200).send({ status: 'ok', service: SERVICE_METADATA.name });
   }
 
   @Get('readyz')
@@ -60,7 +69,6 @@ export class HealthController {
     reply.code(ready ? 200 : 503).send({
       status: ready ? 'ok' : 'unavailable',
       service: SERVICE_METADATA.name,
-      version: SERVICE_METADATA.version,
       checks: { postgres: postgres ? 'down' : 'ok', redis: redis ? 'down' : 'ok' },
     });
   }

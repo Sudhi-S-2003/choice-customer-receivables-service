@@ -1,0 +1,1142 @@
+/**
+ * Credit notes on a real PostgreSQL: the demo's a4.test.ts cases that apply to this service, its Scenario 22 figures, the reversal the
+ * demo does not have, idempotency, company scope and concurrency. The other services are stood in for: the order view, the catalog
+ * view, settings and the inventory client. What each sends and reads is checked in that service's own exercise.
+ *
+ * Throwaway databases only: this deletes every row. It refuses port 5432 and any database whose name does not say it is throwaway, unless
+ * CREDIT_NOTE_TEST_I_MEAN_IT names it. Apply the migrations and the contract views first:
+ *
+ *   CUSTOMER_DATABASE_URL=<url> npx prisma migrate deploy
+ *   CUSTOMER_DATABASE_URL=<url> npm run db:views
+ *   CREDIT_NOTE_TEST_DATABASE_URL=<url> npx ts-node test/credit-notes-exercise.ts
+ */
+import 'reflect-metadata';
+import * as assert from 'assert';
+import { readFileSync } from 'fs';
+import { join } from 'path';
+import { ConflictException, ForbiddenException, Logger, ValidationPipe } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import { Prisma, PrismaClient } from '@prisma/client';
+import { dec, ZERO } from '../src/common/utils/money.util';
+import { businessDate, financialYearLabel } from '../src/common/utils/date.util';
+import { maskBankName } from '../src/common/utils/mask.util';
+import { lineAmounts, orderTotals } from '../src/common/utils/gst-calc.util';
+import { nextCreditNoteNo } from '../src/common/utils/document-sequence.util';
+import { PERMISSIONS } from '../src/common/constants/permissions.constant';
+import { PERMISSIONS_KEY } from '../src/common/decorators/permissions.decorator';
+import { RequestUser } from '../src/common/decorators/current-user.decorator';
+import { OutboxService } from '../src/infrastructure/messaging/outbox.service';
+import { assessCredit, CreditStandingService } from '../src/modules/customers/credit-standing.service';
+import { CustomersService } from '../src/modules/customers/customers.service';
+import { CreditNotesController } from '../src/modules/credit-notes/credit-notes.controller';
+import { CreditNotesService } from '../src/modules/credit-notes/credit-notes.service';
+import { ApproveCreditNoteDto, RaiseCreditNoteDto, RejectCreditNoteDto, ReverseCreditNoteDto, SetOffCreditDto, TallyCreditNoteDto } from '../src/modules/credit-notes/dto/credit-note.dto';
+import { OfficeCashBookService } from '../src/modules/office-cash/office-cash-book.service';
+import { OfficeCashService } from '../src/modules/office-cash/office-cash.service';
+import { OfficeCashController } from '../src/modules/office-cash/office-cash.controller';
+import { TallyCashLineDto, TallyContraDto, TallyMdDto, TallyPettyDto } from '../src/modules/office-cash/dto/office-cash.dto';
+import { ReceivablesController } from '../src/modules/receivables/receivables.controller';
+import { ReceiptLedgerService } from '../src/modules/receivables/receipt-ledger.service';
+import { TallyReceiptService } from '../src/modules/receivables/tally-receipt.service';
+import { TallyReceiptDto } from '../src/modules/receivables/dto/receivables.dto';
+import { CreditableInvoice } from '../src/infrastructure/readers/order-reader.service';
+
+Logger.overrideLogger(false);
+
+const url = process.env.CREDIT_NOTE_TEST_DATABASE_URL;
+const THROWAWAY = /(scratch|throwaway|tmp|temp|test)/i;
+
+function refuseUnsafeDatabase() {
+  if (!url) {
+    console.error('Set CREDIT_NOTE_TEST_DATABASE_URL to a throwaway database.');
+    process.exit(2);
+  }
+  const parsed = new URL(url);
+  const database = parsed.pathname.replace(/^\//, '');
+  if ((parsed.port || '5432') === '5432') {
+    console.error('Refused: this test never runs against port 5432.');
+    process.exit(2);
+  }
+  if (!THROWAWAY.test(database) && process.env.CREDIT_NOTE_TEST_I_MEAN_IT !== database) {
+    console.error(`Refused: "${database}" does not look like a throwaway database. Set CREDIT_NOTE_TEST_I_MEAN_IT to its name if it is.`);
+    process.exit(2);
+  }
+}
+
+const results: { name: string; ok: boolean; error?: string }[] = [];
+
+const person = (id: string, permissions: string[], roleCode = 'BILLING'): RequestUser => ({ id, code: id, name: id, email: `${id}@x`, roleId: 'R', roleCode, roleName: roleCode, permissions, sessionId: 's', companies: [] });
+const ANJALI = person('usr-anjali', [PERMISSIONS.CREDIT_NOTE_RAISE, PERMISSIONS.CREDIT_NOTE_VIEW, PERMISSIONS.CREDIT_NOTE_SET_OFF]);
+const ARUN = person('usr-arun', ['*'], 'ADMIN');
+const FY = financialYearLabel();
+const pipe = new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true });
+const validate = (dto: new () => object, value: unknown) => pipe.transform(value, { type: 'body', metatype: dto as any });
+
+const codeOf = (err: any) => err?.getResponse?.().error ?? err?.message;
+const messageOf = (err: any) => String(err?.getResponse?.().message ?? err?.message);
+
+async function refused(run: Promise<unknown>, code: string, message?: RegExp) {
+  let err: any;
+  try {
+    await run;
+  } catch (e) {
+    err = e;
+  }
+  assert.ok(err, `expected ${code}, and it passed`);
+  assert.strictEqual(codeOf(err), code, `got ${codeOf(err)}: ${messageOf(err)}`);
+  if (message) assert.ok(message.test(messageOf(err)), `message was: ${messageOf(err)}`);
+}
+
+async function main() {
+  refuseUnsafeDatabase();
+  const prisma = new PrismaClient({ datasources: { db: { url: url! } } });
+  const settingsValue = { warnPct: 80, overdueGraceDays: 30, changeFloat: dec(4000), creditNoteLimit: dec(5000), pettyCashLimit: dec(2000), officeCashLedger: 'CASH IN HAND - OFFICE', mdCashLedger: 'CASH TAKEN BY MD', companyStateCode: '32' };
+  const settings: any = { getSettings: async () => settingsValue, creditNoteDocuments: async () => documents };
+  let documents = new Map<string, any>();
+  const staff: any = { namesOf: async () => new Map() };
+  const invoices = new Map<string, CreditableInvoice>();
+  const orders: any = {
+    creditableInvoice: async (id: string) => invoices.get(id) ?? null,
+    creditableInvoiceByNo: async (companyId: string, customerId: string, invoiceNo: string) =>
+      [...invoices.values()].find((o) => o.companyId === companyId && o.customerId === customerId && o.invoiceNo === invoiceNo) ?? null,
+    ordersOf: async (ids: string[]) => new Map(ids.flatMap((id) => (id === 'ord-draft' ? [[id, { orderId: id, orderNo: 'ORD-DRAFT', invoiceNo: null, companyId: 'CTL', customerId: 'cust-005', grandTotal: dec(100) }]] : []))),
+    creditableInvoices: async (companyId: string, pattern: string | null, page: { skip: number; limit: number; cursor?: string }) => {
+      const all = [...invoices.values()].filter((o) => o.companyId === companyId && o.creditable && (!pattern || o.invoiceNo.includes(pattern.replace(/%/g, ''))));
+      return { total: all.length, invoices: all.slice(page.skip, page.skip + page.limit), nextCursor: null };
+    },
+    // The running ledger's invoice reads (OrderReaderService.ledgerInvoices and friends): every fake invoice is settled
+    ledgerInvoices: async (_c: string, customerId: string, window: { after?: { at: Date; kind: string; id: string }; from?: Date; before?: Date }, limit: number) =>
+      customerInvoicesOf(customerId)
+        .filter((o) => !window.from || o.invoicedAt >= window.from)
+        .filter((o) => !window.before || o.invoicedAt < window.before)
+        .filter((o) => !window.after || ledgerAfter(o, window.after))
+        .sort((a, b) => a.invoicedAt.getTime() - b.invoicedAt.getTime() || (a.orderId < b.orderId ? -1 : 1))
+        .slice(0, limit),
+    ledgerInvoicesTotal: async (_c: string, customerId: string, upTo: { position?: { at: Date; kind: string; id: string }; before?: Date }) =>
+      !upTo.position && !upTo.before
+        ? ZERO
+        : customerInvoicesOf(customerId)
+            .filter((o) => (upTo.position ? !ledgerAfter(o, upTo.position) : o.invoicedAt < upTo.before!))
+            .reduce((acc, o) => acc.plus(o.grandTotal), ZERO),
+    unsettledInvoices: async () => [],
+    invoiceNosOf: async (_c: string, ids: string[]) => new Map(ids.flatMap((id) => (invoices.get(id) ? [[id, invoices.get(id)!.invoiceNo]] : []))),
+  };
+  function customerInvoicesOf(customerId: string) {
+    return [...invoices.values()]
+      .filter((o) => o.customerId === customerId)
+      .map((o) => ({ orderId: o.orderId, orderNo: o.orderNo, invoiceNo: o.invoiceNo, invoicedAt: o.invoicedAt as Date, grandTotal: o.grandTotal, amountReceived: o.creditAmount.gt(0) ? ZERO : o.grandTotal, creditAmount: o.creditAmount, deliveryRequired: false, status: o.status }));
+  }
+  function ledgerAfter(o: { invoicedAt: Date; orderId: string }, p: { at: Date; kind: string; id: string }) {
+    const t = o.invoicedAt.getTime() - p.at.getTime();
+    return t > 0 || (t === 0 && ('INVOICE' > p.kind || ('INVOICE' === p.kind && o.orderId > p.id)));
+  }
+  const catalog: any = {
+    creditItemFacts: async (ids: string[]) =>
+      new Map(ids.filter((id) => id !== 'item-unknown').map((id) => [id, { id, sku: id.toUpperCase(), name: id === 'item-milk' ? 'UHT Milk' : id, primaryUom: 'Nos', hsnCode: '0401', gstRate: dec(5) }])),
+  };
+  const reversedReturns: string[] = [];
+  let stockGone = false;
+  let inventoryDown = false;
+  const inventoryClient: any = {
+    reverseReturn: async (_token: string, _company: string, id: string) => {
+      if (inventoryDown) throw Object.assign(new ConflictException({ error: 'DOWNSTREAM_UNAVAILABLE', message: 'down' }));
+      if (stockGone) throw new ConflictException({ error: 'RETURN_STOCK_GONE', message: 'gone' });
+      reversedReturns.push(id);
+      return { creditNoteId: id, inspectionId: 'i', status: 'REVERSED', stockMoved: true };
+    },
+  };
+  const outbox = new OutboxService();
+  const book = new OfficeCashBookService(outbox);
+  const notes = new CreditNotesService(prisma as any, book, outbox, settings, orders, catalog, staff, inventoryClient);
+  const office = new OfficeCashService(prisma as any, book, settings, staff, outbox);
+  const tallyReceipts = new TallyReceiptService(prisma as any, new ReceiptLedgerService(outbox), book);
+  const standing = new CreditStandingService(prisma as any, outbox, settings);
+  const customers = new CustomersService(prisma as any, standing, orders);
+
+  let keys = 0;
+  const key = () => `k-${++keys}`;
+  let orderSeq = 0;
+
+  const reset = async () => {
+    // DELETE, not TRUNCATE: on Windows a TRUNCATE of this many tables takes minutes
+    await prisma.creditNoteAllocation.deleteMany();
+    await prisma.creditNoteLine.deleteMany();
+    await prisma.creditNote.deleteMany();
+    await prisma.$executeRaw`DELETE FROM office_cash_entries WHERE "reversesEntryId" IS NOT NULL`;
+    await prisma.officeCashEntry.deleteMany();
+    await prisma.officeCashBook.deleteMany();
+    await prisma.pettyVoucher.deleteMany();
+    await prisma.contraVoucher.deleteMany();
+    await prisma.mdCashVoucher.deleteMany();
+    await prisma.expenseHead.deleteMany();
+    await prisma.bankAccount.deleteMany();
+    await prisma.billAllocation.deleteMany();
+    await prisma.paymentComponent.deleteMany();
+    await prisma.receipt.deleteMany();
+    await prisma.customerBill.deleteMany();
+    await prisma.customerAuditLog.deleteMany();
+    await prisma.customer.deleteMany();
+    await prisma.documentSequence.deleteMany();
+    await prisma.outboxEvent.deleteMany();
+    invoices.clear();
+    documents = new Map();
+    settingsValue.creditNoteLimit = dec(5000);
+    stockGone = false;
+    inventoryDown = false;
+    reversedReturns.length = 0;
+    const customer = (id: string, name: string, over: Partial<Prisma.CustomerUncheckedCreateInput> = {}) =>
+      prisma.customer.create({
+        data: { id, companyId: 'CTL', code: id, name, customerType: 'HORECA', channel: 'INSTITUTIONAL', gstin: '32AAJFO9812K1ZZ', address: 'A', area: 'B', pincode: '695001', distanceKm: 1, phone: '1', stateCode: '32', creditLimit: 500000, currentOutstanding: 0, creditDays: 15, defaultPriceLevel: 'INSTITUTIONAL', ...over },
+      });
+    await customer('cust-005', 'Malabar Caterers');
+    await customer('cust-006', 'Walk-in', { gstin: null, customerType: 'WALKIN', creditLimit: 0 });
+    await customer('cust-008', 'Mangalore Foods', { stateCode: '29', gstin: '29AAJFO9812K1ZZ' });
+    await customer('cust-sister-fs', 'Food Solutions', { sisterCompany: 'FS' });
+    await customer('cust-fs', 'FS customer', { companyId: 'FS' });
+    await book.receive(prisma as any, { companyId: 'CTL', kind: 'OPENING', ref: 'OPENING', amount: 10000, narration: 'Opening', actorId: 'seed' });
+  };
+
+  const check = async (name: string, run: () => Promise<unknown>) => {
+    try {
+      await reset();
+      await run();
+      results.push({ name, ok: true });
+      console.log(`PASS  ${name}`);
+    } catch (err: any) {
+      results.push({ name, ok: false, error: `${codeOf(err) ?? ''} ${messageOf(err)}`.trim() });
+      console.log(`FAIL  ${name}\n      ${codeOf(err) ?? ''} ${messageOf(err)}`);
+    }
+  };
+
+  /** An invoice the customer already has, as v_creditable_invoice_lines would show it. */
+  const sale = (customerId: string, items: { qty: number; rate: number; gst?: number; sku?: string; godownId?: string; batchId?: string }[], opts: { discount?: number; inter?: boolean; status?: string; companyId?: string; credit?: boolean } = {}) => {
+    const id = `ord-${++orderSeq}`;
+    const inter = !!opts.inter;
+    const lines = items.map((l, i) => {
+      const amounts = lineAmounts(l.qty, l.rate, l.gst ?? 5, inter);
+      return { lineId: `${id}-l${i + 1}`, itemId: `item-${(l.sku ?? 'milk').toLowerCase()}`, sku: l.sku ?? 'MILK-UHT', itemName: l.sku ?? 'UHT Milk', uom: 'Nos', hsnCode: '0401', godownId: l.godownId ?? 'gdn-chk', batchId: l.batchId ?? 'batch-1', qty: dec(l.qty), unitPrice: dec(l.rate), gstRate: dec(l.gst ?? 5), taxableAmount: amounts.taxableAmount, amounts };
+    });
+    const totals = orderTotals(lines.map((l) => l.amounts), 0, opts.discount ?? 0);
+    const invoice: CreditableInvoice = {
+      orderId: id,
+      orderNo: `ORD-${orderSeq}`,
+      invoiceNo: `CW-${String(orderSeq).padStart(5, '0')}/${FY}`,
+      invoicedAt: new Date(),
+      companyId: opts.companyId ?? 'CTL',
+      customerId,
+      customerName: customerId,
+      status: opts.status ?? 'COMPLETED_COUNTER',
+      creditable: (opts.status ?? 'COMPLETED_COUNTER') === 'COMPLETED_COUNTER' || opts.status === 'DELIVERED',
+      placeOfSupply: inter ? '29' : '32',
+      isInterState: inter,
+      subtotal: totals.subtotal,
+      discountAmount: totals.discountAmount,
+      grandTotal: totals.grandTotal,
+      creditAmount: opts.credit === false ? ZERO : totals.grandTotal,
+      lines,
+    };
+    invoices.set(id, invoice);
+    return invoice;
+  };
+  /** A sale wholly on account: a bill-wise entry, as choice.order.charged_to_account makes. */
+  const creditSale = async (customerId: string, items: Parameters<typeof sale>[1], opts: Parameters<typeof sale>[2] = {}) => {
+    const invoice = sale(customerId, items, opts);
+    await prisma.customerBill.create({ data: { companyId: invoice.companyId, customerId, ref: invoice.invoiceNo, billDate: new Date(), dueDate: new Date(Date.now() + 86400000), amount: invoice.grandTotal, pending: invoice.grandTotal, orderId: invoice.orderId } });
+    await prisma.customer.update({ where: { id: customerId }, data: { currentOutstanding: { increment: invoice.grandTotal } } });
+    return invoice;
+  };
+  /** A sale paid at the counter: a receipt with its tenders, and no bill. */
+  const cashSale = async (customerId: string, items: Parameters<typeof sale>[1], tenders?: { mode: 'CASH' | 'UPI'; amount: number }[]) => {
+    const invoice = sale(customerId, items, { credit: false });
+    await prisma.receipt.create({
+      data: {
+        companyId: 'CTL',
+        receiptNo: `RCT-${invoice.orderNo}`,
+        orderId: invoice.orderId,
+        customerId,
+        total: invoice.grandTotal,
+        context: 'COUNTER',
+        createdBy: 'usr-anjali',
+        components: { create: (tenders ?? [{ mode: 'CASH', amount: Number(invoice.grandTotal) }]).map((t) => ({ mode: t.mode, amount: t.amount })) },
+      },
+    });
+    return invoice;
+  };
+  const goods = (o: CreditableInvoice, qty: number[], extra: Partial<RaiseCreditNoteDto> = {}, who = ANJALI, company = 'CTL'): Promise<any> =>
+    notes.raise(who, company, { kind: 'GOODS_RETURN', orderId: o.orderId, reason: 'GOODS_RETURNED', sourceRequestId: key(), lines: o.lines.map((l, i) => ({ orderItemId: l.lineId, qty: qty[i] })).filter((l) => (l.qty as number) > 0), ...extra } as any);
+  const value = (o: CreditableInvoice, amount: number, extra: Partial<RaiseCreditNoteDto> = {}): Promise<any> =>
+    notes.raise(ANJALI, 'CTL', { kind: 'PRICE_CORRECTION', orderId: o.orderId, reason: 'RATE_CORRECTION', sourceRequestId: key(), lines: [{ orderItemId: o.lines[0].lineId, value: amount }], ...extra } as any);
+  const onAccount = (amount: number, customerId = 'cust-005', extra: Partial<RaiseCreditNoteDto> = {}): Promise<any> =>
+    notes.raise(ANJALI, 'CTL', { kind: 'ON_ACCOUNT', customerId, reason: 'SCHEME', sourceRequestId: key(), lines: [{ itemId: 'item-milk', value: amount }], ...extra } as any);
+  const onAccountAs = (who: RequestUser, amount: number): Promise<any> =>
+    notes.raise(who, 'CTL', { kind: 'ON_ACCOUNT', customerId: 'cust-005', reason: 'SCHEME', sourceRequestId: key(), lines: [{ itemId: 'item-milk', value: amount }] } as any);
+  const approve = (id: string, who = ARUN, note?: string) => notes.approve(who, 'CTL', id, { sourceRequestId: key(), note });
+  const reject = (id: string, note = 'No', who = ARUN) => notes.reject(who, 'CTL', id, { sourceRequestId: key(), note });
+  const reverse = (id: string, reason = 'Raised in error', who = ARUN) => notes.reverse(who, 'tok', 'CTL', id, { sourceRequestId: key(), reason });
+  const outstanding = async (id = 'cust-005') => Number((await prisma.customer.findUniqueOrThrow({ where: { id } })).currentOutstanding);
+  const billOf = async (o: CreditableInvoice) => prisma.customerBill.findFirstOrThrow({ where: { orderId: o.orderId } });
+  const cash = async (companyId = 'CTL') => Number((await prisma.officeCashBook.findUniqueOrThrow({ where: { companyId } })).balance);
+  const ledger = (id = 'cust-005'): Promise<any> => customers.getLedger('CTL', id, { page: 1, limit: 25, skip: 0 } as any);
+  const events = async (type: string) => (await prisma.outboxEvent.findMany({ where: { topic: 'financial-receivable-events' } })).filter((e) => (e.value as any).eventType === type).map((e) => e.value as any);
+
+  // ---------------------------------------------------------------- a4.test.ts: goods returned against an invoice
+  await check('Goods: rate and GST from the invoice, CTL/CN-n not zero-filled, 2 x 259.20 gives Rs 544, and the bill falls at once', async () => {
+    const o = await creditSale('cust-005', [{ qty: 10, rate: 259.2 }]);
+    const before = await outstanding();
+    const n = await goods(o, [2]);
+    assert.strictEqual(n.status, 'ISSUED');
+    assert.strictEqual(n.kind, 'GOODS_RETURN');
+    assert.strictEqual(n.cnNo, `CTL/CN-1/${FY}`);
+    assert.strictEqual(n.invoiceNo, o.invoiceNo);
+    assert.deepStrictEqual([n.subtotal, n.cgstAmount, n.sgstAmount, n.roundOff, n.total, n.onAccount, n.cashRefunded], [518.4, 12.96, 12.96, -0.32, 544, 0, 0]);
+    assert.deepStrictEqual([n.lines[0].qty, n.lines[0].rate, n.lines[0].gstRate, n.lines[0].hsnCode], [2, 259.2, 5, '0401']);
+    const bill = await billOf(o);
+    assert.deepStrictEqual(n.allocations.map((a: any) => [a.billId, a.ref, a.amount, a.source]), [[bill.id, o.invoiceNo, 544, 'ISSUE']]);
+    assert.strictEqual(Number(bill.pending), Number(o.grandTotal) - 544);
+    assert.strictEqual(await outstanding(), before - 544);
+    assert.strictEqual(n.goodsStage, 'WITH_GODOWN');
+    const activity = await prisma.customerAuditLog.findMany({ where: { action: 'CREDIT_NOTE_ISSUED' } });
+    assert.strictEqual(activity.length, 1);
+    assert.deepStrictEqual([(activity[0].refs as any).creditNoteId, (activity[0].refs as any).cnNo, (activity[0].refs as any).orderId, activity[0].customerId], [n.id, n.cnNo, o.orderId, 'cust-005']);
+  });
+  await check('Goods: refuses more than invoiced less earlier returns; a rejected note frees its quantity', async () => {
+    settingsValue.creditNoteLimit = dec(200);
+    const o = await creditSale('cust-005', [{ qty: 5, rate: 259.2 }]);
+    await refused(goods(o, [6]), 'OVER_RETURN', /more than the 5 Nos left/);
+    const waiting = await goods(o, [3]);
+    assert.strictEqual(waiting.status, 'AWAITING_APPROVAL');
+    await refused(goods(o, [3]), 'OVER_RETURN', /2 Nos left/);
+    await reject(waiting.id, 'Not returned yet');
+    assert.strictEqual((await goods(o, [3])).status, 'AWAITING_APPROVAL');
+    settingsValue.creditNoteLimit = dec(5000);
+    await refused(goods(o, [3]), 'OVER_RETURN', /2 Nos left/);
+    assert.strictEqual((await goods(o, [2])).status, 'ISSUED');
+    await refused(goods(o, [1]), 'OVER_RETURN', /0 Nos left/);
+  });
+  await check('Goods: only a delivered invoice or a counter sale, and a reason is required', async () => {
+    await refused(notes.raise(ANJALI, 'CTL', { kind: 'GOODS_RETURN', orderId: 'ord-draft', reason: 'GOODS_RETURNED', sourceRequestId: key(), lines: [{ orderItemId: 'x', qty: 1 }] } as any), 'NOT_INVOICED', /no invoice yet/);
+    const onTruck = sale('cust-005', [{ qty: 1, rate: 100 }], { status: 'OUT_FOR_DELIVERY' });
+    await refused(goods(onTruck, [1]), 'NOT_DELIVERED', /has not reached the customer/);
+    const delivered = sale('cust-005', [{ qty: 1, rate: 100 }], { status: 'DELIVERED' });
+    assert.strictEqual((await goods(delivered, [1])).status, 'ISSUED');
+    const o = await creditSale('cust-005', [{ qty: 1, rate: 259.2 }]);
+    await assert.rejects(validate(RaiseCreditNoteDto, { kind: 'GOODS_RETURN', orderId: o.orderId, sourceRequestId: 'a', lines: [{ orderItemId: 'x', qty: 1 }] }));
+    await refused(goods(o, [1], { reason: 'OTHER' }), 'NOTE_REQUIRED', /Add a note/);
+    assert.strictEqual((await goods(o, [1], { reason: 'OTHER', note: 'Customer changed the menu' })).note, 'Customer changed the menu');
+  });
+  await check('Only billing raises: the supervisor wildcard cannot raise or auto-issue a note under the limit (a4.test.ts)', async () => {
+    const o = await creditSale('cust-005', [{ qty: 2, rate: 259.2 }]);
+    const before = await prisma.creditNote.count();
+    const issuedBefore = (await events('choice.customer.credit_note_issued')).length;
+    await refused(goods(o, [1], {}, ARUN), 'BILLING_ONLY', /Only billing raises credit notes/);
+    await refused(onAccountAs(ARUN, 100), 'BILLING_ONLY');
+    const driver = person('usr-manoj', [PERMISSIONS.CREDIT_NOTE_VIEW], 'DRIVER');
+    await refused(goods(o, [1], {}, driver), 'BILLING_ONLY');
+    assert.strictEqual(await prisma.creditNote.count(), before, 'a refused raise writes nothing');
+    assert.strictEqual((await events('choice.customer.credit_note_issued')).length, issuedBefore);
+    // Billing still raises and, under the limit, issues alone; approval stays the supervisor's and never one's own (Limit check)
+    assert.strictEqual((await goods(o, [1])).status, 'ISSUED');
+  });
+  await check('Goods: gives back only the share of an after-tax discount, so a full return nets to the invoice', async () => {
+    const o = await creditSale('cust-005', [{ qty: 10, rate: 259.2 }], { discount: 50 });
+    assert.strictEqual(Number(o.grandTotal), 2672);
+    const half = await goods(o, [5]);
+    assert.deepStrictEqual([half.discountAmount, half.total], [25, 1336]);
+    const rest = await goods(o, [5]);
+    assert.strictEqual(rest.total, 1336);
+    assert.strictEqual(Number((await billOf(o)).pending), 0);
+  });
+  await check('Goods: IGST for an inter-state invoice, and no IRN for an unregistered customer', async () => {
+    const o = await creditSale('cust-008', [{ qty: 2, rate: 250 }], { inter: true });
+    const n = await goods(o, [1]);
+    assert.deepStrictEqual([n.isInterState, n.cgstAmount, n.sgstAmount, n.igstAmount], [true, 0, 0, 12.5]);
+    assert.strictEqual(n.einvoiceStatus, 'PENDING');
+    const walkIn = await cashSale('cust-006', [{ qty: 1, rate: 259.2 }]);
+    const w = await goods(walkIn, [1]);
+    assert.strictEqual(w.einvoice, null);
+    assert.strictEqual(w.einvoiceStatus, 'NOT_APPLICABLE');
+  });
+  await check('Goods: a sale to the sister company is an ordinary note in the seller book', async () => {
+    const o = await creditSale('cust-sister-fs', [{ qty: 2, rate: 259.2 }]);
+    const n = await goods(o, [1]);
+    assert.strictEqual(n.status, 'ISSUED');
+    assert.strictEqual(n.cnNo, `CTL/CN-1/${FY}`);
+    assert.strictEqual(await outstanding('cust-sister-fs'), Number(o.grandTotal) - n.total);
+  });
+
+  // ---------------------------------------------------------------- The supervisor above the limit
+  await check('Limit: waits with no number and no credit; approval issues it; rejection leaves everything alone; no gap in the series', async () => {
+    const o = await creditSale('cust-005', [{ qty: 25, rate: 259.2 }]);
+    const before = await outstanding();
+    const n = await goods(o, [25]);
+    assert.strictEqual(n.status, 'AWAITING_APPROVAL');
+    assert.strictEqual(n.cnNo, null);
+    assert.deepStrictEqual(n.approvalReasons, ["Above billing's ₹5,000.00 limit"]);
+    assert.strictEqual(await outstanding(), before);
+    assert.strictEqual((await events('choice.customer.credit_note_issued')).length, 0);
+    assert.strictEqual((await events('choice.customer.credit_note_raised')).length, 1);
+    await assert.rejects(approve(n.id, ANJALI), ForbiddenException);
+    await refused(approve(n.id, ANJALI), 'SELF_APPROVAL');
+    await refused(reject(n.id, 'x', ANJALI), 'SELF_APPROVAL');
+    const done = await approve(n.id, ARUN, 'Spoke to the chef');
+    assert.strictEqual(done.status, 'ISSUED');
+    assert.strictEqual(done.cnNo, `CTL/CN-1/${FY}`);
+    assert.strictEqual(done.decidedBy, ARUN.id);
+    assert.strictEqual(done.decisionNote, 'Spoke to the chef');
+    assert.strictEqual(await outstanding(), before - done.total);
+    assert.strictEqual((await events('choice.customer.credit_note_issued')).length, 1);
+    await refused(approve(n.id), 'INVALID_STATE', /not waiting/);
+
+    const o2 = await creditSale('cust-005', [{ qty: 25, rate: 259.2 }]);
+    const n2 = await goods(o2, [25]);
+    await assert.rejects(validate(RejectCreditNoteDto, { sourceRequestId: 'r', note: ' ' }));
+    const rejected = await reject(n2.id, 'Goods never came back');
+    assert.strictEqual(rejected.status, 'REJECTED');
+    assert.strictEqual(rejected.cnNo, null);
+    assert.strictEqual((await goods(o2, [1])).cnNo, `CTL/CN-2/${FY}`);
+  });
+  await check('Limit: comes from settings', async () => {
+    const o = await creditSale('cust-005', [{ qty: 10, rate: 259.2 }]);
+    settingsValue.creditNoteLimit = dec(500);
+    assert.strictEqual((await goods(o, [2])).status, 'AWAITING_APPROVAL');
+    settingsValue.creditNoteLimit = dec(5000);
+    assert.strictEqual((await goods(o, [2])).status, 'ISSUED');
+  });
+
+  // ---------------------------------------------------------------- Price correction and on account
+  await check('Price correction: by value only, GST at the invoice rate, no stock, capped at the line', async () => {
+    const o = await creditSale('cust-005', [{ qty: 10, rate: 259.2 }]);
+    await refused(value(o, 3000), 'OVER_CREDIT', /more than the ₹2,592.00/);
+    const n = await value(o, 100);
+    assert.deepStrictEqual([n.status, n.subtotal, n.cgstAmount, n.sgstAmount, n.total, n.hasGoods, n.goodsStage], ['ISSUED', 100, 2.5, 2.5, 105, false, 'NONE']);
+    assert.deepStrictEqual([n.lines[0].qty, n.lines[0].rate], [null, null]);
+    // Value and goods on one line share the same room
+    await refused(value(o, 2500), 'OVER_CREDIT', /₹2,492.00 of taxable value/);
+  });
+  await check('On account: nets the outstanding, reduces no bill, shows in the ledger and overview, and sets off later', async () => {
+    const o = await creditSale('cust-005', [{ qty: 10, rate: 259.2 }]);
+    const before = await outstanding();
+    const n = await onAccount(1000);
+    assert.deepStrictEqual([n.status, n.invoiceNo, n.orderId, n.onAccount, n.total, n.allocations.length], ['ISSUED', null, null, 1050, 1050, 0]);
+    assert.strictEqual(await outstanding(), before - 1050);
+    assert.strictEqual(Number((await billOf(o)).pending), Number(o.grandTotal));
+
+    const l = await ledger();
+    assert.strictEqual(l.closingBalance, await outstanding());
+    const entry = l.entries.find((e: any) => e.kind === 'CREDIT_NOTE');
+    assert.deepStrictEqual([entry.ref, entry.credit, entry.creditNoteId], [n.cnNo, 1050, n.id]);
+    assert.deepStrictEqual(l.credits, [{ id: n.id, cnNo: n.cnNo, issuedAt: n.issuedAt, total: 1050, onAccount: 1050 }]);
+    assert.strictEqual(l.creditOnAccount, 1050);
+
+    const after = await outstanding();
+    const set = await notes.setOff(ANJALI, 'CTL', n.id, { sourceRequestId: 'set-1', amount: 300 });
+    assert.strictEqual(set.onAccount, 750);
+    assert.strictEqual(set.allocations[0].amount, 300);
+    assert.strictEqual(set.allocations[0].source, 'SET_OFF');
+    assert.strictEqual(await outstanding(), after);
+    // The same request again changes nothing
+    assert.strictEqual((await notes.setOff(ANJALI, 'CTL', n.id, { sourceRequestId: 'set-1', amount: 300 })).onAccount, 750);
+    await refused(notes.setOff(ANJALI, 'CTL', n.id, { sourceRequestId: key(), amount: 800 }), 'OVER_SET_OFF', /up to the ₹750.00/);
+    assert.strictEqual((await notes.setOff(ANJALI, 'CTL', n.id, { sourceRequestId: key() })).onAccount, 0);
+    await refused(notes.setOff(ANJALI, 'CTL', n.id, { sourceRequestId: key() }), 'NO_CREDIT', /no credit left/);
+    const closed = await ledger();
+    assert.deepStrictEqual(closed.credits, []);
+    assert.strictEqual(closed.closingBalance, after);
+    assert.strictEqual(Number((await billOf(o)).pending), Number(o.grandTotal) - 1050);
+  });
+  await check('On account: outstanding can go below zero, and the credit policy reads that as room, not as a block', async () => {
+    const n = await onAccount(1000);
+    assert.strictEqual(await outstanding(), -1050);
+    const customer = await prisma.customer.findUniqueOrThrow({ where: { id: 'cust-005' } });
+    const none = assessCredit(customer, [], settingsValue, dec(0), 'CREDIT');
+    assert.deepStrictEqual([none.stage, none.outstanding, none.available], ['GOOD', -1050, 501050]);
+    const order = assessCredit(customer, [], settingsValue, dec(2000), 'CREDIT');
+    assert.deepStrictEqual([order.stage, order.projected], ['GOOD', 950]);
+    assert.ok(order.utilisationPct !== null && order.utilisationPct > 0);
+    assert.strictEqual(assessCredit({ ...customer, creditLimit: dec(0) }, [], settingsValue, dec(0), null).utilisationPct, 0);
+    assert.strictEqual(n.customerHasOpenBills, false);
+    await refused(notes.setOff(ANJALI, 'CTL', n.id, { sourceRequestId: key() }), 'NO_OPEN_BILLS', /no open bills/);
+  });
+  await check('On account: goods go to the godown with no suggested batch; item and customer are required; GST by the customer state', async () => {
+    const n = await notes.raise(ANJALI, 'CTL', { kind: 'ON_ACCOUNT', customerId: 'cust-005', reason: 'GOODS_RETURNED', sourceRequestId: key(), lines: [{ itemId: 'item-milk', qty: 2, rate: 250 }] } as any);
+    assert.deepStrictEqual([n.subtotal, n.total, n.hasGoods, n.lines[0].godownId, n.lines[0].batchId], [500, 525, true, null, null]);
+    await refused(notes.raise(ANJALI, 'CTL', { kind: 'ON_ACCOUNT', customerId: 'cust-005', reason: 'SCHEME', sourceRequestId: key(), lines: [{ value: 10 }] } as any), 'ITEM_REQUIRED', /Choose an item/);
+    await refused(notes.raise(ANJALI, 'CTL', { kind: 'ON_ACCOUNT', reason: 'SCHEME', sourceRequestId: key(), lines: [{ itemId: 'item-milk', value: 10 }] } as any), 'CUSTOMER_REQUIRED', /Choose the customer/);
+    const inter = await onAccount(100, 'cust-008');
+    assert.deepStrictEqual([inter.isInterState, inter.igstAmount, inter.cgstAmount, inter.placeOfSupply], [true, 5, 0, '29']);
+  });
+  await check('Credit above the bill goes on account, and all of it when the invoice was already paid', async () => {
+    const paid = await cashSale('cust-005', [{ qty: 2, rate: 259.2 }]);
+    const n = await goods(paid, [1]);
+    assert.deepStrictEqual([n.allocations.length, n.onAccount], [0, 272]);
+    assert.strictEqual(n.customerHasOpenBills, false);
+    const o = await creditSale('cust-005', [{ qty: 4, rate: 259.2 }]);
+    await prisma.customerBill.updateMany({ where: { orderId: o.orderId }, data: { pending: 100 } });
+    const m = await goods(o, [2]);
+    assert.deepStrictEqual([m.allocations[0].amount, m.onAccount], [100, 444]);
+  });
+  await check('Tally-era bill with no order line: an on-account note, and it can be set against that bill', async () => {
+    await prisma.customerBill.create({ data: { companyId: 'CTL', customerId: 'cust-005', ref: 'CW-OLD/25-26', opening: true, billDate: new Date('2026-01-01T00:00:00Z'), dueDate: new Date('2026-01-31T00:00:00Z'), amount: 2000, pending: 2000 } });
+    await prisma.customer.update({ where: { id: 'cust-005' }, data: { currentOutstanding: { increment: 2000 } } });
+    const n = await onAccount(1000);
+    const set = await notes.setOff(ANJALI, 'CTL', n.id, { sourceRequestId: key() });
+    assert.strictEqual(set.allocations[0].ref, 'CW-OLD/25-26');
+    assert.strictEqual(await outstanding(), 950);
+  });
+
+  // ---------------------------------------------------------------- Cash goes back only for a cash sale
+  await check('Refund: always needs the supervisor, is paid from office cash, leaves the balance unchanged', async () => {
+    const o = await cashSale('cust-005', [{ qty: 2, rate: 259.2 }]);
+    const before = await outstanding();
+    const n = await goods(o, [1], { refundCash: true });
+    assert.strictEqual(n.status, 'AWAITING_APPROVAL');
+    assert.deepStrictEqual(n.approvalReasons, ['Cash goes back to the customer']);
+    assert.strictEqual(await cash(), 10000);
+    const done = await approve(n.id);
+    assert.deepStrictEqual([done.cashRefunded, done.onAccount, done.allocations.length], [272, 0, 0]);
+    assert.strictEqual(await cash(), 10000 - 272);
+    assert.strictEqual(await outstanding(), before);
+    const l = await ledger();
+    assert.deepStrictEqual(l.entries.filter((e: any) => e.ref === done.cnNo).map((e: any) => [e.kind, e.debit, e.credit]), [['CASH_REFUND', 272, 0], ['CREDIT_NOTE', 0, 272]]);
+    assert.strictEqual(l.closingBalance, before);
+    const entry = await prisma.officeCashEntry.findFirstOrThrow({ where: { creditNoteId: n.id } });
+    assert.deepStrictEqual([entry.kind, entry.ref, Number(entry.cashOut)], ['CREDIT_NOTE_REFUND', done.cnNo, 272]);
+  });
+  await check('Refund: refused on a credit invoice, above the cash received, and with no invoice', async () => {
+    const o = await creditSale('cust-005', [{ qty: 2, rate: 259.2 }]);
+    await refused(goods(o, [1], { refundCash: true }), 'NOT_CASH_SALE', /billed on account/);
+    const split = await cashSale('cust-005', [{ qty: 2, rate: 259.2 }], [{ mode: 'CASH', amount: 100 }, { mode: 'UPI', amount: 444 }]);
+    await refused(goods(split, [1], { refundCash: true }), 'REFUND_ABOVE_CASH', /₹100.00 of cash received/);
+    await refused(onAccount(10, 'cust-005', { refundCash: true }), 'REFUND_INVOICE', /only against a cash sale/);
+  });
+  await check('Refund: earlier refunds count, waiting ones too, and a rejected one frees the cash', async () => {
+    const o = await cashSale('cust-005', [{ qty: 4, rate: 259.2 }], [{ mode: 'CASH', amount: 1000 }, { mode: 'UPI', amount: 89 }]);
+    const a = await goods(o, [3], { refundCash: true });
+    await refused(goods(o, [1], { refundCash: true }), 'REFUND_ABOVE_CASH');
+    await reject(a.id);
+    assert.strictEqual((await goods(o, [1], { refundCash: true })).status, 'AWAITING_APPROVAL');
+  });
+  await check('Refund: office cash too low is 409 and the note keeps waiting, with no number and no gap', async () => {
+    const o = await cashSale('cust-005', [{ qty: 2, rate: 259.2 }]);
+    await office.cashToMd('CTL', ANJALI, { sourceRequestId: key(), amount: 10000 });
+    const n = await goods(o, [1], { refundCash: true });
+    await refused(approve(n.id), 'OFFICE_CASH_SHORT', /Office cash holds ₹0.00/);
+    const still = await notes.get('CTL', n.id);
+    assert.deepStrictEqual([still.status, still.cnNo, still.decidedBy], ['AWAITING_APPROVAL', null, null]);
+    const row = await prisma.documentSequence.findUnique({ where: { key: `CN:CTL:${FY}` } });
+    assert.ok(!row || row.lastValue === 0, 'the number rolled back');
+    await prisma.officeCashBook.update({ where: { companyId: 'CTL' }, data: { balance: 500 } });
+    assert.strictEqual((await approve(n.id)).cnNo, `CTL/CN-1/${FY}`);
+  });
+
+  // ---------------------------------------------------------------- Events, idempotency, company scope
+  await check('The event: goes to compliance and inventory with the number, keyed by the note, and carries no cost and no balance', async () => {
+    const o = await creditSale('cust-005', [{ qty: 10, rate: 259.2 }]);
+    const n = await goods(o, [2]);
+    const [event] = await events('choice.customer.credit_note_issued');
+    assert.strictEqual(event.creditNoteId, n.id);
+    assert.strictEqual(event.cnNo, n.cnNo);
+    assert.deepStrictEqual([event.customerName, event.orderId, event.invoiceNo, event.total, event.hasGoods], ['Malabar Caterers', o.orderId, o.invoiceNo, 544, true]);
+    assert.ok(event.lines[0].creditNoteLineId);
+    assert.deepStrictEqual([event.lines[0].godownId, event.lines[0].batchId, event.lines[0].qty], ['gdn-chk', 'batch-1', 2]);
+    const row = await prisma.outboxEvent.findFirstOrThrow({ where: { key: n.id } });
+    assert.strictEqual((row.headers as any).eventType, 'choice.customer.credit_note_issued');
+    const everything = JSON.stringify([(await prisma.outboxEvent.findMany()).map((o) => o.value), await prisma.customerAuditLog.findMany(), n]);
+    assert.ok(!/costRate|lastPurchaseRate|cost_value/i.test(everything), 'no cost anywhere');
+    assert.ok(!/currentOutstanding|creditLimit/.test(JSON.stringify(event)), 'no balance in the event');
+  });
+  await check('Idempotency: the same key returns the note, a different request on the key is refused, and nothing posts twice', async () => {
+    const o = await creditSale('cust-005', [{ qty: 10, rate: 259.2 }]);
+    const body = { kind: 'GOODS_RETURN', orderId: o.orderId, reason: 'GOODS_RETURNED', sourceRequestId: 'same', lines: [{ orderItemId: o.lines[0].lineId, qty: 2 }] } as any;
+    const first = await notes.raise(ANJALI, 'CTL', body);
+    const before = await outstanding();
+    const second = await notes.raise(ANJALI, 'CTL', body);
+    assert.strictEqual(second.id, first.id);
+    assert.strictEqual(await outstanding(), before);
+    assert.strictEqual(await prisma.creditNote.count(), 1);
+    await refused(notes.raise(ANJALI, 'CTL', { ...body, kind: 'PRICE_CORRECTION', lines: [{ orderItemId: o.lines[0].lineId, value: 1 }] }), 'REQUEST_KEY_REUSED');
+    const otherBilling = person('usr-meera', [PERMISSIONS.CREDIT_NOTE_RAISE]);
+    await refused(notes.raise(otherBilling, 'CTL', body), 'REQUEST_KEY_REUSED');
+
+    const big = await goods(await creditSale('cust-005', [{ qty: 25, rate: 259.2 }]), [25]);
+    const approval = { sourceRequestId: 'appr-1' };
+    const a1 = await notes.approve(ARUN, 'CTL', big.id, approval);
+    const a2 = await notes.approve(ARUN, 'CTL', big.id, approval);
+    assert.strictEqual(a2.cnNo, a1.cnNo);
+    assert.strictEqual((await events('choice.customer.credit_note_issued')).length, 2);
+  });
+  await check('Company scope: another book\'s note, invoice and customer answer as unknown, and each book numbers its own', async () => {
+    const o = await creditSale('cust-005', [{ qty: 10, rate: 259.2 }]);
+    const n = await goods(o, [2]);
+    await refused(notes.get('FS', n.id), 'CREDIT_NOTE_NOT_FOUND');
+    await refused(notes.approve(ARUN, 'FS', n.id, { sourceRequestId: key() }), 'CREDIT_NOTE_NOT_FOUND');
+    await refused(notes.reject(ARUN, 'FS', n.id, { sourceRequestId: key(), note: 'x' }), 'CREDIT_NOTE_NOT_FOUND');
+    await refused(notes.setOff(ARUN, 'FS', n.id, { sourceRequestId: key() }), 'CREDIT_NOTE_NOT_FOUND');
+    await refused(notes.reverse(ARUN, 't', 'FS', n.id, { sourceRequestId: key(), reason: 'x' }), 'CREDIT_NOTE_NOT_FOUND');
+    await refused(goods(o, [1], {}, ANJALI, 'FS'), 'ORDER_NOT_FOUND');
+    await refused(notes.raise(ANJALI, 'FS', { kind: 'ON_ACCOUNT', customerId: 'cust-005', reason: 'SCHEME', sourceRequestId: key(), lines: [{ itemId: 'item-milk', value: 10 }] } as any), 'CUSTOMER_NOT_FOUND');
+    assert.strictEqual((await notes.list('FS', { page: 1, limit: 25, skip: 0 } as any)).items.length, 0);
+    const fs = await notes.raise(ANJALI, 'FS', { kind: 'ON_ACCOUNT', customerId: 'cust-fs', reason: 'SCHEME', sourceRequestId: key(), lines: [{ itemId: 'item-milk', value: 10 }] } as any);
+    assert.strictEqual(fs.cnNo, `FS/CN-1/${FY}`);
+  });
+  await check('The godown\'s sign-off copies back: the credit never changes, the same event twice does nothing', async () => {
+    const o = await creditSale('cust-005', [{ qty: 10, rate: 259.2 }]);
+    const n = await goods(o, [6]);
+    const before = await outstanding();
+    const event = { inspectionId: 'ins-1', creditNoteId: n.id, notReceivedQty: 1, inspectedAt: new Date().toISOString(), lines: [{ creditNoteLineId: n.lines[0].id, goodQty: 3, damagedQty: 2, notReceivedQty: 1 }] };
+    await notes.handleReturnInspected(event);
+    let view = await notes.get('CTL', n.id);
+    assert.deepStrictEqual([view.lines[0].goodQty, view.lines[0].damagedQty, view.lines[0].notReceivedQty, view.goodsStage, view.inspectionId], [3, 2, 1, 'NOT_RECEIVED', 'ins-1']);
+    assert.strictEqual(await outstanding(), before);
+    await notes.handleReturnInspected({ ...event, notReceivedQty: 0, lines: [{ creditNoteLineId: n.lines[0].id, goodQty: 6, damagedQty: 0, notReceivedQty: 0 }] });
+    assert.strictEqual((await notes.get('CTL', n.id)).lines[0].goodQty, 3, 'a replay changes nothing');
+    await notes.handleReturnFlagAcknowledged({ creditNoteId: n.id, acknowledgedAt: new Date().toISOString() });
+    view = await notes.get('CTL', n.id);
+    assert.ok(view.flagAckAt);
+  });
+  await check('The series: unpadded, yearly per company, and moved by compliance\'s numbering event above what was used', async () => {
+    await prisma.documentSequence.create({ data: { key: `CN:CTL:${FY}`, lastValue: 280, highestIssued: 280 } });
+    const n = await onAccount(10);
+    assert.strictEqual(n.cnNo, `CTL/CN-281/${FY}`);
+    const seq = await prisma.documentSequence.findUniqueOrThrow({ where: { key: `CN:CTL:${FY}` } });
+    assert.deepStrictEqual([seq.lastValue, seq.highestIssued], [281, 281]);
+    const later = await prisma.$transaction((tx) => nextCreditNoteNo(tx, 'CTL', new Date('2031-04-02T06:00:00Z')));
+    assert.strictEqual(later, 'CTL/CN-1/31-32');
+    // Rule 46(b): a 17-character number is refused, and the counter rolls back with it
+    await prisma.documentSequence.update({ where: { key: `CN:CTL:${FY}` }, data: { lastValue: 999, highestIssued: 999 } });
+    await refused(onAccount(10), 'DOC_NO_TOO_LONG');
+    assert.strictEqual((await prisma.documentSequence.findUniqueOrThrow({ where: { key: `CN:CTL:${FY}` } })).lastValue, 999);
+    assert.strictEqual(await prisma.creditNote.count({ where: { status: 'ISSUED' } }), 1);
+  });
+
+  // ---------------------------------------------------------------- Reversal (added to the demo)
+  await check('Reversal: opposite entries, keeps the number, deletes nothing, restores the bill and balance, frees the room, no double', async () => {
+    const o = await creditSale('cust-005', [{ qty: 10, rate: 259.2 }]);
+    const before = await outstanding();
+    const n = await goods(o, [2]);
+    const r = await reverse(n.id, 'Wrong invoice');
+    assert.deepStrictEqual([r.status, r.cnNo, r.total, r.reversalReason, r.reversedBy, r.onAccount, r.goodsStage], ['REVERSED', n.cnNo, 544, 'Wrong invoice', ARUN.id, 0, 'REVERSED']);
+    assert.strictEqual(await outstanding(), before);
+    assert.strictEqual(Number((await billOf(o)).pending), Number(o.grandTotal));
+    assert.deepStrictEqual(r.allocations.map((a: any) => [a.amount, a.source]), [[544, 'ISSUE'], [-544, 'REVERSAL']]);
+    assert.deepStrictEqual(reversedReturns, [n.id], 'goods asked of inventory first');
+    assert.strictEqual(await prisma.creditNote.count(), 1);
+    assert.strictEqual((await prisma.customerAuditLog.findMany({ where: { action: 'CREDIT_NOTE_REVERSED' } })).length, 1);
+    assert.strictEqual((await events('choice.customer.credit_note_reversed')).length, 1);
+    const l = await ledger();
+    assert.deepStrictEqual(l.entries.filter((e: any) => e.ref === n.cnNo).map((e: any) => [e.kind, e.debit, e.credit]), [['CREDIT_NOTE', 0, 544], ['CREDIT_NOTE', 544, 0]]);
+    assert.strictEqual(l.closingBalance, before);
+    await refused(reverse(n.id), 'ALREADY_REVERSED');
+    // Its quantity is free again, and the next note takes the next number
+    assert.strictEqual((await goods(o, [10])).cnNo, `CTL/CN-2/${FY}`);
+  });
+  await check('Reversal: the same key returns the note; a waiting or rejected note cannot be reversed; reason required', async () => {
+    const o = await creditSale('cust-005', [{ qty: 10, rate: 259.2 }]);
+    const n = await goods(o, [2]);
+    const body = { sourceRequestId: 'rev-1', reason: 'Oops' };
+    const first = await notes.reverse(ARUN, 't', 'CTL', n.id, body);
+    const again = await notes.reverse(ARUN, 't', 'CTL', n.id, body);
+    assert.strictEqual(again.reversedAt, first.reversedAt);
+    assert.strictEqual((await events('choice.customer.credit_note_reversed')).length, 1);
+    await assert.rejects(validate(ReverseCreditNoteDto, { sourceRequestId: 'x', reason: ' ' }));
+    const waiting = await goods(await creditSale('cust-005', [{ qty: 25, rate: 259.2 }]), [25]);
+    await refused(reverse(waiting.id), 'INVALID_STATE');
+    await reject(waiting.id);
+    await refused(reverse(waiting.id), 'INVALID_STATE');
+  });
+  await check('Reversal: stock that cannot come back is 409 and nothing moves; a bill that cannot take it back is 409 too', async () => {
+    const o = await creditSale('cust-005', [{ qty: 10, rate: 259.2 }]);
+    const n = await goods(o, [2]);
+    const before = await outstanding();
+    stockGone = true;
+    await refused(reverse(n.id), 'RETURN_STOCK_GONE');
+    stockGone = false;
+    assert.strictEqual((await notes.get('CTL', n.id)).status, 'ISSUED');
+    assert.strictEqual(await outstanding(), before);
+
+    const m = await value(o, 100);
+    await prisma.customerBill.updateMany({ where: { orderId: o.orderId }, data: { amount: 1 } });
+    reversedReturns.length = 0;
+    await refused(reverse(m.id), 'BALANCE_NOT_RESTORABLE');
+    assert.strictEqual((await notes.get('CTL', m.id)).status, 'ISSUED');
+  });
+  await check('Reversal: a value-only note never asks inventory; a set-off comes back off the bill; on-account credit goes', async () => {
+    const o = await creditSale('cust-005', [{ qty: 10, rate: 259.2 }]);
+    const before = await outstanding();
+    const n = await onAccount(1000);
+    await notes.setOff(ANJALI, 'CTL', n.id, { sourceRequestId: key(), amount: 300 });
+    assert.strictEqual(Number((await billOf(o)).pending), Number(o.grandTotal) - 300);
+    const r = await reverse(n.id);
+    assert.deepStrictEqual(reversedReturns, []);
+    assert.strictEqual(r.onAccount, 0);
+    assert.strictEqual(Number((await billOf(o)).pending), Number(o.grandTotal));
+    assert.strictEqual(await outstanding(), before);
+    assert.deepStrictEqual((await ledger()).credits, []);
+  });
+  await check('Reversal of a refund: cash goes back through the book against the first line, and the balance stays as it was', async () => {
+    const o = await cashSale('cust-005', [{ qty: 2, rate: 259.2 }]);
+    const n = await goods(o, [1], { refundCash: true });
+    const done = await approve(n.id);
+    const before = await outstanding();
+    const r = await reverse(done.id);
+    assert.strictEqual(r.status, 'REVERSED');
+    assert.strictEqual(await cash(), 10000);
+    assert.strictEqual(await outstanding(), before);
+    const lines = await prisma.officeCashEntry.findMany({ where: { creditNoteId: n.id }, orderBy: { seq: 'asc' } });
+    assert.deepStrictEqual(lines.map((l) => [l.kind, l.ref, Number(l.cashOut), Number(l.cashIn)]), [['CREDIT_NOTE_REFUND', done.cnNo, 272, 0], ['CREDIT_NOTE_REFUND', done.cnNo, 0, 272]]);
+    assert.strictEqual(lines[1].reversesEntryId, lines[0].id);
+    assert.deepStrictEqual((await ledger()).entries.filter((e: any) => e.ref === done.cnNo).map((e: any) => [e.kind, e.debit, e.credit]), [['CASH_REFUND', 272, 0], ['CREDIT_NOTE', 0, 272], ['CREDIT_NOTE', 272, 0], ['CASH_REFUND', 0, 272]]);
+    assert.strictEqual((await ledger()).closingBalance, before);
+  });
+
+  // ---------------------------------------------------------------- Lists, preview and invoices
+  await check('Preview writes nothing; the invoice list shows what is left; lists filter', async () => {
+    const o = await creditSale('cust-005', [{ qty: 10, rate: 259.2 }]);
+    const p: any = await notes.preview('CTL', { kind: 'GOODS_RETURN', orderId: o.orderId, reason: 'GOODS_RETURNED', lines: [{ orderItemId: o.lines[0].lineId, qty: 2 }] } as any);
+    assert.deepStrictEqual([p.grandTotal, p.subtotal, p.roundOff, p.approvalReasons.length, p.invoiceNo], [544, 518.4, -0.32, 0, o.invoiceNo]);
+    assert.strictEqual(await prisma.creditNote.count(), 0);
+    await goods(o, [2]);
+    const paid = await cashSale('cust-005', [{ qty: 2, rate: 259.2 }]);
+    const list: any = await notes.invoices('CTL', { page: 1, limit: 25, skip: 0 } as any);
+    const row = list.items.find((i: any) => i.id === o.orderId);
+    assert.deepStrictEqual([row.lines[0].qtyLeft, row.lines[0].valueLeft, row.roomLeft, row.openOnBill, row.isCashSale, row.refundable], [8, 2073.6, 2178, 2178, false, 0]);
+    const cashRow = list.items.find((i: any) => i.id === paid.orderId);
+    assert.deepStrictEqual([cashRow.isCashSale, cashRow.refundable], [true, 544]);
+    const filtered: any = await notes.list('CTL', { page: 1, limit: 25, skip: 0, status: ['ISSUED'], search: 'CN-1', kind: ['GOODS_RETURN'], customerId: 'cust-005' } as any);
+    assert.strictEqual(filtered.items.length, 1);
+    assert.strictEqual(filtered.pagination.totalItems, 1);
+    assert.strictEqual((await notes.list('CTL', { page: 1, limit: 25, skip: 0, status: ['REJECTED'] } as any)).items.length, 0);
+    documents.set((filtered.items[0] as any).id, { creditNoteId: filtered.items[0].id, documentId: 'doc-1', status: 'DEAD_LETTER', irn: null, ackNo: null, ackDate: null, signedQr: null, isSandbox: true, lastError: 'IRP_VALIDATION_FAILED', reversalFlag: null });
+    const flagged = await notes.get('CTL', filtered.items[0].id);
+    assert.deepStrictEqual([flagged.einvoiceStatus, flagged.irnFlagged, flagged.einvoice], ['DEAD_LETTER', true, null]);
+  });
+
+  // ---------------------------------------------------------------- Concurrency: real row locks
+  await check('Concurrency: two notes on one order cannot over-credit, and the numbers stay gapless', async () => {
+    const o = await creditSale('cust-005', [{ qty: 10, rate: 100 }]);
+    const started = await Promise.allSettled(Array.from({ length: 8 }, () => goods(o, [6])));
+    const ok = started.filter((s): s is PromiseFulfilledResult<any> => s.status === 'fulfilled');
+    const bad = started.filter((s): s is PromiseRejectedResult => s.status === 'rejected');
+    assert.strictEqual(ok.length, 1, `${bad.map((b) => codeOf(b.reason)).join(',')}`);
+    for (const b of bad) assert.strictEqual(codeOf(b.reason), 'OVER_RETURN', String(b.reason));
+    const bill = await billOf(o);
+    assert.ok(Number(bill.pending) >= 0);
+    assert.strictEqual(Number(bill.pending), Number(o.grandTotal) - ok[0].value.total);
+
+    const v = await creditSale('cust-005', [{ qty: 10, rate: 100 }]);
+    const values = await Promise.allSettled(Array.from({ length: 6 }, () => value(v, 400)));
+    const passed = values.filter((s) => s.status === 'fulfilled');
+    assert.strictEqual(passed.length, 2, 'only 800 of the 1000 taxable fits two notes of 400');
+    const seq = await prisma.documentSequence.findUniqueOrThrow({ where: { key: `CN:CTL:${FY}` } });
+    const nos = (await prisma.creditNote.findMany({ where: { cnNo: { not: null } } })).map((n) => Number((n.cnNo as string).split('-')[1].split('/')[0])).sort((a, b) => a - b);
+    assert.deepStrictEqual(nos, Array.from({ length: seq.lastValue }, (_, i) => i + 1), 'no gap and no repeat');
+    const c = await prisma.customer.findUniqueOrThrow({ where: { id: 'cust-005' } });
+    const open = await prisma.customerBill.aggregate({ where: { customerId: 'cust-005' }, _sum: { pending: true } });
+    const left = await prisma.creditNote.aggregate({ where: { customerId: 'cust-005', status: 'ISSUED' }, _sum: { onAccount: true } });
+    assert.ok(c.currentOutstanding.equals(dec(open._sum.pending).minus(dec(left._sum.onAccount))), 'outstanding = open bills - credit on account');
+    // loadOpenBills is raw SQL with the literal pending > 0 (the partial index's predicate): the same bills Prisma finds, as Decimals
+    const raw = (await standing.loadOpenBills(['cust-005'])).get('cust-005') ?? [];
+    const viaPrisma = await prisma.customerBill.findMany({ where: { customerId: 'cust-005', pending: { gt: 0 } }, select: { id: true, pending: true } });
+    assert.deepStrictEqual(raw.map((b) => b.id).sort(), viaPrisma.map((b) => b.id).sort());
+    assert.ok(raw.every((b) => b.pending instanceof Prisma.Decimal && b.pending.gt(0) && b.dueDate instanceof Date), 'Decimal pending above zero, a Date due date');
+  });
+  await check('Concurrency: double approval and double reversal post once; refunds never take office cash below zero', async () => {
+    const big = await goods(await creditSale('cust-005', [{ qty: 25, rate: 259.2 }]), [25]);
+    const before = await outstanding();
+    const approved = await Promise.allSettled([approve(big.id), approve(big.id), approve(big.id)]);
+    assert.strictEqual(approved.filter((s) => s.status === 'fulfilled').length, 1);
+    assert.strictEqual(await outstanding(), before - big.total);
+    const reversals = await Promise.allSettled([reverse(big.id), reverse(big.id), reverse(big.id)]);
+    assert.strictEqual(reversals.filter((s) => s.status === 'fulfilled').length, 1);
+    assert.strictEqual(await outstanding(), before);
+
+    await prisma.officeCashBook.update({ where: { companyId: 'CTL' }, data: { balance: 600 } });
+    const waiting: any[] = [];
+    for (let i = 0; i < 5; i += 1) waiting.push(await goods(await cashSale('cust-006', [{ qty: 2, rate: 259.2 }]), [2], { refundCash: true }));
+    const paid = await Promise.allSettled(waiting.map((w) => approve(w.id)));
+    const passed = paid.filter((s) => s.status === 'fulfilled');
+    assert.strictEqual(passed.length, 1);
+    for (const p of paid) if (p.status === 'rejected') assert.strictEqual(codeOf(p.reason), 'OFFICE_CASH_SHORT');
+    assert.ok((await cash()) >= 0);
+  });
+
+  // ---------------------------------------------------------------- Demo Scenario 22 (testing-and-demo-script.md 15h), the money side
+  await check('Scenario 22: CN Rs 544, then 1,050 and 105, a refund of 272, office cash 7,422, net sales 1,295, returns 1,971', async () => {
+    const head = (name: string) => prisma.expenseHead.create({ data: { companyId: 'CTL', name } });
+    const [tea, loading, anantha, malabar] = await Promise.all([
+      head('Tea and snacks'),
+      head('Loading and unloading'),
+      prisma.bankAccount.create({ data: { companyId: 'CTL', name: 'Anantha' } }),
+      prisma.bankAccount.create({ data: { companyId: 'CTL', name: 'Malabar' } }),
+    ]);
+    const billing = person('usr-anjali', [PERMISSIONS.PETTY_CASH_RAISE]);
+    // Steps 1 and 2: petty cash, cash to the MD and Contra
+    await office.raisePetty('CTL', billing, { sourceRequestId: key(), headId: tea.id, paidTo: 'Tea stall', amount: 350 });
+    assert.strictEqual(await cash(), 9650);
+    const big: any = await office.raisePetty('CTL', billing, { sourceRequestId: key(), headId: loading.id, paidTo: 'Loading crew', amount: 2500 });
+    assert.strictEqual(big.status, 'AWAITING_APPROVAL');
+    await office.approvePetty('CTL', ARUN, big.id, { sourceRequestId: key(), note: 'Festival load' });
+    assert.strictEqual(await cash(), 7150);
+    await office.cashToMd('CTL', billing, { sourceRequestId: key(), amount: 5000 });
+    assert.strictEqual(await cash(), 2150);
+    await office.recordContra('CTL', billing, { sourceRequestId: key(), type: 'WITHDRAWAL', amount: 8000, fromBankId: anantha.id });
+    assert.strictEqual(await cash(), 10150);
+    await office.recordContra('CTL', billing, { sourceRequestId: key(), type: 'DEPOSIT', amount: 3000, toBankId: malabar.id });
+    assert.strictEqual(await cash(), 7150);
+    await office.recordContra('CTL', billing, { sourceRequestId: key(), type: 'BANK_TO_BANK', amount: 1000, fromBankId: anantha.id, toBankId: malabar.id });
+    assert.strictEqual(await cash(), 7150);
+
+    // Step 3: goods returned against an invoice
+    const before = await outstanding();
+    const o = await creditSale('cust-005', [{ qty: 10, rate: 259.2 }]);
+    assert.strictEqual(Number(o.grandTotal), 2722);
+    const n1 = await goods(o, [2]);
+    assert.deepStrictEqual([n1.cnNo, n1.subtotal, n1.total, n1.status], [`CTL/CN-1/${FY}`, 518.4, 544, 'ISSUED']);
+    assert.strictEqual(await outstanding(), before + 2722 - 544);
+
+    // Step 4: above the limit, rejected; on account, set off; a price correction
+    const held = await onAccount(6000);
+    assert.deepStrictEqual([held.status, held.cnNo, held.total], ['AWAITING_APPROVAL', null, 6300]);
+    await reject(held.id, 'Scheme not agreed');
+    const n2 = await onAccount(1000);
+    assert.deepStrictEqual([n2.cnNo, n2.total, n2.onAccount], [`CTL/CN-2/${FY}`, 1050, 1050]);
+    assert.strictEqual((await notes.setOff(ANJALI, 'CTL', n2.id, { sourceRequestId: key() })).onAccount, 0);
+    const n3 = await value(o, 100);
+    assert.deepStrictEqual([n3.cnNo, n3.total], [`CTL/CN-3/${FY}`, 105]);
+    assert.strictEqual(await outstanding(), before + 2722 - 544 - 1050 - 105);
+
+    // Step 5: a cash refund on a cash sale
+    const cashInvoice = await cashSale('cust-006', [{ qty: 2, rate: 259.2 }]);
+    assert.strictEqual(Number(cashInvoice.grandTotal), 544);
+    const refund = await goods(cashInvoice, [1], { refundCash: true });
+    assert.deepStrictEqual([refund.status, refund.cnNo, refund.total], ['AWAITING_APPROVAL', null, 272]);
+    const paid = await approve(refund.id);
+    assert.deepStrictEqual([paid.cnNo, paid.cashRefunded], [`CTL/CN-4/${FY}`, 272]);
+    assert.strictEqual(await cash(), 6878);
+
+    // Step 7: the closing moves the counted cash to office cash (its own code is tested in exercise.ts)
+    await book.receive(prisma as any, { companyId: 'CTL', kind: 'COUNTER_CLOSING', ref: 'closing', amount: 544, narration: 'Counter closing', actorId: 'usr-anjali' });
+    assert.strictEqual(await cash(), 7422);
+
+    // Step 8: the figures Phase 7's report and dashboard read, from the contract views
+    const [totals] = await prisma.$queryRaw<any[]>`
+      SELECT SUM(total)::float8 AS total, SUM(to_bills)::float8 AS to_bills, SUM(on_account)::float8 AS on_account, SUM(cash_refunded)::float8 AS cash_refunded, COUNT(*)::int AS notes
+        FROM v_analytics_credit_notes WHERE company_id = 'CTL' AND status = 'ISSUED'`;
+    assert.deepStrictEqual(totals, { total: 1971, to_bills: 1699, on_account: 0, cash_refunded: 272, notes: 4 });
+    const gross = Number(o.grandTotal) + Number(cashInvoice.grandTotal);
+    assert.strictEqual(gross, 3266);
+    assert.strictEqual(gross - totals.total, 1295, 'net sales');
+    const byKind = await prisma.$queryRaw<any[]>`SELECT kind, COUNT(*)::int AS count, SUM(total)::float8 AS value FROM v_analytics_credit_notes WHERE status = 'ISSUED' GROUP BY kind ORDER BY kind`;
+    assert.deepStrictEqual(byKind.map((r) => [r.kind, r.count, r.value]), [['GOODS_RETURN', 2, 816], ['ON_ACCOUNT', 1, 1050], ['PRICE_CORRECTION', 1, 105]]);
+  });
+
+  // ---------------------------------------------------------------- The contract views
+  await check('Views: ledger moves add up to the outstanding, the number shows on v_document_sequences, activity carries the order, no cost column', async () => {
+    const o = await creditSale('cust-005', [{ qty: 10, rate: 259.2 }]);
+    const n = await goods(o, [2]);
+    const refundSale = await cashSale('cust-005', [{ qty: 2, rate: 259.2 }]);
+    const refund = await approve((await goods(refundSale, [1], { refundCash: true })).id);
+    const undone = await reverse((await value(o, 100)).id);
+    const [moves] = await prisma.$queryRaw<{ sum: number }[]>`SELECT SUM(amount)::float8 AS sum FROM v_customer_ledger_moves WHERE customer_id = 'cust-005'`;
+    assert.strictEqual(moves.sum, await outstanding());
+    const seq = await prisma.$queryRaw<any[]>`SELECT series_key, company_id, next_value, highest_issued FROM v_document_sequences WHERE series_key = 'CN'`;
+    assert.deepStrictEqual(seq.map((r) => [r.series_key, r.company_id, Number(r.next_value), Number(r.highest_issued)]), [['CN', 'CTL', 4, 3]]);
+    const [row] = await prisma.$queryRaw<any[]>`SELECT cn_no, status, on_account FROM v_credit_notes WHERE credit_note_id = ${n.id}`;
+    assert.strictEqual(row.cn_no, n.cnNo);
+    const [line] = await prisma.$queryRaw<any[]>`SELECT qty::float8 AS qty, taxable::float8 AS taxable, hsn_code, good_qty FROM v_analytics_credit_note_lines WHERE credit_note_id = ${n.id}`;
+    assert.deepStrictEqual([line.qty, line.taxable, line.hsn_code, line.good_qty], [2, 518.4, '0401', null]);
+    const [analytic] = await prisma.$queryRaw<any[]>`SELECT customer_name, goods_stage, against_bills, to_bills::float8 AS to_bills FROM v_analytics_credit_notes WHERE credit_note_id = ${n.id}`;
+    assert.deepStrictEqual([analytic.customer_name, analytic.goods_stage, analytic.against_bills, analytic.to_bills], ['Malabar Caterers', 'WITH_GODOWN', o.invoiceNo, 544]);
+    const [reversedRow] = await prisma.$queryRaw<any[]>`SELECT to_bills::float8 AS to_bills, status FROM v_analytics_credit_notes WHERE credit_note_id = ${undone.id}`;
+    assert.deepStrictEqual([reversedRow.to_bills, reversedRow.status], [0, 'REVERSED']);
+    const activity = await prisma.$queryRaw<any[]>`SELECT action, order_id, refs FROM v_activity_customer WHERE action LIKE 'CREDIT_NOTE%' ORDER BY at`;
+    assert.ok(activity.some((a) => a.action === 'CREDIT_NOTE_ISSUED' && a.order_id === o.orderId && a.refs.creditNoteId === n.id && a.refs.customerName === 'Malabar Caterers'));
+    assert.ok(activity.some((a) => a.action === 'CREDIT_NOTE_APPROVED' && a.refs.cnNo === refund.cnNo));
+    assert.ok(activity.some((a) => a.action === 'CREDIT_NOTE_REVERSED' && a.refs.creditNoteId === undone.id));
+    const columns = await prisma.$queryRaw<any[]>`SELECT table_name, column_name FROM information_schema.columns WHERE table_name IN ('v_credit_notes', 'v_analytics_credit_notes', 'v_analytics_credit_note_lines') AND column_name ILIKE '%cost%'`;
+    assert.deepStrictEqual(columns, []);
+    const grants = await prisma.$queryRaw<any[]>`SELECT table_name FROM information_schema.role_table_grants WHERE grantee = 'choice_customer_reader' AND table_name IN ('v_credit_notes', 'v_analytics_credit_notes', 'v_analytics_credit_note_lines')`;
+    assert.strictEqual(grants.length, 3);
+  });
+
+  await check('Ledger by keyset: pages of 2 walk the same entries and balances as one page, opening balance carried, closing = outstanding', async () => {
+    const whole = await customers.getLedger('CTL', 'cust-005', { page: 1, limit: 100, skip: 0 } as any);
+    const walked: any[] = [];
+    let page: any = await customers.getLedger('CTL', 'cust-005', { page: 1, limit: 2, skip: 0 } as any);
+    assert.strictEqual(page.openingBalance, 0);
+    for (let guard = 0; guard < 200; guard += 1) {
+      if (walked.length) assert.strictEqual(page.openingBalance, walked[walked.length - 1].balance, 'each page starts where the last ended');
+      walked.push(...page.entries);
+      if (!page.nextCursor) break;
+      page = await customers.getLedger('CTL', 'cust-005', { page: 1, limit: 2, skip: 0, cursor: page.nextCursor } as any);
+    }
+    assert.deepStrictEqual(walked.map((e) => [e.id, e.balance]), whole.entries.map((e: any) => [e.id, e.balance]));
+    assert.strictEqual(whole.closingBalance, await outstanding());
+    if (whole.entries.length) assert.strictEqual(whole.entries[whole.entries.length - 1].balance, whole.closingBalance);
+    await assert.rejects(customers.getLedger('CTL', 'cust-005', { page: 1, limit: 2, skip: 0, cursor: 'eyJ2IjoxfQ' } as any), (e: any) => e.response?.error === 'INVALID_CURSOR');
+  });
+
+  // ---------------------------------------------------------------- Stage 3: bring-in from Tally (tally-bring-in-contract.md, demo a5)
+  const origin = (masterId: number, voucherNo: string | null = null, voucherDate = businessDate()) => ({ masterId, voucherNo, voucherDate });
+  const tallyKey = (step: string) => `tally-bring-in:diff-${++keys}:${step}`;
+  /** 409 BRING_IN_REFUSED with the rule's own code in details.reason, and the demo's words. */
+  async function bringInRefusedAs(run: Promise<unknown>, reason: string, message?: RegExp) {
+    let err: any;
+    try {
+      await run;
+    } catch (e) {
+      err = e;
+    }
+    assert.ok(err, `expected BRING_IN_REFUSED (${reason}), and it passed`);
+    assert.strictEqual(err.getStatus?.(), 409, `got ${codeOf(err)}: ${messageOf(err)}`);
+    assert.strictEqual(codeOf(err), 'BRING_IN_REFUSED', `got ${codeOf(err)}: ${messageOf(err)}`);
+    assert.strictEqual(err.getResponse().details.reason, reason, `reason was ${err.getResponse().details.reason}: ${messageOf(err)}`);
+    if (message) assert.ok(message.test(messageOf(err)), `message was: ${messageOf(err)}`);
+  }
+  const receiptIn = (body: Record<string, unknown>) =>
+    tallyReceipts.bringIn(ARUN, 'CTL', { dryRun: false, sourceRequestId: tallyKey('receipt'), tallyOrigin: origin(4471, 'R-12'), ...body } as any) as Promise<any>;
+  const noteIn = (body: Record<string, unknown>) =>
+    notes.bringInFromTally(ARUN, 'CTL', { dryRun: false, sourceRequestId: tallyKey('credit-note'), tallyOrigin: origin(5100, 'CN-300'), ...body } as any) as Promise<any>;
+
+  await check('Tally receipt: Agst Ref bills fall, the outstanding falls, the next RCT number, cash lands in office cash as FROM_TALLY', async () => {
+    const a = await creditSale('cust-005', [{ qty: 10, rate: 100 }]);
+    const b = await creditSale('cust-005', [{ qty: 4, rate: 100 }]);
+    const before = await outstanding();
+    const yesterday = businessDate(new Date(Date.now() - 86400000));
+    const k = tallyKey('receipt');
+    const body = { dryRun: false, sourceRequestId: k, tallyOrigin: origin(4471, 'R-12', yesterday), customerId: 'cust-005', allocations: [{ billRef: a.invoiceNo, amount: 600 }, { billRef: b.invoiceNo, amount: 420 }], tenders: [{ mode: 'CASH', amount: 300 }, { mode: 'BANK', amount: 720 }] };
+    const done: any = await tallyReceipts.bringIn(ARUN, 'CTL', body as any);
+    assert.strictEqual(done.docNo, `RCT-00001/${FY}`);
+    assert.strictEqual(Number((await billOf(a)).pending), Number(a.grandTotal) - 600);
+    assert.strictEqual(Number((await billOf(b)).pending), 0);
+    assert.strictEqual(await outstanding(), before - 1020);
+    const r = await prisma.receipt.findUniqueOrThrow({ where: { id: done.docId }, include: { components: true, allocations: true } });
+    assert.deepStrictEqual([r.context, r.cashCustody, Number(r.cashAmount), Number(r.total), r.tallyMasterId, r.tallyVoucherNo, r.tallyBroughtInBy, r.sourceRequestId], ['COLLECTION', 'OFFICE', 300, 1020, 4471, 'R-12', ARUN.id, k]);
+    assert.strictEqual(r.createdAt.toISOString(), `${yesterday}T06:30:00.000Z`, 'an earlier voucher date is 12:00 IST that day');
+    assert.deepStrictEqual(r.components.map((c) => [c.mode, Number(c.amount), c.reference]).sort(), [['BANK', 720, 'Tally 4471'], ['CASH', 300, null]]);
+    const line = await prisma.officeCashEntry.findFirstOrThrow({ where: { kind: 'FROM_TALLY' } });
+    assert.deepStrictEqual([line.ref, Number(line.cashIn), line.narration, line.voucherId], [done.docNo, 300, 'Receipt from Malabar Caterers entered in Tally', done.docId]);
+    // As the demo's postOfficeCash: the book line is dated when it is posted, while the receipt keeps the voucher's date
+    assert.strictEqual(line.date.toISOString().slice(0, 10), businessDate(), 'the office cash line is dated today, not the voucher date');
+    assert.strictEqual(await cash(), 10300);
+    const minted = (await events('choice.customer.receipt_minted')).find((e) => e.receiptId === done.docId);
+    assert.deepStrictEqual([minted.fromTally, minted.tallyMasterId], [true, 4471]);
+    const audit = await prisma.customerAuditLog.findFirstOrThrow({ where: { action: 'COLLECTION' } });
+    assert.ok(/brought in from Tally voucher R-12 \(master id 4471/.test(audit.detail), audit.detail);
+    assert.strictEqual((audit.refs as any).fromTally, true);
+    // A repeat returns the first result; a dry run of a step already applied passes with it
+    assert.deepStrictEqual(await tallyReceipts.bringIn(ARUN, 'CTL', body as any), done);
+    assert.deepStrictEqual(await tallyReceipts.bringIn(ARUN, 'CTL', { ...body, dryRun: true } as any), { ok: true, ...done });
+    assert.strictEqual(await prisma.receipt.count(), 1);
+    await refused(tallyReceipts.bringIn(ARUN, 'CTL', { ...body, allocations: [{ billRef: a.invoiceNo, amount: 1 }], tenders: [{ mode: 'CASH', amount: 1 }] } as any), 'REQUEST_KEY_REUSED');
+  });
+
+  await check('Tally receipt: a dry run checks every rule and keeps nothing, not even a number', async () => {
+    const a = await creditSale('cust-005', [{ qty: 10, rate: 100 }]);
+    const ok = await receiptIn({ dryRun: true, customerId: 'cust-005', allocations: [{ billRef: a.invoiceNo, amount: 500 }], tenders: [{ mode: 'CASH', amount: 500 }] });
+    assert.deepStrictEqual(ok, { ok: true });
+    assert.deepStrictEqual([await prisma.receipt.count(), await prisma.officeCashEntry.count({ where: { kind: 'FROM_TALLY' } }), await cash(), Number((await billOf(a)).pending)], [0, 0, 10000, Number(a.grandTotal)]);
+    assert.strictEqual(await prisma.documentSequence.count({ where: { key: { startsWith: 'RCT:' } } }), 0);
+    await bringInRefusedAs(receiptIn({ dryRun: true, customerId: 'cust-005', allocations: [{ billRef: a.invoiceNo, amount: 5000 }], tenders: [{ mode: 'CASH', amount: 5000 }] }), 'OVERPAYMENT', /has only .* open in the app, and Tally received/);
+    assert.strictEqual((await receiptIn({ customerId: 'cust-005', allocations: [{ billRef: a.invoiceNo, amount: 500 }], tenders: [{ mode: 'CASH', amount: 500 }] })).docNo, `RCT-00001/${FY}`);
+  });
+
+  await check('Tally receipt refusals: bill not open for the customer, more than pending, tenders not the bills, unknown customer; nothing written', async () => {
+    const a = await creditSale('cust-005', [{ qty: 2, rate: 100 }]);
+    await creditSale('cust-008', [{ qty: 2, rate: 100 }]);
+    await bringInRefusedAs(receiptIn({ customerId: 'cust-005', allocations: [{ billRef: 'CW-99999/26-27', amount: 10 }], tenders: [{ mode: 'CASH', amount: 10 }] }), 'BILL_NOT_OPEN', /Bill CW-99999\/26-27 is not open for Malabar Caterers in the app/);
+    await bringInRefusedAs(receiptIn({ customerId: 'cust-008', allocations: [{ billRef: a.invoiceNo, amount: 10 }], tenders: [{ mode: 'CASH', amount: 10 }] }), 'BILL_NOT_OPEN', /not open for Mangalore Foods/);
+    await bringInRefusedAs(receiptIn({ customerId: 'cust-005', allocations: [{ billRef: a.invoiceNo, amount: 211 }], tenders: [{ mode: 'CASH', amount: 211 }] }), 'OVERPAYMENT', /has only ₹210\.00 open/);
+    await bringInRefusedAs(receiptIn({ customerId: 'cust-005', allocations: [{ billRef: a.invoiceNo, amount: 100 }], tenders: [{ mode: 'CASH', amount: 90 }] }), 'COLLECTION_AMOUNT_MISMATCH');
+    await bringInRefusedAs(receiptIn({ customerId: 'cust-nobody', allocations: [{ billRef: a.invoiceNo, amount: 100 }], tenders: [{ mode: 'CASH', amount: 100 }] }), 'CUSTOMER_NOT_FOUND', /not in the app/);
+    await bringInRefusedAs(receiptIn({ customerId: 'cust-005', allocations: [{ billRef: a.invoiceNo, amount: 100 }], tenders: [{ mode: 'BANK', bankId: 'bank-none', amount: 100 }] }), 'BANK_NOT_FOUND');
+    assert.deepStrictEqual([await prisma.receipt.count(), Number((await billOf(a)).pending), await cash()], [0, 210, 10000]);
+  });
+
+  await check('Tally receipt cash never reaches the counter drawer: the custody is OFFICE, so the closing does not expect it', async () => {
+    const a = await creditSale('cust-005', [{ qty: 2, rate: 100 }]);
+    await receiptIn({ customerId: 'cust-005', allocations: [{ billRef: a.invoiceNo, amount: 210 }], tenders: [{ mode: 'CASH', amount: 210 }] });
+    const desk = await prisma.receipt.aggregate({ where: { companyId: 'CTL', context: 'COLLECTION', cashCustody: 'DESK' }, _sum: { cashAmount: true } });
+    assert.strictEqual(Number(desk._sum.cashAmount ?? 0), 0);
+    const drawer = await prisma.$queryRaw<{ amount: Prisma.Decimal | null }[]>`SELECT SUM(amount) AS amount FROM v_analytics_drawer_cash WHERE company_id = 'CTL'`;
+    assert.strictEqual(Number(drawer[0]?.amount ?? 0), 0);
+  });
+
+  await check("Tally credit note against an invoice: Tally's number, issued at once, no approval even above the limit, the series continues after it", async () => {
+    const o = await creditSale('cust-005', [{ qty: 100, rate: 100 }]);
+    const before = await outstanding();
+    const cnNo = `CTL/CN-300/${FY}`;
+    const done = await noteIn({ customerId: 'cust-005', cnNo, invoiceNo: o.invoiceNo, lines: [{ itemId: 'item-milk', qty: 60 }], tallyTotal: 6300 });
+    assert.strictEqual(done.docNo, cnNo);
+    const n = await notes.get('CTL', done.docId);
+    assert.deepStrictEqual([n.status, n.kind, n.cnNo, n.total, n.approvalReasons, n.reason, n.note, n.hasGoods, n.goodsStage, n.fromTally, n.tallyMasterId], ['ISSUED', 'GOODS_RETURN', cnNo, 6300, [], 'OTHER', 'Entered directly in Tally', true, 'WITH_GODOWN', true, 5100]);
+    assert.strictEqual(n.einvoiceStatus, 'NOT_APPLICABLE', 'no IRN for a note brought in from Tally');
+    assert.strictEqual(Number((await billOf(o)).pending), Number(o.grandTotal) - 6300);
+    assert.strictEqual(await outstanding(), before - 6300);
+    const issued = (await events('choice.customer.credit_note_issued')).find((e) => e.creditNoteId === done.docId);
+    assert.deepStrictEqual([issued.fromTally, issued.tallyMasterId, issued.tallyVoucherNo, issued.cnNo, issued.hasGoods], [true, 5100, 'CN-300', cnNo, true]);
+    assert.strictEqual((await events('choice.customer.credit_note_raised')).length, 0, 'nobody is asked to approve it');
+    const seq = await prisma.documentSequence.findUniqueOrThrow({ where: { key: `CN:CTL:${FY}` } });
+    assert.deepStrictEqual([seq.lastValue, seq.highestIssued], [300, 300]);
+    assert.strictEqual((await onAccount(100)).cnNo, `CTL/CN-301/${FY}`, "the next note the app mints follows Tally's");
+    const audit = await prisma.customerAuditLog.findFirstOrThrow({ where: { action: 'CREDIT_NOTE_ISSUED', customerId: 'cust-005' }, orderBy: { createdAt: 'asc' } });
+    assert.ok(/brought in from Tally voucher CN-300 .*no approval, no IRN/.test(audit.detail), audit.detail);
+  });
+
+  await check('Tally credit note refusals: number used, total differs, item not on the invoice, no such invoice, over-return; nothing written', async () => {
+    const o = await creditSale('cust-005', [{ qty: 5, rate: 100 }]);
+    const first = await noteIn({ customerId: 'cust-005', cnNo: `CTL/CN-40/${FY}`, invoiceNo: o.invoiceNo, lines: [{ itemId: 'item-milk', qty: 1 }], tallyTotal: 105 });
+    const count = await prisma.creditNote.count();
+    await bringInRefusedAs(noteIn({ customerId: 'cust-005', cnNo: `CTL/CN-40/${FY}`, invoiceNo: o.invoiceNo, lines: [{ itemId: 'item-milk', qty: 1 }], tallyTotal: 105 }), 'CREDIT_NOTE_NUMBER_USED', /already has credit note CTL\/CN-40/);
+    await bringInRefusedAs(noteIn({ customerId: 'cust-005', cnNo: `CTL/CN-41/${FY}`, invoiceNo: o.invoiceNo, lines: [{ itemId: 'item-milk', qty: 1 }], tallyTotal: 110 }), 'TALLY_TOTAL_DIFFERS', /The app's arithmetic gives ₹105\.00 for this note, Tally says ₹110\.00/);
+    await bringInRefusedAs(noteIn({ customerId: 'cust-005', cnNo: `CTL/CN-41/${FY}`, invoiceNo: o.invoiceNo, lines: [{ itemId: 'item-ghee', qty: 1 }], tallyTotal: 105 }), 'LINE_REQUIRED', /item-ghee is not on CW-/);
+    await bringInRefusedAs(noteIn({ customerId: 'cust-005', cnNo: `CTL/CN-41/${FY}`, invoiceNo: 'CW-77777/26-27', lines: [{ itemId: 'item-milk', qty: 1 }], tallyTotal: 105 }), 'ORDER_NOT_FOUND', /no such invoice for Malabar Caterers/);
+    await bringInRefusedAs(noteIn({ customerId: 'cust-008', cnNo: `CTL/CN-41/${FY}`, invoiceNo: o.invoiceNo, lines: [{ itemId: 'item-milk', qty: 1 }], tallyTotal: 105 }), 'ORDER_NOT_FOUND');
+    await bringInRefusedAs(noteIn({ customerId: 'cust-005', cnNo: `CTL/CN-41/${FY}`, invoiceNo: o.invoiceNo, lines: [{ itemId: 'item-milk', qty: 5 }], tallyTotal: 525 }), 'OVER_RETURN', /more than the 4 Nos left/);
+    assert.strictEqual(await prisma.creditNote.count(), count);
+    assert.strictEqual((await prisma.documentSequence.findUniqueOrThrow({ where: { key: `CN:CTL:${FY}` } })).lastValue, 40);
+    // A dry run: every check, nothing kept, the series not moved
+    assert.deepStrictEqual(await noteIn({ dryRun: true, customerId: 'cust-005', cnNo: `CTL/CN-90/${FY}`, invoiceNo: o.invoiceNo, lines: [{ itemId: 'item-milk', qty: 1 }], tallyTotal: 105 }), { ok: true });
+    assert.strictEqual(await prisma.creditNote.count(), count);
+    assert.strictEqual((await prisma.documentSequence.findUniqueOrThrow({ where: { key: `CN:CTL:${FY}` } })).lastValue, 40);
+    assert.ok(first.docId);
+  });
+
+  await check('Tally credit note on account: a value line and a goods line, credit left on account', async () => {
+    const before = await outstanding();
+    const done = await noteIn({ customerId: 'cust-005', cnNo: `CTL/CN-12/${FY}`, invoiceNo: null, lines: [{ itemId: 'item-milk', value: 100 }, { itemId: 'item-curd', qty: 2, rate: 50 }], tallyTotal: 210 });
+    const n = await notes.get('CTL', done.docId);
+    assert.deepStrictEqual([n.kind, n.status, n.total, n.onAccount, n.hasGoods, n.orderId], ['ON_ACCOUNT', 'ISSUED', 210, 210, true, null]);
+    assert.strictEqual(await outstanding(), before - 210);
+  });
+
+  await check("Tally office cash: MD, petty (PAID to 'Entered in Tally', no approval), Contra both ways and bank to bank, the ERP's numbers", async () => {
+    const bank = await prisma.bankAccount.create({ data: { companyId: 'CTL', name: 'SBI 1234567890', tallyName: 'SBI A/c' } });
+    const other = await prisma.bankAccount.create({ data: { companyId: 'CTL', name: 'HDFC', tallyName: 'HDFC A/c' } });
+    const head = await prisma.expenseHead.create({ data: { companyId: 'CTL', name: 'Fuel', tallyName: 'FUEL EXPENSES' } });
+    const base = (masterId: number) => ({ dryRun: false, sourceRequestId: tallyKey('office'), tallyOrigin: origin(masterId, `P-${masterId}`) });
+    const md: any = await office.bringInMd('CTL', ARUN, { ...base(1), amount: 1000 } as any);
+    assert.strictEqual(md.docNo, `CMD-00001/${FY}`);
+    const mdRow = await prisma.mdCashVoucher.findUniqueOrThrow({ where: { id: md.docId } });
+    assert.deepStrictEqual([mdRow.note, mdRow.debitLedger, mdRow.creditLedger, mdRow.tallyMasterId], ['Brought in from Tally', 'CASH TAKEN BY MD', 'CASH IN HAND - OFFICE', 1]);
+    const petty: any = await office.bringInPetty('CTL', ARUN, { ...base(2), headId: head.id, amount: 3000 } as any);
+    const pettyRow = await prisma.pettyVoucher.findUniqueOrThrow({ where: { id: petty.docId } });
+    assert.deepStrictEqual([petty.docNo, pettyRow.status, pettyRow.paidTo, pettyRow.note, pettyRow.decidedBy, pettyRow.tallyMasterId], [`PCV-00001/${FY}`, 'PAID', 'Entered in Tally', 'Brought in from Tally', null, 2]);
+    assert.ok(pettyRow.paidAt, 'paid at once, above the 2000 limit too');
+    const dep: any = await office.bringInContra('CTL', ARUN, { ...base(3), type: 'DEPOSIT', toBankId: bank.id, amount: 2000 } as any);
+    const wd: any = await office.bringInContra('CTL', ARUN, { ...base(4), type: 'WITHDRAWAL', fromBankId: other.id, amount: 500 } as any);
+    const b2b: any = await office.bringInContra('CTL', ARUN, { ...base(5), type: 'BANK_TO_BANK', fromBankId: bank.id, toBankId: other.id, amount: 700 } as any);
+    assert.deepStrictEqual([dep.docNo, wd.docNo, b2b.docNo], [`CTR-00001/${FY}`, `CTR-00002/${FY}`, `CTR-00003/${FY}`]);
+    assert.strictEqual(await cash(), 10000 - 1000 - 3000 - 2000 + 500);
+    const lines = await prisma.officeCashEntry.findMany({ where: { kind: { not: 'OPENING' } }, orderBy: { seq: 'asc' } });
+    assert.deepStrictEqual(lines.map((l) => [l.kind, Number(l.cashIn), Number(l.cashOut), l.narration]), [
+      ['CASH_TO_MD', 0, 1000, 'Cash taken by the MD, entered in Tally'],
+      ['PETTY_CASH', 0, 3000, 'Fuel: entered in Tally'],
+      ['BANK_DEPOSIT', 0, 2000, `Deposited to ${maskBankName('SBI 1234567890')}, entered in Tally`],
+      ['BANK_WITHDRAWAL', 500, 0, 'Withdrawn from HDFC, entered in Tally'],
+    ]);
+    const audits = await prisma.customerAuditLog.findMany({ where: { action: { in: ['CASH_TO_MD', 'PETTY_PAID', 'CONTRA'] } } });
+    assert.strictEqual(audits.length, 5);
+    assert.ok(audits.every((a) => (a.refs as any).fromTally === true && /brought in from Tally voucher P-/.test(a.detail)));
+    const overview: any = await office.overview('CTL');
+    assert.ok(overview.mdVouchers[0].fromTally && overview.petty[0].fromTally && overview.contras[0].fromTally);
+  });
+
+  await check('Tally office cash refusals: office cash never below zero, unknown head or bank; a dry run keeps nothing', async () => {
+    const bank = await prisma.bankAccount.create({ data: { companyId: 'CTL', name: 'SBI', tallyName: 'SBI A/c' } });
+    const base = () => ({ dryRun: false, sourceRequestId: tallyKey('office'), tallyOrigin: origin(9) });
+    await bringInRefusedAs(office.bringInMd('CTL', ARUN, { ...base(), amount: 10001 } as any), 'OFFICE_CASH_SHORT', /Office cash holds ₹10,000\.00/);
+    await bringInRefusedAs(office.bringInContra('CTL', ARUN, { ...base(), type: 'DEPOSIT', toBankId: bank.id, amount: 10001 } as any), 'OFFICE_CASH_SHORT');
+    await bringInRefusedAs(office.bringInContra('CTL', ARUN, { ...base(), type: 'DEPOSIT', toBankId: 'bank-none', amount: 1 } as any), 'BANK_NOT_FOUND', /not on this company's list/);
+    await bringInRefusedAs(office.bringInContra('CTL', ARUN, { ...base(), type: 'WITHDRAWAL', amount: 1 } as any), 'BANK_REQUIRED');
+    await bringInRefusedAs(office.bringInPetty('CTL', ARUN, { ...base(), headId: 'head-none', amount: 1 } as any), 'HEAD_NOT_FOUND');
+    await bringInRefusedAs(office.bringInCashLine('CTL', ARUN, { ...base(), direction: 'OUT', amount: 10001, ref: 'PAY-00001/26-27', narration: 'Payment to Kerala Dairy entered in Tally' } as any), 'OFFICE_CASH_SHORT');
+    assert.deepStrictEqual(await office.bringInMd('CTL', ARUN, { ...base(), dryRun: true, amount: 500 } as any), { ok: true });
+    assert.deepStrictEqual([await cash(), await prisma.mdCashVoucher.count(), await prisma.contraVoucher.count(), await prisma.documentSequence.count()], [10000, 0, 0, 0]);
+  });
+
+  await check("Tally cash line: IN and OUT as FROM_TALLY 'Entered in Tally', idempotent on its key", async () => {
+    const k = tallyKey('cash-line');
+    const body = { dryRun: false, sourceRequestId: k, tallyOrigin: origin(77, 'PV-3'), direction: 'OUT', amount: 400, ref: 'PAY-00012/26-27', narration: 'Payment to Kerala Dairy entered in Tally' };
+    const out: any = await office.bringInCashLine('CTL', ARUN, body as any);
+    assert.strictEqual(out.docNo, 'PAY-00012/26-27');
+    assert.deepStrictEqual(await office.bringInCashLine('CTL', ARUN, body as any), out);
+    await refused(office.bringInCashLine('CTL', ARUN, { ...body, amount: 401 } as any), 'REQUEST_KEY_REUSED');
+    const back: any = await office.bringInCashLine('CTL', ARUN, { ...body, sourceRequestId: tallyKey('cash-line'), direction: 'IN', amount: 50 } as any);
+    const lines = await prisma.officeCashEntry.findMany({ where: { kind: 'FROM_TALLY' }, orderBy: { seq: 'asc' } });
+    assert.deepStrictEqual(lines.map((l) => [l.id, Number(l.cashIn), Number(l.cashOut), l.narration, l.sourceRequestId]), [
+      [out.docId, 0, 400, 'Payment to Kerala Dairy entered in Tally', k],
+      [back.docId, 50, 0, 'Payment to Kerala Dairy entered in Tally', lines[1].sourceRequestId],
+    ]);
+    assert.strictEqual(await cash(), 9650);
+    const overview: any = await office.overview('CTL');
+    assert.strictEqual(overview.rows.find((r: any) => r.kind === 'FROM_TALLY').kindLabel, 'Entered in Tally');
+    assert.strictEqual((await prisma.customerAuditLog.findMany({ where: { action: 'OFFICE_CASH_FROM_TALLY' } })).length, 2);
+  });
+
+  await check('Tally views: tally_master_id is appended last on the five scanned views', async () => {
+    for (const view of ['v_tally_receipts', 'v_tally_credit_notes', 'v_tally_md_vouchers', 'v_tally_contra_vouchers', 'v_tally_petty_vouchers']) {
+      const cols = await prisma.$queryRaw<{ column_name: string }[]>`SELECT column_name FROM information_schema.columns WHERE table_name = ${view} ORDER BY ordinal_position`;
+      assert.strictEqual(cols[cols.length - 1]?.column_name, 'tally_master_id', view);
+    }
+  });
+
+  // ---------------------------------------------------------------- Static
+  await check('Routes carry exactly the plan\'s permissions; no actor in a body; no raw strings; DTOs refuse what they should', async () => {
+    const reflector = new Reflector();
+    const perm = (name: keyof CreditNotesController) => reflector.get<string[]>(PERMISSIONS_KEY, CreditNotesController.prototype[name] as any);
+    assert.deepStrictEqual(perm('raise'), ['customer:credit_note_raise']);
+    assert.deepStrictEqual(perm('preview'), ['customer:credit_note_raise']);
+    assert.deepStrictEqual(perm('list'), ['customer:credit_note_view']);
+    assert.deepStrictEqual(perm('get'), ['customer:credit_note_view']);
+    assert.deepStrictEqual(perm('invoices'), ['customer:credit_note_view']);
+    assert.deepStrictEqual(perm('approve'), ['customer:credit_note_approve']);
+    assert.deepStrictEqual(perm('reject'), ['customer:credit_note_approve']);
+    assert.deepStrictEqual(perm('setOff'), ['customer:credit_note_set_off']);
+    assert.deepStrictEqual(perm('reverse'), ['customer:credit_note_reverse']);
+    // Stage 3: every bring-in route is the supervisor's Tally console permission, and only that
+    assert.deepStrictEqual(perm('bringInFromTally'), ['tally:manage']);
+    assert.deepStrictEqual(reflector.get<string[]>(PERMISSIONS_KEY, ReceivablesController.prototype.bringInReceipt as any), ['tally:manage']);
+    for (const m of ['bringInMd', 'bringInPetty', 'bringInContra', 'bringInCashLine'] as const) {
+      assert.deepStrictEqual(reflector.get<string[]>(PERMISSIONS_KEY, OfficeCashController.prototype[m] as any), ['tally:manage'], m);
+    }
+    const tally = { dryRun: true, sourceRequestId: 'tally-bring-in:0193a0b2-7c4e-7d1a-9f00-1234567890ab:cash-line', tallyOrigin: { masterId: 4471, voucherNo: null, voucherDate: '2026-11-08' } };
+    await validate(TallyMdDto, { ...tally, amount: 10 });
+    await assert.rejects(validate(TallyMdDto, { ...tally, amount: 10, tallyOrigin: undefined }));
+    await assert.rejects(validate(TallyMdDto, { ...tally, amount: 10, dryRun: undefined }));
+    await assert.rejects(validate(TallyMdDto, { ...tally, amount: 10, tallyOrigin: { ...tally.tallyOrigin, voucherDate: '8/11/2026' } }));
+    await assert.rejects(validate(TallyMdDto, { ...tally, amount: 10.001 }));
+    await validate(TallyPettyDto, { ...tally, headId: 'head-1', amount: 10 });
+    await assert.rejects(validate(TallyContraDto, { ...tally, type: 'SIDEWAYS', amount: 10 }));
+    await assert.rejects(validate(TallyCashLineDto, { ...tally, direction: 'UP', amount: 10, ref: 'PAY-1', narration: 'x' }));
+    await validate(TallyReceiptDto, { ...tally, customerId: 'c', allocations: [{ billRef: 'CW-1/26-27', amount: 10 }], tenders: [{ mode: 'CASH', amount: 10 }] });
+    await assert.rejects(validate(TallyReceiptDto, { ...tally, customerId: 'c', allocations: [{ billRef: 'CW-1/26-27', amount: 10 }], tenders: [{ mode: 'UPI', amount: 10 }] }));
+    await assert.rejects(validate(TallyReceiptDto, { ...tally, customerId: 'c', allocations: [], tenders: [{ mode: 'CASH', amount: 10 }] }));
+    await validate(TallyCreditNoteDto, { ...tally, customerId: 'c', cnNo: 'CTL/CN-9/26-27', invoiceNo: null, lines: [{ itemId: 'i', value: 1 }], tallyTotal: 1.05 });
+    await assert.rejects(validate(TallyCreditNoteDto, { ...tally, customerId: 'c', cnNo: 'CTL/CN-9/26-27', invoiceNo: null, lines: [{ itemId: 'i', value: 1 }] }));
+    const base = { kind: 'ON_ACCOUNT', customerId: 'c', reason: 'SCHEME', sourceRequestId: 'k', lines: [{ itemId: 'i', value: 1 }] };
+    await validate(RaiseCreditNoteDto, base);
+    await assert.rejects(validate(RaiseCreditNoteDto, { ...base, actorId: 'usr-arun' }));
+    await assert.rejects(validate(RaiseCreditNoteDto, { ...base, reason: 'NOPE' }));
+    await assert.rejects(validate(RaiseCreditNoteDto, { ...base, kind: 'NOPE' }));
+    await assert.rejects(validate(RaiseCreditNoteDto, { ...base, sourceRequestId: undefined }));
+    await assert.rejects(validate(RaiseCreditNoteDto, { ...base, lines: [] }));
+    await assert.rejects(validate(RaiseCreditNoteDto, { ...base, lines: undefined }));
+    await assert.rejects(validate(RaiseCreditNoteDto, { ...base, lines: [{ itemId: 'i', qty: 1.2345 }] }));
+    await assert.rejects(validate(ApproveCreditNoteDto, { note: 'x' }));
+    await assert.rejects(validate(SetOffCreditDto, { sourceRequestId: 'k', amount: 0 }));
+    const text = readFileSync(join(process.cwd(), 'src/modules/credit-notes/credit-notes.service.ts'), 'utf8');
+    assert.ok(!/choice:\$\{/.test(text), 'no Redis keys built here');
+    assert.ok(!/actorId:\s*dto/.test(text), 'the actor comes from the token');
+  });
+
+  await prisma.$disconnect();
+  const failed = results.filter((r) => !r.ok);
+  console.log(`\n${results.length - failed.length} of ${results.length} checks passed`);
+  process.exit(failed.length ? 1 : 0);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

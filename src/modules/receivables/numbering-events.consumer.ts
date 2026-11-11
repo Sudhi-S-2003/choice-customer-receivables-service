@@ -1,7 +1,7 @@
 import { Injectable, Logger, OnApplicationBootstrap, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { EachMessagePayload } from 'kafkajs';
-import { DOCUMENT_SERIES } from '../../common/constants/business.constants';
+import { NUMBERED_SERIES } from '../../common/constants/business.constants';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { KafkaConsumerService, RetryingConsumer } from '../../infrastructure/messaging/kafka-consumer.service';
 
@@ -9,7 +9,7 @@ const TOPIC = 'compliance-numbering-events';
 const NUMBERING_CHANGED = 'choice.compliance.numbering_changed';
 
 /**
- * The supervisor set the next receipt number on compliance's numbering screen; this service mints the series. Its own
+ * The supervisor set a next number on compliance's numbering screen; this service mints RCT, CN, CMD, CTR and PCV. Its own
  * group, so a missing topic stops only this. The floor is what was really issued, so a number minted after compliance
  * checked it can never be issued twice, and a replay changes nothing further.
  */
@@ -44,7 +44,7 @@ export class NumberingEventsConsumer implements OnApplicationBootstrap, OnModule
       return;
     }
     const eventType = message.headers?.eventType?.toString() ?? event.eventType;
-    if (eventType !== NUMBERING_CHANGED || event.key !== DOCUMENT_SERIES.RECEIPT) return;
+    if (eventType !== NUMBERING_CHANGED || !NUMBERED_SERIES.includes(event.key)) return;
     const key = `${event.key}:${event.companyId}:${event.fy}`;
     const last = event.next - 1;
     const issued = event.tallyCutover ? last : 0;

@@ -12,11 +12,16 @@ export class PermissionsGuard implements CanActivate {
       context.getClass(),
     ]);
 
+    const { user } = context.switchToHttp().getRequest();
+
     if (!requiredPermissions || requiredPermissions.length === 0) {
+      // A route open to any signed-in person names no permission a service token could hold, so it is not for one
+      if (typeof user?.id === 'string' && user.id.startsWith('svc:')) {
+        throw new ForbiddenException('AUTH_INSUFFICIENT_PERMISSIONS');
+      }
       return true;
     }
 
-    const { user } = context.switchToHttp().getRequest();
     if (!user || !user.permissions) {
       throw new ForbiddenException('AUTH_INSUFFICIENT_PERMISSIONS');
     }

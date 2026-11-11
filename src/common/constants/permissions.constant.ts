@@ -19,6 +19,23 @@ export const PERMISSIONS = {
   ADMIN_RULES_MANAGE: 'admin:rules:manage',
   PRICING_VIEW: 'pricing:view',
   CUSTOMER_PRICING_MANAGE: 'customer:pricing_manage',
+  OFFICE_CASH_VIEW: 'office_cash:view',
+  OFFICE_CASH_MD_PAYOUT: 'office_cash:md_payout',
+  OFFICE_CASH_CONTRA: 'office_cash:contra',
+  OFFICE_CASH_REVERSE: 'office_cash:reverse',
+  PETTY_CASH_RAISE: 'petty_cash:raise',
+  PETTY_CASH_APPROVE: 'petty_cash:approve',
+  CASH_LISTS_MANAGE: 'cash_lists:manage',
+  CREDIT_NOTE_RAISE: 'customer:credit_note_raise',
+  CREDIT_NOTE_VIEW: 'customer:credit_note_view',
+  CREDIT_NOTE_APPROVE: 'customer:credit_note_approve',
+  CREDIT_NOTE_SET_OFF: 'customer:credit_note_set_off',
+  CREDIT_NOTE_REVERSE: 'customer:credit_note_reverse',
+  // Service tokens only: tally-sync-service reports a ledger group move that reached Tally. No staff role holds it
+  CUSTOMER_TALLY_GROUP_SYNC: 'customer:tally_group_sync',
+  // The supervisor's Tally console. Stage 3 owner routes (tally-bring-in-contract.md): tally-sync-service forwards the
+  // supervisor's own token
+  TALLY_MANAGE: 'tally:manage',
 } as const;
 
 export type PermissionCode = (typeof PERMISSIONS)[keyof typeof PERMISSIONS];

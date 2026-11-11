@@ -12,7 +12,7 @@ import { COOKIE_NAMES } from '../constants/auth.constants';
 import { REDIS_KEYS } from '../constants/redis-keys.constant';
 import { setLogUserId } from '../../infrastructure/logging/log-context';
 import { assertRequestedCompanyAllowed, companiesFromToken } from '../utils/company-access.util';
-import { verifyUserToken } from '../utils/jwt-keys.util';
+import { verifyServiceToken, verifyUserToken } from '../utils/jwt-keys.util';
 
 @Injectable()
 export class JwtAuthGuard implements CanActivate {
@@ -52,7 +52,7 @@ export class JwtAuthGuard implements CanActivate {
       // RS256 only, on the public key the token's kid names; issuer, audience and expiry are checked here
       decoded = verifyUserToken(token);
     } catch (err) {
-      throw new UnauthorizedException('Token is expired or invalid');
+      return this.acceptServiceToken(request, token);
     }
 
     // Without a session the token could never be revoked; login, refresh and remember-me all issue one
@@ -89,6 +89,52 @@ export class JwtAuthGuard implements CanActivate {
       roleName: decoded.roleName,
       permissions: decoded.permissions || [],
       sessionId: decoded.sessionId,
+      companies,
+    };
+    setLogUserId(decoded.sub);
+    // Forwarded as Bearer on a synchronous call to inventory-godown-service
+    request.accessToken = token;
+
+    return true;
+  }
+
+  // AGENT.md 3.8: no human and no session to revoke, so it is short-lived and carries an explicit list. Today only
+  // tally-sync-service calls here this way (POST /internal/customers/:id/tally-group-synced)
+  private acceptServiceToken(request: any, token: string): boolean {
+    let decoded: any;
+    try {
+      // Its own key pair and audience: a user token cannot pass here, nor a service token above. No key set refuses all
+      decoded = verifyServiceToken(token);
+    } catch (err) {
+      throw new UnauthorizedException('Token is expired or invalid');
+    }
+
+    // PermissionsGuard treats both * and *.* as superuser, and guards check an explicit list here
+    const permissions = decoded?.permissions;
+    if (
+      typeof decoded?.sub !== 'string' ||
+      !decoded.sub.startsWith('svc:') ||
+      !Array.isArray(permissions) ||
+      permissions.includes('*') ||
+      permissions.includes('*.*')
+    ) {
+      throw new UnauthorizedException('Token is expired or invalid');
+    }
+
+    // The token names the books it may work in, like a person's
+    const companies = companiesFromToken(decoded?.companies);
+    assertRequestedCompanyAllowed(request.headers['x-company-id'], companies);
+
+    request.user = {
+      id: decoded.sub,
+      code: '',
+      name: '',
+      email: '',
+      roleId: '',
+      roleCode: '',
+      roleName: '',
+      permissions,
+      sessionId: '',
       companies,
     };
     setLogUserId(decoded.sub);

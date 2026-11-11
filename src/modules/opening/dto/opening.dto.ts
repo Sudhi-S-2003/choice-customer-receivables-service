@@ -11,7 +11,7 @@ export class PreviewOpeningDto {
 }
 
 export class PostOpeningDto extends PreviewOpeningDto {
-  // Needed when earlier opening entries exist. Reads the raw value: implicit conversion turns "false" into true
+  // Needed when earlier opening entries exist
   @IsOptional()
   @Transform(({ obj, key }) => obj[key])
   @IsBoolean()

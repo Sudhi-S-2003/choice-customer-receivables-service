@@ -7,7 +7,7 @@ import {
   UnprocessableEntityException,
   Logger,
 } from '@nestjs/common';
-import { CashHandover, Prisma, TenderMode } from '@prisma/client';
+import { CashHandover, OfficeCashKind, Prisma, TenderMode } from '@prisma/client';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { OutboxService } from '../../infrastructure/messaging/outbox.service';
 import { CrewTrip, LogisticsReaderService } from '../../infrastructure/readers/logistics-reader.service';
@@ -36,9 +36,11 @@ import { RequestUser } from '../../common/decorators/current-user.decorator';
 import { dec, formatInr, sumDenominations, toNumber, ZERO } from '../../common/utils/money.util';
 import { businessDate, businessDayRange, toDbDate } from '../../common/utils/date.util';
 import { ComplianceSettingsReaderService } from '../../infrastructure/readers/compliance-settings-reader.service';
+import { BOOK_TX_OPTIONS, OfficeCashBookService } from '../office-cash/office-cash-book.service';
 
 const COUNTER_ID = COUNTER_RULES.DEFAULT_COUNTER_ID;
 const HISTORY_DAYS = 14;
+const PETTY_TODAY_ROWS = 200;
 const TRIP_CLOSED = 'TRIP_CLOSED';
 const OUT_FOR_DELIVERY = 'OUT_FOR_DELIVERY';
 
@@ -72,9 +74,10 @@ const denominationText = (d: DenominationMap) =>
 
 /**
  * Counter closing and driver cash (blueprint Module H), one counter day per company. The change float is kept out of the
- * books: Expected = counter cash sales + old-bill collection cash + driver cash billing received − cash expenses;
- * Handed to MD = counted cash. A trip's collector, billing by default, receives the driver's cash; a named collector
- * holds it until billing confirms receipt, and only then does it count. Cheques travel with the cash but are never cash.
+ * books: Expected = counter cash sales + old-bill collection cash + driver cash billing received − cash paid to suppliers;
+ * To office = counted cash, which moves into the office cash book. Petty cash draws on that book, not on the drawer.
+ * A trip's collector, billing by default, receives the driver's cash; a named collector holds it until billing confirms
+ * receipt, and only then does it count. Cheques travel with the cash but are never cash.
  */
 @Injectable()
 export class CounterService {
@@ -88,6 +91,7 @@ export class CounterService {
     private readonly orders: OrderReaderService,
     private readonly procurement: ProcurementReaderService,
     private readonly staff: StaffReaderService,
+    private readonly officeCash: OfficeCashBookService,
   ) {}
 
   async getDay(companyId: string, date?: string) {
@@ -96,13 +100,14 @@ export class CounterService {
     const key = { companyId_date_counterId: { companyId, date: dbDate, counterId: COUNTER_ID } };
     const { start, end } = businessDayRange(day);
 
-    const [opening, closing, totals, supplierLines, receipts, handovers, fromCollectors, history, withDrivers] = await Promise.all([
+    const [opening, closing, totals, supplierLines, receipts, handovers, fromCollectors, history, withDrivers, officeCash, pettyToday] = await Promise.all([
       this.prisma.counterOpening.findUnique({ where: key }),
       this.prisma.counterClosing.findUnique({ where: key }),
       this.computeDayTotals(companyId, day),
       this.supplierCashLines(companyId, day),
       this.prisma.receipt.findMany({
-        where: { companyId, context: { not: RECEIPT_CONTEXT.DELIVERY }, cashAmount: { gt: 0 }, createdAt: { gte: start, lt: end } },
+        // A receipt brought in from Tally (custody OFFICE) put its cash straight into office cash, never into the drawer
+        where: { companyId, context: { not: RECEIPT_CONTEXT.DELIVERY }, cashCustody: { not: CASH_CUSTODY.OFFICE }, cashAmount: { gt: 0 }, createdAt: { gte: start, lt: end } },
         include: { customer: { select: { id: true, name: true } } },
         orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
       }),
@@ -120,14 +125,19 @@ export class CounterService {
         take: HISTORY_DAYS,
       }),
       this.tripsWithDriverCash(companyId),
+      this.officeCash.balance(this.prisma, companyId),
+      this.prisma.officeCashEntry.findMany({
+        where: { companyId, kind: OfficeCashKind.PETTY_CASH, date: dbDate, reversesEntryId: null },
+        orderBy: [{ at: 'asc' }, { seq: 'asc' }],
+        take: PETTY_TODAY_ROWS,
+      }),
     ]);
     // The float this day was opened with; before opening, the float that opening has to count
     const changeFloat = opening ? opening.changeFloat : (await this.settings.getSettings(companyId)).changeFloat;
 
     const supplierCash = supplierLines.reduce((acc, e) => acc.plus(dec(e.amount)), ZERO);
-    // Cash expenses are declared at closing time; supplier payments are known all day
-    const expensesCash = closing ? this.sumExpenses(closing.expenses) : supplierCash;
-    const expectedCash = totals.salesCash.plus(totals.collectionsCash).plus(totals.driverCash).minus(expensesCash);
+    // A closed day keeps the figure it closed on. Petty cash draws on office cash, so it is not in the expected figure
+    const expectedCash = closing ? closing.expectedCash : totals.salesCash.plus(totals.collectionsCash).plus(totals.driverCash).minus(supplierCash);
 
     const orderRefs = await this.orders.ordersOf(receipts.map((r) => r.orderId ?? ''));
     const handoverRows = [...handovers, ...fromCollectors];
@@ -157,7 +167,6 @@ export class CounterService {
       driverCash: toNumber(totals.driverCash),
       supplierPayments: supplierLines,
       supplierCash: toNumber(supplierCash),
-      expensesCash: toNumber(expensesCash),
       expectedCash: toNumber(expectedCash),
       receipts: receipts.map((r) => ({
         id: r.id,
@@ -184,6 +193,9 @@ export class CounterService {
       fromCollectors: fromCollectors.map((h) => this.handoverView(h, handoverTrips, names)),
       closed: !!closing,
       closing: closing ? this.closingView(closing, day) : null,
+      // What the office holds now, and the day's petty vouchers that drew on it
+      officeCash: toNumber(officeCash),
+      pettyToday: pettyToday.map((e) => ({ id: e.id, ref: e.ref, narration: e.narration, amount: toNumber(e.cashOut) })),
       history: history.map((c) => this.closingView(c, c.date.toISOString().slice(0, 10))),
     };
   }
@@ -498,7 +510,8 @@ export class CounterService {
 
   /**
    * One closing per business day, after the opening float count. The clerk sets the float aside by denomination and
-   * counts the rest as collected cash; a variance needs an explanation. All the collected cash goes to the MD.
+   * counts the rest as collected cash; a variance needs an explanation. All the collected cash moves to the office cash
+   * book in the closing's transaction. A backdated closing keeps its date on the line, and its place in posting order.
    */
   async closeCounter(companyId: string, user: RequestUser, dto: CloseCounterDto) {
     this.assertBilling(user, 'Only billing closes the counter.');
@@ -533,10 +546,11 @@ export class CounterService {
     }
 
     const [totals, supplierLines] = await Promise.all([this.computeDayTotals(companyId, day), this.supplierCashLines(companyId, day)]);
-    // The day's cash supplier payments are added as expense lines, labelled with their vouchers
-    const expenses = [...(dto.expenses ?? []).map((e) => ({ note: e.note.trim(), amount: e.amount })), ...supplierLines];
-    const expensesTotal = expenses.reduce((acc, e) => acc.plus(dec(e.amount)), ZERO);
-    const expectedCash = totals.salesCash.plus(totals.collectionsCash).plus(totals.driverCash).minus(expensesTotal);
+    // The day's cash supplier payments left the drawer: lines the closing adds, labelled with their vouchers.
+    // Other expenses are petty cash vouchers, paid from office cash, so they are not on the closing.
+    const expenses = supplierLines;
+    const supplierCash = expenses.reduce((acc, e) => acc.plus(dec(e.amount)), ZERO);
+    const expectedCash = totals.salesCash.plus(totals.collectionsCash).plus(totals.driverCash).minus(supplierCash);
     const countedCash = sumDenominations(dto.denominations);
     const variance = countedCash.minus(expectedCash);
     const notes = dto.notes?.trim() || null;
@@ -566,17 +580,31 @@ export class CounterService {
             denominations: nonZero(dto.denominations),
             countedCash,
             variance,
-            cashHandedToMd: countedCash,
+            cashToOffice: countedCash,
             notes,
           },
         });
         const refs = { closingId: created.id, closingDate: day };
+        const inOffice = countedCash.gt(0)
+          ? (
+              await this.officeCash.receive(tx, {
+                companyId,
+                kind: OfficeCashKind.COUNTER_CLOSING,
+                ref: day,
+                amount: countedCash,
+                date: day,
+                narration: `Counter closing ${day}: counted collected cash`,
+                actorId: user.id,
+                closingId: created.id,
+              })
+            ).balance
+          : await this.officeCash.balance(tx, companyId);
         await this.audit(
           tx,
           companyId,
           user,
           CUSTOMER_AUDIT_ACTIONS.COUNTER_CLOSED,
-          `${day}: expected ${formatInr(expectedCash)}, counted ${formatInr(countedCash)}; ${formatInr(countedCash)} handed to MD; change float ${formatInr(opening.changeFloat)} set aside (not in the books)`,
+          `${day}: expected ${formatInr(expectedCash)}, counted ${formatInr(countedCash)}; ${formatInr(countedCash)} moved to office cash (now ${formatInr(inOffice)}); change float ${formatInr(opening.changeFloat)} set aside (not in the books)`,
           refs,
         );
         if (!variance.isZero()) {
@@ -602,14 +630,14 @@ export class CounterService {
             expectedCash: toNumber(created.expectedCash),
             countedCash: toNumber(created.countedCash),
             variance: toNumber(created.variance),
-            cashHandedToMd: toNumber(created.cashHandedToMd),
+            cashToOffice: toNumber(created.cashToOffice),
             closedBy: created.closedBy,
             timestamp: created.closedAt.toISOString(),
           },
         });
 
         return created;
-      });
+      }, BOOK_TX_OPTIONS);
     } catch (err) {
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
         throw new ConflictException({ error: ERROR_CODES.COUNTER_ALREADY_CLOSED, message: `The counter for ${day} is already closed.` });
@@ -638,7 +666,7 @@ export class CounterService {
       denominations: c.denominations,
       countedCash: toNumber(c.countedCash),
       variance: toNumber(c.variance),
-      cashHandedToMd: toNumber(c.cashHandedToMd),
+      cashToOffice: toNumber(c.cashToOffice),
       notes: c.notes,
       closedBy: c.closedBy,
       closedAt: c.closedAt.toISOString(),
@@ -811,14 +839,6 @@ export class CounterService {
       collectionsCash: dec(deskCollections._sum.cashAmount).plus(dec(collectorHandovers._sum.billingAmount)),
       driverCash: dec(driverHandovers._sum.billingAmount),
     };
-  }
-
-  private sumExpenses(expenses: Prisma.JsonValue): Prisma.Decimal {
-    if (!Array.isArray(expenses)) return ZERO;
-    return expenses.reduce<Prisma.Decimal>((acc, e) => {
-      const amount = e && typeof e === 'object' && !Array.isArray(e) ? (e as any).amount : 0;
-      return acc.plus(dec(amount ?? 0));
-    }, ZERO);
   }
 
   private assertValidDenominations(denominations: DenominationMap) {
