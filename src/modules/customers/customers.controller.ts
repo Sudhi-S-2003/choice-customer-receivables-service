@@ -43,9 +43,9 @@ export class CustomersController {
   }
 
   // Assign one customer or many to a collection owner (declared ahead of the :id routes)
-  // Supervisor only, as the demo's requireAdmin: billing holds customer:manage
+  // Supervisor only by default, as the demo's requireAdmin: billing holds customer:manage, not customer:owner_assign
   @Put('owner')
-  @RequirePermissions(PERMISSIONS.ADMIN_RULES_MANAGE)
+  @RequirePermissions(PERMISSIONS.CUSTOMER_OWNER_ASSIGN)
   async assignOwner(
     @CurrentUser() user: RequestUser,
     @CompanyId() companyId: string,
