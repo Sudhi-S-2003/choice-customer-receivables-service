@@ -1,8 +1,11 @@
-import { Controller, Get, Post, Put, Patch, Delete, Body, Param, Query, UseGuards } from '@nestjs/common';
+import { Controller, Get, Post, Put, Patch, Delete, Body, Param, Query, Res, UseGuards, HttpCode, HttpStatus } from '@nestjs/common';
+import { FastifyReply } from 'fastify';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { CustomersService } from './customers.service';
 import { CreditStandingService } from './credit-standing.service';
 import { CustomerPricesService } from './customer-prices.service';
+import { CustomerImportService } from './customer-import.service';
+import { PaginationQueryDto } from '../../common/dto/pagination.dto';
 import {
   SearchCustomersQueryDto,
   CreditCheckQueryDto,
@@ -15,6 +18,7 @@ import {
   ListCustomerPricesQueryDto,
   RemoveCustomerPriceDto,
   SetCustomerPriceDto,
+  PreviewCustomerImportDto,
 } from './dto/customer.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../../common/guards/permissions.guard';
@@ -23,6 +27,11 @@ import { CompanyId } from '../../common/decorators/company-id.decorator';
 import { CurrentUser, RequestUser } from '../../common/decorators/current-user.decorator';
 import { PERMISSIONS } from '../../common/constants/permissions.constant';
 import { SafeIdPipe } from '../../common/pipes/safe-id.pipe';
+
+/** Sends a CSV as a download (the response envelope does not apply to a file). */
+function sendCsv(reply: FastifyReply, fileName: string, csv: string) {
+  reply.header('Content-Type', 'text/csv; charset=utf-8').header('Content-Disposition', `attachment; filename="${fileName}"`).send(csv);
+}
 
 @ApiTags('Customers')
 @ApiBearerAuth()
@@ -33,6 +42,7 @@ export class CustomersController {
     private readonly customersService: CustomersService,
     private readonly creditStanding: CreditStandingService,
     private readonly customerPrices: CustomerPricesService,
+    private readonly customerImport: CustomerImportService,
   ) {}
 
   // Search customer directory with real-time credit standing (paginated)
@@ -57,8 +67,39 @@ export class CustomersController {
   // Add customer to master
   @Post()
   @RequirePermissions(PERMISSIONS.CUSTOMER_MANAGE)
-  async createCustomer(@CompanyId() companyId: string, @Body() dto: CreateCustomerDto) {
-    return this.customersService.createCustomer(companyId, dto);
+  async createCustomer(@CurrentUser() user: RequestUser, @CompanyId() companyId: string, @Body() dto: CreateCustomerDto) {
+    return this.customersService.createCustomer(user, companyId, dto);
+  }
+
+  // This book's customers as a CSV to edit and import again. Static paths, ahead of the :id routes
+  @Get('export.csv')
+  @RequirePermissions(PERMISSIONS.CUSTOMER_MANAGE)
+  async exportCustomers(@CompanyId() companyId: string, @Res() reply: FastifyReply) {
+    const file = await this.customerImport.exportCsv(companyId);
+    sendCsv(reply, file.fileName, file.csv);
+  }
+
+  @Get('sample.csv')
+  @RequirePermissions(PERMISSIONS.CUSTOMER_MANAGE)
+  async sampleCustomers(@CompanyId() companyId: string, @Res() reply: FastifyReply) {
+    const file = await this.customerImport.sampleCsv(companyId);
+    sendCsv(reply, file.fileName, file.csv);
+  }
+
+  // Every row checked; nothing is saved
+  @Post('import/preview')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(PERMISSIONS.CUSTOMER_MANAGE)
+  async previewCustomerImport(@CompanyId() companyId: string, @Query() query: PaginationQueryDto, @Body() dto: PreviewCustomerImportDto) {
+    return this.customerImport.previewImport(companyId, dto.csv, query);
+  }
+
+  // Applies a file with no refused rows, all or nothing
+  @Post('import')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(PERMISSIONS.CUSTOMER_MANAGE)
+  async importCustomers(@CurrentUser() user: RequestUser, @CompanyId() companyId: string, @Body() dto: PreviewCustomerImportDto) {
+    return this.customerImport.importCsv(user, companyId, dto.csv);
   }
 
   @Get(':id')

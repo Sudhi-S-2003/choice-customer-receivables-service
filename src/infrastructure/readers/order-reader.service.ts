@@ -74,6 +74,7 @@ const SETTLED = `amount_received + credit_amount >= grand_total - 0.005`;
 // The invoice rows' place in the ledger order: kind INVOICE, id the order id, compared byte by byte like the other rows
 const AFTER = `(invoiced_at > $3::timestamp OR (invoiced_at = $3::timestamp AND ('INVOICE' COLLATE "C" > $4 OR ('INVOICE' = $4 AND order_id COLLATE "C" > $5))))`;
 const AT_OR_BEFORE = `(invoiced_at < $3::timestamp OR (invoiced_at = $3::timestamp AND ('INVOICE' COLLATE "C" < $4 OR ('INVOICE' = $4 AND order_id COLLATE "C" <= $5))))`;
+const BEFORE = `(invoiced_at < $3::timestamp OR (invoiced_at = $3::timestamp AND ('INVOICE' COLLATE "C" < $4 OR ('INVOICE' = $4 AND order_id COLLATE "C" < $5))))`;
 
 const CREDITABLE_COLUMNS = `company_id, order_id, order_no, invoice_no, invoiced_at, customer_id, customer_name, status, creditable, place_of_supply, is_inter_state, subtotal, discount_amount, grand_total, credit_amount, line_id, item_id, sku, item_name, uom, hsn_code, godown_id, batch_id, qty, unit_price, gst_rate, taxable_amount`;
 
@@ -158,16 +159,60 @@ export class OrderReaderService implements OnModuleDestroy {
     return rows.map((r) => this.toInvoice(r));
   }
 
-  /** The settled invoices' total up to and including a position, or before a start: their part of the opening balance. */
-  async ledgerInvoicesTotal(companyId: string, customerId: string, upTo: { position?: LedgerPosition; before?: Date }): Promise<Prisma.Decimal> {
+  /**
+   * The same rows newest first (GET /customers/:id/ledger?entriesOrder=desc): strictly before a position (or before an end)
+   * and from a start, limit rows at most, in the reverse of the ledger order. Same index as ledgerInvoices, read backwards.
+   */
+  async ledgerInvoicesNewestFirst(
+    companyId: string,
+    customerId: string,
+    window: { beforePosition?: LedgerPosition; before?: Date; from?: Date },
+    limit: number,
+  ): Promise<CustomerInvoice[]> {
+    const params: unknown[] = [companyId, customerId];
+    const where = [`company_id = $1`, `customer_id = $2`, SETTLED];
+    if (window.beforePosition) {
+      params.push(window.beforePosition.at.toISOString(), window.beforePosition.kind, window.beforePosition.id);
+      where.push(BEFORE);
+    } else if (window.before) {
+      params.push(window.before.toISOString());
+      where.push(`invoiced_at < $3::timestamp`);
+    }
+    if (window.from) {
+      params.push(window.from.toISOString());
+      where.push(`invoiced_at >= $${params.length}::timestamp`);
+    }
+    params.push(limit);
+    const rows = await this.query(
+      `SELECT ${INVOICE_COLUMNS} FROM v_customer_invoices WHERE ${where.join(' AND ')}
+        ORDER BY invoiced_at DESC, order_id COLLATE "C" DESC LIMIT $${params.length}`,
+      params,
+    );
+    return rows.map((r) => this.toInvoice(r));
+  }
+
+  /**
+   * The settled invoices' total up to and including a position, strictly before one, before a date, or all of them (everything):
+   * their part of a balance. Nothing named is 0, the opening balance of a ledger read from its start.
+   */
+  async ledgerInvoicesTotal(
+    companyId: string,
+    customerId: string,
+    upTo: { position?: LedgerPosition; beforePosition?: LedgerPosition; before?: Date; everything?: boolean },
+  ): Promise<Prisma.Decimal> {
     const params: unknown[] = [companyId, customerId];
     let bound: string;
     if (upTo.position) {
       params.push(upTo.position.at.toISOString(), upTo.position.kind, upTo.position.id);
       bound = AT_OR_BEFORE;
+    } else if (upTo.beforePosition) {
+      params.push(upTo.beforePosition.at.toISOString(), upTo.beforePosition.kind, upTo.beforePosition.id);
+      bound = BEFORE;
     } else if (upTo.before) {
       params.push(upTo.before.toISOString());
       bound = `invoiced_at < $3::timestamp`;
+    } else if (upTo.everything) {
+      bound = 'TRUE';
     } else {
       return new Prisma.Decimal(0);
     }

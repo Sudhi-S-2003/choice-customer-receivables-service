@@ -733,10 +733,12 @@ export class OfficeCashService {
       const unchanged = existing.name === f.name && existing.active === f.active && existing.tallyName === f.tallyName && (!list.hasGroup || (existing.group ?? null) === f.group);
       if (unchanged) return list.view(existing);
       const tallyChanged = existing.tallyName !== f.tallyName || (list.hasGroup && (existing.group ?? null) !== f.group);
+      // The "before" half of the audit line is written from the row as read, before anything can change it
+      const before = { name: notInUse(existing), tally: tallyPart(existing) };
       try {
         const saved = await this.prisma.$transaction(async (tx) => {
           const row = await list.update(tx, existing.id, f);
-          const detail = `${list.label} ${notInUse(existing)} → ${notInUse(row)}${tallyChanged ? `; ${tallyPart(existing)} → ${tallyPart(row)}` : ''}`;
+          const detail = `${list.label} ${before.name} → ${notInUse(row)}${tallyChanged ? `; ${before.tally} → ${tallyPart(row)}` : ''}`;
           await this.audit(tx, companyId, user, list.action, detail, { listItemId: row.id });
           return row;
         });

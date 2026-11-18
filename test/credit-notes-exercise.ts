@@ -18,7 +18,7 @@ import { ConflictException, ForbiddenException, Logger, ValidationPipe } from '@
 import { Reflector } from '@nestjs/core';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { dec, ZERO } from '../src/common/utils/money.util';
-import { businessDate, financialYearLabel } from '../src/common/utils/date.util';
+import { addDays, businessDate, businessDayRange, financialYearLabel } from '../src/common/utils/date.util';
 import { maskBankName } from '../src/common/utils/mask.util';
 import { lineAmounts, orderTotals } from '../src/common/utils/gst-calc.util';
 import { nextCreditNoteNo } from '../src/common/utils/document-sequence.util';
@@ -30,7 +30,7 @@ import { assessCredit, CreditStandingService } from '../src/modules/customers/cr
 import { CustomersService } from '../src/modules/customers/customers.service';
 import { CreditNotesController } from '../src/modules/credit-notes/credit-notes.controller';
 import { CreditNotesService } from '../src/modules/credit-notes/credit-notes.service';
-import { ApproveCreditNoteDto, RaiseCreditNoteDto, RejectCreditNoteDto, ReverseCreditNoteDto, SetOffCreditDto, TallyCreditNoteDto } from '../src/modules/credit-notes/dto/credit-note.dto';
+import { ApproveCreditNoteDto, ListCreditNotesQueryDto, RaiseCreditNoteDto, RejectCreditNoteDto, ReverseCreditNoteDto, SetOffCreditDto, TallyCreditNoteDto } from '../src/modules/credit-notes/dto/credit-note.dto';
 import { OfficeCashBookService } from '../src/modules/office-cash/office-cash-book.service';
 import { OfficeCashService } from '../src/modules/office-cash/office-cash.service';
 import { OfficeCashController } from '../src/modules/office-cash/office-cash.controller';
@@ -38,7 +38,10 @@ import { TallyCashLineDto, TallyContraDto, TallyMdDto, TallyPettyDto } from '../
 import { ReceivablesController } from '../src/modules/receivables/receivables.controller';
 import { ReceiptLedgerService } from '../src/modules/receivables/receipt-ledger.service';
 import { TallyReceiptService } from '../src/modules/receivables/tally-receipt.service';
-import { TallyReceiptDto } from '../src/modules/receivables/dto/receivables.dto';
+import { ReceivablesOverviewQueryDto, TallyReceiptDto } from '../src/modules/receivables/dto/receivables.dto';
+import { ReceivablesService } from '../src/modules/receivables/receivables.service';
+import { AGE_BUCKETS } from '../src/modules/customers/ageing.util';
+import { CustomerLedgerQueryDto } from '../src/modules/customers/dto/customer.dto';
 import { CreditableInvoice } from '../src/infrastructure/readers/order-reader.service';
 
 Logger.overrideLogger(false);
@@ -112,11 +115,25 @@ async function main() {
         .filter((o) => !window.after || ledgerAfter(o, window.after))
         .sort((a, b) => a.invoicedAt.getTime() - b.invoicedAt.getTime() || (a.orderId < b.orderId ? -1 : 1))
         .slice(0, limit),
-    ledgerInvoicesTotal: async (_c: string, customerId: string, upTo: { position?: { at: Date; kind: string; id: string }; before?: Date }) =>
-      !upTo.position && !upTo.before
+    // Newest first (entriesOrder=desc): strictly before a position or an end, from a start, in the reverse ledger order
+    ledgerInvoicesNewestFirst: async (_c: string, customerId: string, window: { beforePosition?: { at: Date; kind: string; id: string }; before?: Date; from?: Date }, limit: number) =>
+      customerInvoicesOf(customerId)
+        .filter((o) => !window.from || o.invoicedAt >= window.from)
+        .filter((o) => !window.before || o.invoicedAt < window.before)
+        .filter((o) => !window.beforePosition || ledgerBefore(o, window.beforePosition))
+        .sort((a, b) => b.invoicedAt.getTime() - a.invoicedAt.getTime() || (a.orderId < b.orderId ? 1 : -1))
+        .slice(0, limit),
+    ledgerInvoicesTotal: async (
+      _c: string,
+      customerId: string,
+      upTo: { position?: { at: Date; kind: string; id: string }; beforePosition?: { at: Date; kind: string; id: string }; before?: Date; everything?: boolean },
+    ) =>
+      !upTo.position && !upTo.beforePosition && !upTo.before && !upTo.everything
         ? ZERO
         : customerInvoicesOf(customerId)
-            .filter((o) => (upTo.position ? !ledgerAfter(o, upTo.position) : o.invoicedAt < upTo.before!))
+            .filter((o) =>
+              upTo.position ? !ledgerAfter(o, upTo.position) : upTo.beforePosition ? ledgerBefore(o, upTo.beforePosition) : upTo.before ? o.invoicedAt < upTo.before : true,
+            )
             .reduce((acc, o) => acc.plus(o.grandTotal), ZERO),
     unsettledInvoices: async () => [],
     invoiceNosOf: async (_c: string, ids: string[]) => new Map(ids.flatMap((id) => (invoices.get(id) ? [[id, invoices.get(id)!.invoiceNo]] : []))),
@@ -129,6 +146,10 @@ async function main() {
   function ledgerAfter(o: { invoicedAt: Date; orderId: string }, p: { at: Date; kind: string; id: string }) {
     const t = o.invoicedAt.getTime() - p.at.getTime();
     return t > 0 || (t === 0 && ('INVOICE' > p.kind || ('INVOICE' === p.kind && o.orderId > p.id)));
+  }
+  function ledgerBefore(o: { invoicedAt: Date; orderId: string }, p: { at: Date; kind: string; id: string }) {
+    const t = o.invoicedAt.getTime() - p.at.getTime();
+    return t < 0 || (t === 0 && ('INVOICE' < p.kind || ('INVOICE' === p.kind && o.orderId < p.id)));
   }
   const catalog: any = {
     creditItemFacts: async (ids: string[]) =>
@@ -152,6 +173,7 @@ async function main() {
   const tallyReceipts = new TallyReceiptService(prisma as any, new ReceiptLedgerService(outbox), book);
   const standing = new CreditStandingService(prisma as any, outbox, settings);
   const customers = new CustomersService(prisma as any, standing, orders);
+  const receivables = new ReceivablesService(prisma as any, new ReceiptLedgerService(outbox), standing, customers, orders, staff);
 
   let keys = 0;
   const key = () => `k-${++keys}`;
@@ -689,7 +711,9 @@ async function main() {
     const lines = await prisma.officeCashEntry.findMany({ where: { creditNoteId: n.id }, orderBy: { seq: 'asc' } });
     assert.deepStrictEqual(lines.map((l) => [l.kind, l.ref, Number(l.cashOut), Number(l.cashIn)]), [['CREDIT_NOTE_REFUND', done.cnNo, 272, 0], ['CREDIT_NOTE_REFUND', done.cnNo, 0, 272]]);
     assert.strictEqual(lines[1].reversesEntryId, lines[0].id);
-    assert.deepStrictEqual((await ledger()).entries.filter((e: any) => e.ref === done.cnNo).map((e: any) => [e.kind, e.debit, e.credit]), [['CASH_REFUND', 272, 0], ['CREDIT_NOTE', 0, 272], ['CREDIT_NOTE', 272, 0], ['CASH_REFUND', 0, 272]]);
+    // Rows of one instant follow the ledger's order (at, then kind, then id): the refund before the note, at the issue
+    // and at the reversal alike
+    assert.deepStrictEqual((await ledger()).entries.filter((e: any) => e.ref === done.cnNo).map((e: any) => [e.kind, e.debit, e.credit]), [['CASH_REFUND', 272, 0], ['CREDIT_NOTE', 0, 272], ['CASH_REFUND', 0, 272], ['CREDIT_NOTE', 272, 0]]);
     assert.strictEqual((await ledger()).closingBalance, before);
   });
 
@@ -878,6 +902,201 @@ async function main() {
     assert.strictEqual(whole.closingBalance, await outstanding());
     if (whole.entries.length) assert.strictEqual(whole.entries[whole.entries.length - 1].balance, whole.closingBalance);
     await assert.rejects(customers.getLedger('CTL', 'cust-005', { page: 1, limit: 2, skip: 0, cursor: 'eyJ2IjoxfQ' } as any), (e: any) => e.response?.error === 'INVALID_CURSOR');
+  });
+
+  // ---------------------------------------------------------------- The web client review of 19 Nov 2026: filters, totals and reads on the server
+  /** The godown's sign-off of a one-line goods note, with some quantity not received. */
+  const inspect = (n: any, notReceived: number) =>
+    notes.handleReturnInspected({
+      inspectionId: `ins-${n.id}`,
+      creditNoteId: n.id,
+      notReceivedQty: notReceived,
+      inspectedAt: new Date().toISOString(),
+      lines: [{ creditNoteLineId: n.lines[0].id, goodQty: Number(n.lines[0].qty) - notReceived, damagedQty: 0, notReceivedQty: notReceived }],
+    });
+  const idsOf = (page: any) => page.items.map((i: any) => i.id).sort();
+  const sumOf = (ns: any[]) => Math.round(ns.reduce((s, n) => s + n.total, 0) * 100) / 100;
+
+  await check('Credit notes flag=OPEN (A1): goods credited, found not received and not acknowledged, filtered in the database; ACKNOWLEDGED apart', async () => {
+    const o = await creditSale('cust-005', [{ qty: 30, rate: 100 }]);
+    const withGodown = await goods(o, [1]);
+    const open = await goods(o, [2]);
+    const back = await goods(o, [3]);
+    const acked = await goods(o, [4]);
+    const undone = await goods(o, [5]);
+    const plain = await onAccount(50);
+    await inspect(open, 1);
+    await inspect(back, 0);
+    await inspect(acked, 2);
+    await notes.handleReturnFlagAcknowledged({ creditNoteId: acked.id, acknowledgedAt: new Date().toISOString() });
+    await inspect(undone, 1);
+    await reverse(undone.id);
+    const page = (extra: object): Promise<any> => notes.list('CTL', { page: 1, limit: 25, skip: 0, ...extra } as any);
+    const opened = await page({ flag: 'OPEN' });
+    assert.deepStrictEqual(idsOf(opened), [open.id]);
+    assert.deepStrictEqual([opened.items[0].goodsStage, opened.items[0].flagAckAt, opened.pagination.totalItems], ['NOT_RECEIVED', null, 1]);
+    assert.deepStrictEqual(opened.summary, { count: 1, total: open.total });
+    // Left out, each for its reason: still with the godown, all back, acknowledged, reversed, no goods
+    const stages = new Map((await page({})).items.map((n: any) => [n.id, n.goodsStage]));
+    assert.deepStrictEqual([withGodown, back, acked, undone, plain].map((n) => stages.get(n.id)), ['WITH_GODOWN', 'BACK', 'NOT_RECEIVED', 'REVERSED', 'NONE']);
+    assert.deepStrictEqual(idsOf(await page({ flag: 'ACKNOWLEDGED' })), [acked.id]);
+    assert.strictEqual((await page({ flag: 'OPEN', status: ['REJECTED'] })).items.length, 0);
+    assert.deepStrictEqual(idsOf(await page({ flag: 'OPEN', search: open.cnNo })), [open.id]);
+    // Paged like any other filter: the cursor carries on inside the filter
+    const first = await page({ flag: 'OPEN', limit: 1 });
+    assert.strictEqual(first.nextCursor, null);
+    await validate(ListCreditNotesQueryDto, { flag: 'OPEN' });
+    await validate(ListCreditNotesQueryDto, { flag: 'ACKNOWLEDGED' });
+    await assert.rejects(validate(ListCreditNotesQueryDto, { flag: 'PENDING' }));
+  });
+
+  await check('Credit notes summary (B14): count and total of every note the filters match, from the database; null on the cursor path', async () => {
+    const o = await creditSale('cust-005', [{ qty: 30, rate: 100 }]);
+    const a = await goods(o, [2]);
+    const b = await value(o, 100);
+    const c = await onAccount(80, 'cust-008');
+    settingsValue.creditNoteLimit = dec(10);
+    const waiting = await onAccount(60);
+    settingsValue.creditNoteLimit = dec(5000);
+    assert.strictEqual(waiting.status, 'AWAITING_APPROVAL');
+    const all: any = await notes.list('CTL', { page: 1, limit: 2, skip: 0 } as any);
+    assert.strictEqual(all.items.length, 2, 'the page is 2 notes');
+    assert.deepStrictEqual(all.summary, { count: 4, total: sumOf([a, b, c, waiting]) }, 'the summary is every match, not the page');
+    assert.deepStrictEqual((await notes.list('CTL', { page: 1, limit: 25, skip: 0, status: ['ISSUED'] } as any)).summary, { count: 3, total: sumOf([a, b, c]) });
+    assert.deepStrictEqual((await notes.list('CTL', { page: 1, limit: 25, skip: 0, customerId: 'cust-008' } as any)).summary, { count: 1, total: c.total });
+    assert.deepStrictEqual((await notes.list('CTL', { page: 1, limit: 25, skip: 0, status: ['REJECTED'] } as any)).summary, { count: 0, total: 0 });
+    assert.deepStrictEqual((await notes.list('FS', { page: 1, limit: 25, skip: 0 } as any)).summary, { count: 0, total: 0 });
+    const next: any = await notes.list('CTL', { page: 1, limit: 2, skip: 0, cursor: all.nextCursor } as any);
+    assert.deepStrictEqual([next.items.length, next.summary], [2, null]);
+  });
+
+  await check('GET /receivables/receipts/:id (B8): one receipt as the list shows it; another book\'s or an unknown id is 404 RECEIPT_NOT_FOUND', async () => {
+    const paid = await cashSale('cust-005', [{ qty: 2, rate: 100 }]);
+    const listed: any = (await receivables.listReceipts('CTL', { page: 1, limit: 25, skip: 0 } as any)).items.find((r: any) => r.orderId === paid.orderId);
+    assert.ok(listed, 'the sale has a receipt');
+    assert.deepStrictEqual(await receivables.getReceipt('CTL', listed.id), listed);
+    for (const [company, id] of [['FS', listed.id], ['CTL', 'rct-unknown']]) {
+      let err: any;
+      try {
+        await receivables.getReceipt(company, id);
+      } catch (e) {
+        err = e;
+      }
+      assert.strictEqual(err?.getStatus?.(), 404, `${company} ${id}`);
+      assert.strictEqual(codeOf(err), 'RECEIPT_NOT_FOUND');
+      assert.strictEqual(messageOf(err), `Receipt ${id} does not exist`);
+    }
+    const reflector = new Reflector();
+    const perm = (name: 'getReceipt' | 'listReceipts') => reflector.get<string[]>(PERMISSIONS_KEY, ReceivablesController.prototype[name] as any);
+    assert.deepStrictEqual(perm('getReceipt'), perm('listReceipts'));
+    assert.deepStrictEqual(perm('getReceipt'), ['customer:ledger_view', 'receivables:collect']);
+  });
+
+  await check('Ledger newest first (B7): entriesOrder=desc pages the same rows backwards, each row with the balance after it', async () => {
+    const threeDaysAgo = addDays(new Date(), -3);
+    await prisma.customerBill.create({ data: { companyId: 'CTL', customerId: 'cust-005', ref: 'OB-1', opening: true, billDate: threeDaysAgo, dueDate: threeDaysAgo, amount: 700, pending: 700 } });
+    const o1 = await creditSale('cust-005', [{ qty: 5, rate: 100 }]);
+    await cashSale('cust-005', [{ qty: 1, rate: 100 }]);
+    await goods(o1, [2]);
+    await creditSale('cust-005', [{ qty: 3, rate: 50 }]);
+    await onAccount(40);
+    const q = (extra: object): Promise<any> => customers.getLedger('CTL', 'cust-005', { page: 1, limit: 100, skip: 0, ...extra } as any);
+    const rows = (r: any) => r.entries.map((e: any) => [e.id, e.balance]);
+    const oldest = await q({});
+    assert.ok(oldest.entries.length >= 7, `${oldest.entries.length} entries`);
+    const newest = await q({ entriesOrder: 'desc' });
+    assert.deepStrictEqual(rows(newest), [...rows(oldest)].reverse());
+    assert.deepStrictEqual([newest.openingBalance, newest.nextCursor], [0, null]);
+    // Pages of 2, newest first: the next page's newest row ends on the balance this page's oldest row started from
+    const walked: any[] = [];
+    let page: any = await q({ limit: 2, entriesOrder: 'desc' });
+    for (let guard = 0; guard < 50; guard += 1) {
+      walked.push(...rows(page));
+      if (!page.nextCursor) break;
+      const next: any = await q({ limit: 2, entriesOrder: 'desc', cursor: page.nextCursor });
+      assert.strictEqual(next.entries[0].balance, page.openingBalance, 'pages join on the balance');
+      page = next;
+    }
+    assert.deepStrictEqual(walked, rows(newest));
+    assert.strictEqual(page.openingBalance, 0, 'the last page starts from nothing');
+    // A window: from today leaves out the opening bill; its 700 is the balance before the oldest row, in either order
+    const today = businessDate();
+    const ascToday = await q({ from: today });
+    const descToday = await q({ from: today, entriesOrder: 'desc' });
+    assert.deepStrictEqual([ascToday.openingBalance, descToday.openingBalance], [700, 700]);
+    assert.deepStrictEqual(rows(descToday), [...rows(ascToday)].reverse());
+    const upToYesterday = await q({ to: businessDate(addDays(new Date(), -1)), entriesOrder: 'desc' });
+    assert.deepStrictEqual(upToYesterday.entries.map((e: any) => [e.kind, e.balance]), [['OPENING_BILL', 700]]);
+    assert.strictEqual(upToYesterday.openingBalance, 0);
+    // A cursor works only in the order it was made in
+    const firstAsc = await q({ limit: 2 });
+    await refused(q({ limit: 2, entriesOrder: 'desc', cursor: firstAsc.nextCursor }), 'INVALID_CURSOR', /different sort order/);
+    await validate(CustomerLedgerQueryDto, { entriesOrder: 'desc' });
+    await assert.rejects(validate(CustomerLedgerQueryDto, { entriesOrder: 'newest' }));
+  });
+
+  await check('Customers overview (B6): age bucket and overdue filtered in the database with the paging; a summary for the filters in force', async () => {
+    const now = new Date();
+    const due = (daysAgo: number, hours = 0) => new Date(businessDayRange(businessDate(addDays(now, -daysAgo))).start.getTime() + hours * 3600000);
+    const bill = (customerId: string, ref: string, dueDate: Date, pending: number, companyId = 'CTL') =>
+      prisma.customerBill.create({ data: { companyId, customerId, ref, opening: true, billDate: addDays(dueDate, -15), dueDate, amount: Math.max(pending, 100), pending } });
+    await bill('cust-005', 'OB-OLD', due(40), 1000);
+    await bill('cust-005', 'OB-NEXT', due(-1), 500);
+    await bill('cust-008', 'OB-RECENT', due(3), 200);
+    await bill('cust-008', 'OB-MIDDAY', due(8, 10), 150);
+    await bill('cust-006', 'OB-PAID', due(10), 0);
+    await bill('cust-fs', 'OB-FS', due(40), 900, 'FS');
+    for (const [id, owed] of [['cust-005', 1500], ['cust-008', 350], ['cust-fs', 900]] as const) await prisma.customer.update({ where: { id }, data: { currentOutstanding: owed } });
+    const overview = (extra: object): Promise<any> => receivables.getOverview('CTL', { page: 1, limit: 25, skip: 0, ...extra } as any);
+    const ids = (r: any) => r.items.map((i: any) => i.customerId);
+
+    const everyone = await overview({});
+    assert.deepStrictEqual(ids(everyone), ['cust-005', 'cust-008', 'cust-006', 'cust-sister-fs']);
+    // The server's bucket filter keeps exactly the customers whose own row shows money in that bucket
+    for (const { key } of AGE_BUCKETS) {
+      const expected = everyone.items.filter((r: any) => r.buckets.find((b: any) => b.key === key).amount > 0).map((r: any) => r.customerId);
+      const got = await overview({ bucket: [key] });
+      assert.deepStrictEqual(ids(got), expected, key);
+      assert.deepStrictEqual([got.pagination.totalItems, got.filtered.customers], [expected.length, expected.length], key);
+    }
+    assert.deepStrictEqual(ids(await overview({ bucket: ['D30_PLUS'] })), ['cust-005']);
+    assert.deepStrictEqual(ids(await overview({ bucket: ['D0_7', 'D8_15'] })), ['cust-008']);
+    assert.deepStrictEqual(ids(await overview({ overdue: true })), everyone.items.filter((r: any) => r.overdueAmount > 0).map((r: any) => r.customerId));
+    assert.deepStrictEqual(ids(await overview({ overdue: true })), ['cust-005', 'cust-008']);
+    assert.deepStrictEqual(ids(await overview({ overdue: false })), ['cust-006', 'cust-sister-fs']);
+    assert.deepStrictEqual(ids(await overview({ overdue: true, search: 'malabar' })), ['cust-005']);
+    assert.deepStrictEqual(ids(await overview({ overdue: true, bucket: ['CURRENT'] })), ['cust-005']);
+    assert.deepStrictEqual(ids(await overview({ search: '%' })), [], 'a wildcard is searched for as text');
+
+    const old = await overview({ bucket: ['D30_PLUS'] });
+    assert.deepStrictEqual(
+      [old.filtered.customers, old.filtered.totalOutstanding, old.filtered.customersWithOutstanding, old.filtered.overdueCustomers, old.filtered.overdueTotal],
+      [1, 1500, 1, 1, 1000],
+    );
+    assert.deepStrictEqual(old.filtered.buckets.map((b: any) => [b.key, b.amount, b.bills, b.customers]), [
+      ['CURRENT', 500, 1, 1],
+      ['D0_7', 0, 0, 0],
+      ['D8_15', 0, 0, 0],
+      ['D16_30', 0, 0, 0],
+      ['D30_PLUS', 1000, 1, 1],
+    ]);
+    // The whole book's summary does not move with the filters; with none in force the filtered one says the same
+    assert.deepStrictEqual(old.summary, everyone.summary);
+    assert.deepStrictEqual(everyone.filtered.buckets.map((b: any) => [b.key, b.amount, b.bills]), everyone.summary.buckets.map((b: any) => [b.key, b.amount, b.bills]));
+    assert.deepStrictEqual(
+      [everyone.filtered.customers, everyone.filtered.totalOutstanding, everyone.filtered.customersWithOutstanding, everyone.filtered.overdueTotal, everyone.filtered.overdueCustomers],
+      [4, 1850, 2, 1350, 2],
+    );
+    assert.deepStrictEqual([everyone.summary.totalOutstanding, everyone.summary.overdueTotal], [1850, 1350]);
+    // Paging and order stay on the server
+    const second = await overview({ sortBy: 'name', sortOrder: 'asc', limit: 1, page: 2, skip: 1 });
+    assert.deepStrictEqual([ids(second), second.pagination.totalItems, second.pagination.totalPages], [['cust-005'], 4, 4]);
+    assert.deepStrictEqual(ids(await overview({ ownerId: 'UNASSIGNED' })), ['cust-005', 'cust-008', 'cust-006']);
+    const parsed: any = await validate(ReceivablesOverviewQueryDto, { bucket: 'D0_7,D30_PLUS', overdue: 'true' });
+    assert.deepStrictEqual([parsed.bucket, parsed.overdue], [['D0_7', 'D30_PLUS'], true]);
+    assert.strictEqual(((await validate(ReceivablesOverviewQueryDto, { overdue: 'false' })) as any).overdue, false);
+    await assert.rejects(validate(ReceivablesOverviewQueryDto, { bucket: 'D60_PLUS' }));
+    await assert.rejects(validate(ReceivablesOverviewQueryDto, { overdue: 'yes' }));
   });
 
   // ---------------------------------------------------------------- Stage 3: bring-in from Tally (tally-bring-in-contract.md, demo a5)
@@ -1078,10 +1297,10 @@ async function main() {
     assert.strictEqual((await prisma.customerAuditLog.findMany({ where: { action: 'OFFICE_CASH_FROM_TALLY' } })).length, 2);
   });
 
-  await check('Tally views: tally_master_id is appended last on the five scanned views', async () => {
+  await check('Tally views: tally_master_id, then tally_brought_in_by (10 Nov), are appended last on the five scanned views', async () => {
     for (const view of ['v_tally_receipts', 'v_tally_credit_notes', 'v_tally_md_vouchers', 'v_tally_contra_vouchers', 'v_tally_petty_vouchers']) {
       const cols = await prisma.$queryRaw<{ column_name: string }[]>`SELECT column_name FROM information_schema.columns WHERE table_name = ${view} ORDER BY ordinal_position`;
-      assert.strictEqual(cols[cols.length - 1]?.column_name, 'tally_master_id', view);
+      assert.deepStrictEqual(cols.slice(-2).map((c) => c.column_name), ['tally_master_id', 'tally_brought_in_by'], view);
     }
   });
 

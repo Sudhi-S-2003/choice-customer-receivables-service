@@ -20,13 +20,13 @@ const owners = [
 ];
 
 async function main() {
-  console.log('🌱 Starting database seed for customer-receivables-service...');
+  console.log('Starting database seed for customer-receivables-service...');
 
   // 1. Collection owners of both books
   for (const o of owners) {
     await prisma.collectionOwner.upsert({ where: { id: o.id }, update: {}, create: o });
   }
-  console.log(`✅ Seeded ${owners.length} collection owners`);
+  console.log(`Seeded ${owners.length} collection owners`);
 
   // 2. Customer master (cust-006 is the walk-in counter account, exempt from credit blocks)
   const customers = [
@@ -128,7 +128,8 @@ async function main() {
       creditLimit: 150000,
       creditDays: 15,
       defaultPriceLevel: PriceLevel.INSTITUTIONAL,
-      email: 'malabarcaterers@gmail.com',
+      // A made-up address: staging's mail allow-list lets gmail.com through, and a real inbox was mailed on 18 Nov 2026
+      email: 'accounts@malabarcaterers.example.com',
     },
     {
       id: 'cust-006',
@@ -334,7 +335,7 @@ async function main() {
       create: { ...c, ...a2Fields, currentOutstanding: new Prisma.Decimal(0) },
     });
   }
-  console.log(`✅ Seeded ${customers.length} customers`);
+  console.log(`Seeded ${customers.length} customers`);
 
   // 3. Open bill-wise ledger items
   const bills = [
@@ -377,7 +378,7 @@ async function main() {
       }),
     ]);
   }
-  console.log(`✅ Seeded ${bills.length} open customer bills`);
+  console.log(`Seeded ${bills.length} open customer bills`);
 
   // The credit note series continues from Tally: next CTL/CN-281, FS/CN-41. A re-seed never moves a counter.
   const fy = financialYearLabel();
@@ -421,7 +422,7 @@ async function main() {
         }),
         prisma.documentSequence.upsert({ where: { key }, update: {}, create: { key, lastValue: 1, highestIssued: 1 } }),
       ]);
-      console.log(`✅ Seeded the counter receipt ${receiptNo} of CR-03008`);
+      console.log(`Seeded the counter receipt ${receiptNo} of CR-03008`);
     }
   }
 
@@ -449,7 +450,7 @@ async function main() {
       },
     });
   }
-  console.log(`✅ Seeded ${customerPrices.length} customer prices`);
+  console.log(`Seeded ${customerPrices.length} customer prices`);
 
   // 5. Office cash: invented banks with no account numbers, generic expense heads, and each book opens at ₹10,000.
   // A real deployment opens from the opening import's CASH rows instead. A re-seed leaves a book that exists alone.
@@ -487,9 +488,9 @@ async function main() {
       }),
     ]);
   }
-  console.log('✅ Seeded banks, expense heads and office cash');
+  console.log('Seeded banks, expense heads and office cash');
 
-  console.log('🎉 customer-receivables-service seed completed successfully!');
+  console.log('customer-receivables-service seed completed successfully!');
 }
 
 // Demo data. A real deployment never loads it: the test server opts in by name
@@ -500,7 +501,7 @@ if (process.env.NODE_ENV === 'production' && process.env.ALLOW_DEMO_SEED !== 'tr
 
 main()
   .catch((e) => {
-    console.error('❌ Seed failed:', e);
+    console.error('Seed failed:', e);
     process.exit(1);
   })
   .finally(async () => {

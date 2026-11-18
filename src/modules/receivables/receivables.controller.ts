@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Body, Query, UseGuards, HttpCode, HttpStatus } from '@nestjs/common';
+import { Controller, Get, Post, Body, Param, Query, UseGuards, HttpCode, HttpStatus } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { ReceivablesService } from './receivables.service';
 import { TallyReceiptService } from './tally-receipt.service';
@@ -15,6 +15,7 @@ import { RequirePermissions } from '../../common/decorators/permissions.decorato
 import { CurrentUser, RequestUser } from '../../common/decorators/current-user.decorator';
 import { CompanyId } from '../../common/decorators/company-id.decorator';
 import { PERMISSIONS } from '../../common/constants/permissions.constant';
+import { SafeIdPipe } from '../../common/pipes/safe-id.pipe';
 
 @ApiTags('Receivables')
 @ApiBearerAuth()
@@ -60,5 +61,12 @@ export class ReceivablesController {
   @RequirePermissions(PERMISSIONS.CUSTOMER_LEDGER_VIEW, PERMISSIONS.RECEIVABLES_COLLECT)
   async listReceipts(@CompanyId() companyId: string, @Query() query: ListReceiptsQueryDto) {
     return this.receivablesService.listReceipts(companyId, query);
+  }
+
+  // One receipt, as a row of the list: the list's permissions. Another book's receipt is the same 404 as an unknown id
+  @Get('receipts/:id')
+  @RequirePermissions(PERMISSIONS.CUSTOMER_LEDGER_VIEW, PERMISSIONS.RECEIVABLES_COLLECT)
+  async getReceipt(@CompanyId() companyId: string, @Param('id', SafeIdPipe) id: string) {
+    return this.receivablesService.getReceipt(companyId, id);
   }
 }

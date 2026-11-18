@@ -12,6 +12,8 @@ export interface CrewTrip {
   vehicleReg: string | null;
   driverId: string;
   collectorId: string | null;
+  /** When the trip closed (UTC). Null while it has not closed. */
+  closedAt: Date | null;
 }
 
 /**
@@ -44,7 +46,7 @@ export class LogisticsReaderService implements OnModuleDestroy {
   async tripsOf(companyId: string, tripIds: string[]): Promise<Map<string, CrewTrip>> {
     if (tripIds.length === 0) return new Map();
     const rows = await this.query(
-      `SELECT trip_id, company_id, trip_number, status, route_name, vehicle_reg, driver_id, collector_id
+      `SELECT trip_id, company_id, trip_number, status, route_name, vehicle_reg, driver_id, collector_id, closed_at
          FROM v_crew_trips WHERE company_id = $1 AND trip_id = ANY($2::text[])`,
       [companyId, tripIds],
     );
@@ -67,7 +69,16 @@ export class LogisticsReaderService implements OnModuleDestroy {
       vehicleReg: r.vehicle_reg,
       driverId: r.driver_id,
       collectorId: r.collector_id,
+      closedAt: r.closed_at ? this.asUtc(r.closed_at) : null,
     };
+  }
+
+  // closed_at is timestamp(3) holding UTC, with no zone: pg reads it in the process's zone, so it is put back as UTC
+  private asUtc(value: Date | string): Date {
+    if (typeof value === 'string') return new Date(`${value.replace(' ', 'T')}Z`);
+    return new Date(
+      Date.UTC(value.getFullYear(), value.getMonth(), value.getDate(), value.getHours(), value.getMinutes(), value.getSeconds(), value.getMilliseconds()),
+    );
   }
 
   private async query(sql: string, params: unknown[]): Promise<any[]> {

@@ -31,6 +31,7 @@ import {
 import {
   ApproveCreditNoteDto,
   CreditableInvoicesQueryDto,
+  CreditNoteFlag,
   CreditNotePreviewDto,
   ListCreditNotesQueryDto,
   RaiseCreditNoteDto,
@@ -82,6 +83,15 @@ function goodsStage(n: Pick<CreditNote, 'hasGoods' | 'status' | 'inspectedAt' | 
 }
 
 /**
+ * The list's return-flag filter, in the database (CREDIT_NOTE_FLAGS). OPEN is goodsStage NOT_RECEIVED with no acknowledgement:
+ * issued, signed off by the godown, some quantity not received, flagAckAt null.
+ */
+export function flagWhere(flag: CreditNoteFlag): Prisma.CreditNoteWhereInput {
+  const notReceived: Prisma.CreditNoteWhereInput = { hasGoods: true, inspectedAt: { not: null }, notReceivedQty: { gt: 0 } };
+  return flag === 'OPEN' ? { ...notReceived, status: CreditNoteStatus.ISSUED, flagAckAt: null } : { ...notReceived, flagAckAt: { not: null } };
+}
+
+/**
  * Credit notes: the raise, the supervisor's decision, the issue, the set-off and the reversal. Billing issues a note alone up to
  * the limit; above it, or for any refund, the supervisor approves. The number is minted only at issue, inside one transaction
  * with the bills, the balance, the refund and the event, so a failure anywhere leaves no gap and the note still waiting.
@@ -125,27 +135,37 @@ export class CreditNotesService {
     };
   }
 
-  /** GET /receivables/credit-notes */
+  /**
+   * GET /receivables/credit-notes. summary: how many notes match the filters and what they come to, from the database. It
+   * comes with the page path, in the statement that counts the matches; the cursor path counts nothing, so it is null there
+   * (AGENT.md §3.3), and the first page already carried it.
+   */
   async list(companyId: string, query: ListCreditNotesQueryDto) {
     const where: Prisma.CreditNoteWhereInput = { companyId };
     if (query.status?.length) where.status = { in: query.status };
     if (query.kind?.length) where.kind = { in: query.kind };
     if (query.customerId) where.customerId = query.customerId;
     if (query.orderId) where.orderId = query.orderId;
+    if (query.flag) where.AND = [flagWhere(query.flag)];
     const createdAt = dateRange(query.from, query.to);
     if (createdAt) where.createdAt = createdAt;
     const or = searchAcross(query.search, ['cnNo', 'invoiceNo']);
     if (or) where.OR = or;
     // page or cursor on (sortBy, id); issuedAt is null until issued, so those rows come last (AGENT.md §3.3)
     const sortBy = query.sortBy ?? 'createdAt';
+    const totals: { summary: { count: number; total: number } | null } = { summary: null };
     const { rows, pagination, nextCursor } = await pageOrCursor(
       query,
       { sortBy, sortOrder: query.sortOrder ?? 'desc', nullable: sortBy === 'issuedAt', date: sortBy !== 'total' },
       where,
       (args) => this.prisma.creditNote.findMany({ ...args, include: noteInclude }),
-      (w) => this.prisma.creditNote.count({ where: w }),
+      async (w) => {
+        const sums = await this.prisma.creditNote.aggregate({ where: w, _count: { _all: true }, _sum: { total: true } });
+        totals.summary = { count: sums._count._all, total: toNumber(sums._sum.total) };
+        return sums._count._all;
+      },
     );
-    return { items: await this.views(companyId, rows), pagination, nextCursor };
+    return { items: await this.views(companyId, rows), pagination, nextCursor, summary: totals.summary };
   }
 
   /** GET /receivables/credit-notes/:id */

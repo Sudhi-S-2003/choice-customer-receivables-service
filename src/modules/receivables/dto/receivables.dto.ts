@@ -6,6 +6,7 @@ import {
   IsIn,
   IsNumber,
   IsArray,
+  IsBoolean,
   ArrayMinSize,
   ArrayUnique,
   ValidateNested,
@@ -14,7 +15,8 @@ import {
   ArrayMaxSize,
   MaxLength,
 } from 'class-validator';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
+import { AGE_BUCKETS, AgeBucket } from '../../customers/ageing.util';
 import { CustomerChannel, CustomerType, TenderMode } from '@prisma/client';
 import { PaginationQueryDto } from '../../../common/dto/pagination.dto';
 import { BusinessDate, CsvIn, Cursor, FilterId, SearchText, SortBy, SortOrder } from '../../../common/dto/list-query';
@@ -157,6 +159,18 @@ export class ReceivablesOverviewQueryDto extends PaginationQueryDto {
   // A collection owner id, or UNASSIGNED for customers with no owner
   @FilterId()
   ownerId?: string;
+
+  // Customers with an open bill in this age bucket (one value or a comma-separated list: any of them), by days past the
+  // due date as ageing.util.ts counts them: CURRENT (not yet due), D0_7, D8_15, D16_30, D30_PLUS
+  @CsvIn(AGE_BUCKETS.map((b) => b.key))
+  bucket?: AgeBucket[];
+
+  // true: customers with an open bill past its due date (overdueAmount > 0); false: customers with none. A query string
+  // always arrives as text
+  @IsOptional()
+  @Transform(({ obj, key }) => (obj[key] === 'true' ? true : obj[key] === 'false' ? false : obj[key]))
+  @IsBoolean()
+  overdue?: boolean;
 
   // Default: currentOutstanding descending
   @SortBy(RECEIVABLES_SORT_COLUMNS)

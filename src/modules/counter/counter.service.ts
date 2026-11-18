@@ -37,6 +37,7 @@ import { dec, formatInr, sumDenominations, toNumber, ZERO } from '../../common/u
 import { businessDate, businessDayRange, toDbDate } from '../../common/utils/date.util';
 import { ComplianceSettingsReaderService } from '../../infrastructure/readers/compliance-settings-reader.service';
 import { BOOK_TX_OPTIONS, OfficeCashBookService } from '../office-cash/office-cash-book.service';
+import { countOf } from '../../common/utils/plural.util';
 
 const COUNTER_ID = COUNTER_RULES.DEFAULT_COUNTER_ID;
 const HISTORY_DAYS = 14;
@@ -60,6 +61,71 @@ export interface TripCheque {
   amount: number;
   photoUrl: string;
 }
+
+type StaffRef = { id: string; fullName: string };
+
+/**
+ * A trip as GET /counter/day and GET /counter/my-cash show it. Always a whole object, never null in a list:
+ *   status      the trip's status in logistics. A handover's trip that the logistics view no longer finds is TRIP_CLOSED, because
+ *               cash is received only after the trip closes and a closed trip does not reopen.
+ *   closedAt    when the trip closed (ISO, UTC). Null while it is on the road, or for a trip the logistics view no longer finds.
+ *   routeName, vehicle.regNumber   null only for a trip the logistics view no longer finds.
+ *   collectorId, collector         null when the billing counter collects the trip's cash itself.
+ *   cashCollected, cheques         from this service's own delivery receipts of the trip, so always known.
+ */
+export interface CounterTripView {
+  id: string;
+  tripNumber: string;
+  status: string;
+  closedAt: string | null;
+  routeName: string | null;
+  vehicle: { regNumber: string | null };
+  driverId: string;
+  driver: StaffRef;
+  collectorId: string | null;
+  collector: StaffRef | null;
+  cashCollected: number;
+  cheques: TripCheque[];
+  chequeTotal: number;
+}
+
+/**
+ * GET /counter/my-cash driverTrips: the caller's own trips as the driver, newest first, for the run sheet. A trip is listed when
+ * the caller took cash or a cheque on it: every such trip of the last MY_TRIP_DAYS days, and an older one while they still hold
+ * its cash. Null only where the value is not known:
+ *   tripNumber, status   null only when the logistics view no longer finds the trip (a handover still gives its number, and
+ *                        TRIP_CLOSED, since cash is received only after a trip closes).
+ *   closedAt             null while the trip is on the road, or when the logistics view no longer finds it.
+ *   cashCollected        cash on the caller's delivery receipts of the trip; cashHeld, the part still with them.
+ *   handedOver           true once the counter, or the trip's named collector, received the trip's cash and cheques.
+ *   handover             who received it and when; null until handedOver. toCollector: a named collector received it and holds it
+ *                        for billing; billingAt is when billing received it (at once at the counter), null while the collector holds it.
+ */
+export interface DriverTripCash {
+  tripId: string;
+  tripNumber: string | null;
+  status: string | null;
+  closedAt: string | null;
+  cashCollected: number;
+  cashHeld: number;
+  chequeCount: number;
+  chequeTotal: number;
+  handedOver: boolean;
+  handover: {
+    id: string;
+    receivedAt: string;
+    receivedBy: StaffRef;
+    amount: number;
+    toCollector: boolean;
+    billingAt: string | null;
+    billingReceivedBy: StaffRef | null;
+  } | null;
+}
+
+/** How far back the run sheet's trips go, and how many it lists at most (newest first). A trip whose cash is still held is listed however old. */
+const MY_TRIP_DAYS = 14;
+const MY_TRIP_MAX = 50;
+const MY_TRIP_RECEIPTS = 2000;
 
 const nonZero = (d: DenominationMap) => Object.fromEntries(Object.entries(d).filter(([, n]) => n > 0));
 const shortName = (name: string | undefined, fallback: string) => name?.split(' (')[0] ?? fallback;
@@ -141,8 +207,8 @@ export class CounterService {
 
     const orderRefs = await this.orders.ordersOf(receipts.map((r) => r.orderId ?? ''));
     const handoverRows = [...handovers, ...fromCollectors];
-    const handoverTrips = await this.tripViews(companyId, handoverRows.map((h) => h.tripId!));
-    const views = await this.tripViews(companyId, withDrivers.map((t) => t.id));
+    const handoverTrips = await this.handoverTripViews(companyId, handoverRows);
+    const views = await this.tripViews(companyId, withDrivers);
     const viewOf = (t: CrewTrip) => views.get(t.id)!;
     const names = await this.staff.namesOf(handoverRows.flatMap((h) => [h.driverId ?? '', h.collectorId ?? '', h.receivedBy, h.billingReceivedBy ?? '']));
 
@@ -313,7 +379,7 @@ export class CounterService {
     const now = new Date();
     const driver = shortName(names.get(trip.driverId), trip.driverId);
     const me = shortName(names.get(user.id), user.id);
-    const chequeText = cheques.length ? `; ${cheques.length} cheque(s) ${cheques.map((c) => `${c.number} ${formatInr(c.amount)}`).join(', ')} checked (not cash)` : '';
+    const chequeText = cheques.length ? `; ${countOf(cheques.length, 'cheque')} ${cheques.map((c) => `${c.number} ${formatInr(c.amount)}`).join(', ')} checked (not cash)` : '';
     const detail = `${driver} handed over ${formatInr(amount)} for ${trip.tripNumber}${counter ? '' : ` to ${me} (collector), who holds it until billing receives it`}${
       !diff.isZero() ? ` — ${diff.lt(0) ? 'short' : 'excess'} ${formatInr(diff.abs())}: ${note}` : ''
     }${chequeText}`;
@@ -408,7 +474,7 @@ export class CounterService {
         CUSTOMER_AUDIT_ACTIONS.COLLECTOR_CASH_RECEIVED,
         `${collector} handed ${formatInr(amount)} to billing for ${trip} (collected from ${driver})${
           !diff.isZero() ? ` — ${diff.lt(0) ? 'short' : 'excess'} ${formatInr(diff.abs())}: ${note}` : ''
-        }${cheques.length ? `; ${cheques.length} cheque(s) passed on` : ''}`,
+        }${cheques.length ? `; ${countOf(cheques.length, 'cheque')} passed on` : ''}`,
         { tripId, collectorId: h.collectorId, amount: toNumber(amount) },
       );
       return tx.cashHandover.findUniqueOrThrow({ where: { id: h.id } });
@@ -465,7 +531,7 @@ export class CounterService {
           message: 'Receipts were handed over concurrently; retry the handover',
         });
       }
-      await this.audit(tx, companyId, user, CUSTOMER_AUDIT_ACTIONS.COLLECTOR_CASH_RECEIVED, `Field collections of ${formatInr(amount)} handed to billing (${receiptIds.length} receipt(s))${note ? `: ${note}` : ''}`, {
+      await this.audit(tx, companyId, user, CUSTOMER_AUDIT_ACTIONS.COLLECTOR_CASH_RECEIVED, `Field collections of ${formatInr(amount)} handed to billing (${countOf(receiptIds.length, 'receipt')})${note ? `: ${note}` : ''}`, {
         collectorId,
         amount: toNumber(amount),
       });
@@ -473,7 +539,11 @@ export class CounterService {
     });
   }
 
-  /** A person's own screen: drivers' cash to receive, trips on the road, cash they hold for billing, and what they hold themselves. */
+  /**
+   * A person's own screen: drivers' cash to receive, trips on the road, cash they hold for billing, what they hold themselves,
+   * and (driverTrips) each of their own trips as the driver with whether its cash is handed over. Every trip in toReceive, onRoad
+   * and holding is a whole CounterTripView, closedAt included: the lists are built from the trips already read, so none is null.
+   */
   async getMyCash(companyId: string, userId: string) {
     const where: Prisma.ReceiptWhereInput = {
       companyId,
@@ -482,7 +552,7 @@ export class CounterService {
       cashAmount: { gt: 0 },
     };
 
-    const [summary, receipts, holding, withDrivers, trips] = await Promise.all([
+    const [summary, receipts, holding, withDrivers, trips, driverTrips] = await Promise.all([
       this.prisma.receipt.aggregate({ where, _sum: { cashAmount: true }, _count: { _all: true } }),
       this.prisma.receipt.findMany({ where, select: { id: true }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], take: 100 }),
       this.prisma.cashHandover.findMany({
@@ -491,21 +561,99 @@ export class CounterService {
       }),
       this.tripsWithDriverCash(companyId),
       this.logistics.countCollectorTrips(companyId, userId),
+      this.driverTrips(companyId, userId),
     ]);
     const mine = withDrivers.filter((t) => t.collectorId === userId);
-    const views = await this.tripViews(companyId, [...mine.map((t) => t.id), ...holding.map((h) => h.tripId!)]);
+    const [views, holdingTrips] = await Promise.all([this.tripViews(companyId, mine), this.handoverTripViews(companyId, holding)]);
     const names = await this.staff.namesOf(holding.flatMap((h) => [h.driverId ?? '', h.collectorId ?? '']));
+    const viewOf = (t: CrewTrip) => views.get(t.id)!;
 
     return {
       userId,
-      toReceive: mine.filter((t) => t.status === TRIP_CLOSED).map((t) => views.get(t.id)),
-      onRoad: mine.filter((t) => t.status === OUT_FOR_DELIVERY).map((t) => views.get(t.id)),
-      holding: holding.map((h) => this.handoverView(h, views, names)),
+      toReceive: mine.filter((t) => t.status === TRIP_CLOSED).map(viewOf),
+      onRoad: mine.filter((t) => t.status === OUT_FOR_DELIVERY).map(viewOf),
+      holding: holding.map((h) => this.handoverView(h, holdingTrips, names)),
       trips,
       unhandedAmount: toNumber(summary._sum.cashAmount),
       receiptCount: summary._count._all,
       receipts: receipts.map((r) => r.id),
+      driverTrips,
     };
+  }
+
+  /**
+   * The caller's own trips as the driver (DriverTripCash), newest first: from their delivery receipts, which they took
+   * (createdBy) as the trip's driver, and the trip's handover. A trip with only UPI, card or bank tenders has nothing to hand
+   * over, so it is left out.
+   */
+  private async driverTrips(companyId: string, userId: string): Promise<DriverTripCash[]> {
+    const since = new Date(Date.now() - MY_TRIP_DAYS * 24 * 60 * 60 * 1000);
+    const taken = await this.prisma.receipt.findMany({
+      where: {
+        companyId,
+        createdBy: userId,
+        context: RECEIPT_CONTEXT.DELIVERY,
+        tripId: { not: null },
+        OR: [{ cashCustody: CASH_CUSTODY.HELD }, { createdAt: { gte: since } }],
+      },
+      select: { tripId: true, cashAmount: true, cashCustody: true, components: { where: { mode: TenderMode.CHEQUE }, select: { amount: true } } },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: MY_TRIP_RECEIPTS,
+    });
+
+    // Newest trip first: the order its newest receipt came in
+    const byTrip = new Map<string, { cash: Prisma.Decimal; held: Prisma.Decimal; cheques: number; chequeTotal: Prisma.Decimal }>();
+    for (const r of taken) {
+      const t = byTrip.get(r.tripId!) ?? { cash: ZERO, held: ZERO, cheques: 0, chequeTotal: ZERO };
+      t.cash = t.cash.plus(r.cashAmount);
+      if (r.cashCustody === CASH_CUSTODY.HELD) t.held = t.held.plus(r.cashAmount);
+      for (const c of r.components ?? []) {
+        t.cheques += 1;
+        t.chequeTotal = t.chequeTotal.plus(c.amount);
+      }
+      byTrip.set(r.tripId!, t);
+    }
+    const tripIds = [...byTrip.entries()]
+      .filter(([, t]) => t.cash.gt(0) || t.cheques > 0)
+      .map(([id]) => id)
+      .slice(0, MY_TRIP_MAX);
+    if (tripIds.length === 0) return [];
+
+    const [found, handovers] = await Promise.all([
+      this.logistics.tripsOf(companyId, tripIds),
+      this.prisma.cashHandover.findMany({ where: { companyId, tripId: { in: tripIds } } }),
+    ]);
+    const handoverOf = new Map(handovers.map((h) => [h.tripId as string, h]));
+    const names = await this.staff.namesOf(handovers.flatMap((h) => [h.receivedBy, h.billingReceivedBy ?? '']));
+    const person = (id: string): StaffRef => ({ id, fullName: names.get(id) ?? id });
+
+    return tripIds.map((tripId) => {
+      const t = byTrip.get(tripId)!;
+      const trip = found.get(tripId);
+      const h = handoverOf.get(tripId);
+      return {
+        tripId,
+        tripNumber: trip?.tripNumber ?? h?.tripNumber ?? null,
+        status: trip?.status ?? (h ? TRIP_CLOSED : null),
+        closedAt: trip?.closedAt?.toISOString() ?? null,
+        cashCollected: toNumber(t.cash),
+        cashHeld: toNumber(t.held),
+        chequeCount: t.cheques,
+        chequeTotal: toNumber(t.chequeTotal),
+        handedOver: !!h,
+        handover: h
+          ? {
+              id: h.id,
+              receivedAt: h.receivedAt.toISOString(),
+              receivedBy: person(h.receivedBy),
+              amount: toNumber(h.amount),
+              toCollector: h.collectorId !== null,
+              billingAt: h.billingAt?.toISOString() ?? null,
+              billingReceivedBy: h.billingReceivedBy ? person(h.billingReceivedBy) : null,
+            }
+          : null,
+      };
+    });
   }
 
   /**
@@ -694,7 +842,8 @@ export class CounterService {
     };
   }
 
-  private handoverView(h: CashHandover, trips: Map<string, unknown>, names: Map<string, string>) {
+  /** trip: the driver's trip, always a whole CounterTripView (handoverTripViews); null only for a field collector's cash, which has no trip. */
+  private handoverView(h: CashHandover, trips: Map<string, CounterTripView>, names: Map<string, string>) {
     const person = (id: string | null) => (id ? { id, fullName: names.get(id) ?? id } : null);
     return {
       ...this.handoverRow(h),
@@ -772,12 +921,15 @@ export class CounterService {
     return [...trips.values()].filter((t) => t.status === OUT_FOR_DELIVERY || t.status === TRIP_CLOSED);
   }
 
-  private async tripViews(companyId: string, tripIds: string[]) {
-    const ids = [...new Set(tripIds.filter(Boolean))];
-    const trips = await this.logistics.tripsOf(companyId, ids);
-    const names = await this.staff.namesOf([...trips.values()].flatMap((t) => [t.driverId, t.collectorId ?? '']));
+  /**
+   * Views of trips already read from logistics, keyed by id: built from those rows, never read again, so every trip given has a
+   * view (a second read could miss one, and the list would carry a null).
+   */
+  private async tripViews(companyId: string, trips: CrewTrip[]): Promise<Map<string, CounterTripView>> {
+    const unique = [...new Map(trips.map((t) => [t.id, t])).values()];
+    const names = await this.staff.namesOf(unique.flatMap((t) => [t.driverId, t.collectorId ?? '']));
     const views = await Promise.all(
-      [...trips.values()].map(async (t) => {
+      unique.map(async (t): Promise<[string, CounterTripView]> => {
         const { cash, cheques } = await this.tripTakings(companyId, t.id);
         return [
           t.id,
@@ -785,6 +937,7 @@ export class CounterService {
             id: t.id,
             tripNumber: t.tripNumber,
             status: t.status,
+            closedAt: t.closedAt?.toISOString() ?? null,
             routeName: t.routeName,
             vehicle: { regNumber: t.vehicleReg },
             driverId: t.driverId,
@@ -795,10 +948,36 @@ export class CounterService {
             cheques,
             chequeTotal: cheques.reduce((s, c) => s + c.amount, 0),
           },
-        ] as const;
+        ];
       }),
     );
     return new Map(views);
+  }
+
+  /**
+   * The trips of drivers' handovers. A trip the logistics view no longer finds still gets a whole view, from what the handover
+   * recorded: its number, driver and collector, TRIP_CLOSED (cash is received only after a trip closes), and closedAt, route and
+   * vehicle null because they are not known. A field collector's handover has no trip.
+   */
+  private async handoverTripViews(companyId: string, handovers: CashHandover[]): Promise<Map<string, CounterTripView>> {
+    const withTrip = handovers.filter((h) => h.tripId);
+    const found = await this.logistics.tripsOf(companyId, [...new Set(withTrip.map((h) => h.tripId as string))]);
+    const trips = withTrip.map(
+      (h): CrewTrip =>
+        found.get(h.tripId as string) ?? {
+          id: h.tripId as string,
+          companyId,
+          tripNumber: h.tripNumber ?? (h.tripId as string),
+          status: TRIP_CLOSED,
+          routeName: null,
+          vehicleReg: null,
+          // Set on every driver's handover (receiveDriverHandover copies the trip's driver)
+          driverId: h.driverId as string,
+          collectorId: h.collectorId,
+          closedAt: null,
+        },
+    );
+    return this.tripViews(companyId, trips);
   }
 
   /** The day's cash supplier payments as counter expense lines, labelled with the PAY voucher. */

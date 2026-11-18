@@ -194,6 +194,8 @@ model Receipt {
   @@index([companyId, context, createdAt(sort: Desc)])
   @@index([companyId, customerId, createdAt(sort: Desc)])
   @@index([createdBy, cashCustody])
+  // GET /counter/my-cash driverTrips: a driver's delivery receipts of the last 14 days, beside the cash still held above
+  @@index([createdBy, createdAt(sort: Desc)])
   @@index([companyId, cashCustody]) // Dashboard: cash not yet with billing
   @@index([context, createdAt])
   @@index([tripId])
@@ -697,6 +699,9 @@ model CreditNote {
   @@index([companyId, createdAt(sort: Desc), id(sort: Desc)]) // Credit note list, page or cursor
   @@index([companyId, status, createdAt(sort: Desc)])
   @@index([companyId, kind, createdAt(sort: Desc)])
+  // GET /receivables/credit-notes?flag=OPEN: its summary (count and total, on every page-path read) reads only the open flags,
+  // equality on the first three columns and notReceivedQty > 0 as the range (19 Nov 2026, chosen by EXPLAIN)
+  @@index([companyId, status, flagAckAt, notReceivedQty])
   // The list sorted by issuedAt pages by keyset with nulls last (not issued yet): ("companyId", "issuedAt" DESC NULLS LAST,
   // "id" DESC), created in the init migration's hand-kept part in place of the plain [companyId, issuedAt
   // desc]. Prisma 5 cannot declare NULLS LAST: edit its DROP INDEX out of any migration `prisma migrate dev` generates

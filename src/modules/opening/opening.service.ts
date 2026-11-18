@@ -11,6 +11,7 @@ import { maskBankName } from '../../common/utils/mask.util';
 import { OfficeCashBookService } from '../office-cash/office-cash-book.service';
 import { TALLY_NAME } from '../office-cash/dto/office-cash.dto';
 import { PostOpeningDto } from './dto/opening.dto';
+import { countOf, plural } from '../../common/utils/plural.util';
 
 type Tx = Prisma.TransactionClient;
 type OpeningKind = 'CUSTOMER_BILLS' | 'CASH_BANK';
@@ -220,7 +221,7 @@ export class OpeningService {
         }
 
         const customers = new Set(parsed.lines.map((l) => l.customerId)).size;
-        const detail = `${parsed.lines.length} bill(s) for ${customers} customer(s), ${formatInr(parsed.total)}`;
+        const detail = `${countOf(parsed.lines.length, 'bill')} for ${countOf(customers, 'customer')}, ${formatInr(parsed.total)}`;
         return this.record(tx, companyId, user, 'CUSTOMER_BILLS', parsed, detail);
       },
       { timeout: POST_TIMEOUT_MS },
@@ -319,7 +320,7 @@ export class OpeningService {
     if (parsed.invalid) {
       throw new BadRequestException({
         error: ERROR_CODES.INVALID_ROWS,
-        message: `${parsed.invalid} row(s) are refused: fix them and upload the file again.`,
+        message: `${countOf(parsed.invalid, 'row')} ${plural(parsed.invalid, 'is', 'are')} refused: fix ${plural(parsed.invalid, 'it', 'them')} and upload the file again.`,
         details: { rows: parsed.rows.filter((r) => !r.ok).slice(0, MAX_ROW_ERRORS_RETURNED) },
       });
     }

@@ -20,6 +20,7 @@ import {
   ValidateIf,
 } from 'class-validator';
 import { isValidGstin } from '../../../common/utils/gstin.util';
+import { CODE_PATTERN, PHONE_PATTERN, TEXT_PATTERN } from '../customer-master.rules';
 import { Transform, Type } from 'class-transformer';
 
 /** Trimmed and lower-cased; blank is undefined. Any other value is left for the validator to refuse. */
@@ -94,6 +95,12 @@ export class CustomerLedgerQueryDto extends PaginationQueryDto {
   // Continues the running ledger (entries) from the previous response's nextCursor. Open bills (items) stay on page
   @Cursor()
   cursor?: string;
+
+  // The running ledger's order (entries). Default asc, oldest first; desc pages newest first, each row still with the balance
+  // after it. sortBy and sortOrder order the open bills (items), not the entries. A cursor works only in the order it was made in
+  @IsOptional()
+  @IsIn(['asc', 'desc'])
+  entriesOrder?: 'asc' | 'desc';
 }
 
 export class ListOwnersQueryDto extends PaginationQueryDto {
@@ -211,19 +218,27 @@ export class CreditCheckQueryDto {
   orderAmount: number = 0; // Value of the order about to be submitted
 }
 
-export class CreateCustomerDto {
-  @IsString()
-  @IsNotEmpty()
-  code: string; // e.g. CUST-002
+const tidy = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : value);
 
+export class CreateCustomerDto {
+  // The book's code for the customer, e.g. CUST-002; it never changes
+  @Matches(CODE_PATTERN, { message: 'code: 1 to 30 letters, digits or / _ . -' })
+  code: string;
+
+  @Transform(tidy)
   @IsString()
-  @IsNotEmpty()
+  @MinLength(2)
+  @MaxLength(120)
+  @Matches(TEXT_PATTERN, { message: 'name contains invalid characters' })
   name: string;
 
   // The Tally ledger name, when it differs from the name
   @IsOptional()
+  @Transform(tidy)
   @IsString()
   @IsNotEmpty()
+  @MaxLength(120)
+  @Matches(TEXT_PATTERN, { message: 'tallyName contains invalid characters' })
   tallyName?: string;
 
   @IsEnum(CustomerType)
@@ -239,12 +254,18 @@ export class CreateCustomerDto {
   })
   gstin?: string;
 
+  @Transform(tidy)
   @IsString()
   @IsNotEmpty()
+  @MaxLength(300)
+  @Matches(TEXT_PATTERN, { message: 'address contains invalid characters' })
   address: string;
 
+  @Transform(tidy)
   @IsString()
   @IsNotEmpty()
+  @MaxLength(80)
+  @Matches(TEXT_PATTERN, { message: 'area contains invalid characters' })
   area: string;
 
   @Matches(/^[1-9][0-9]{5}$/, { message: 'pincode must be a valid 6-digit PIN code' })
@@ -258,6 +279,7 @@ export class CreateCustomerDto {
 
   @IsString()
   @IsNotEmpty()
+  @Matches(PHONE_PATTERN, { message: 'phone: digits, spaces or dashes, 7 to 20' })
   phone: string;
 
   @Matches(/^[0-9]{2}$/, { message: 'stateCode must be a 2-digit GST state code' })
@@ -287,10 +309,31 @@ export class CreateCustomerDto {
 
 export class UpdateCustomerDto extends PartialType(OmitType(CreateCustomerDto, ['code'] as const)) {}
 
+/**
+ * The fields an edit may clear with null. PartialType's IsOptional lets null past the validation pipe for every field, and
+ * the other columns are NOT NULL, so `{ name: null }` reached the database as a 500 (found by the API test, 18 Nov 2026).
+ */
+export const CLEARABLE_CUSTOMER_FIELDS: readonly string[] = ['tallyName', 'gstin', 'email'];
+
+/** The fields of an edit sent as null that may not be cleared: each is a 400 like the validation pipe's. */
+export function nullFieldsOf(dto: object): string[] {
+  return Object.entries(dto)
+    .filter(([field, value]) => value === null && !CLEARABLE_CUSTOMER_FIELDS.includes(field))
+    .map(([field]) => field);
+}
+
 export class UpdateCustomerEmailDto {
   // A valid email; blank or null clears it. Lower-cased, as the demo
   @Transform(({ value }) => normaliseEmail(value) ?? null)
   @ValidateIf((o) => o.email !== null)
   @IsEmail({}, { message: 'Enter a valid e-mail address' })
   email: string | null;
+}
+
+/** A customer CSV's text (the same 1 MB as the opening imports). */
+export class PreviewCustomerImportDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(1_000_000)
+  csv: string;
 }

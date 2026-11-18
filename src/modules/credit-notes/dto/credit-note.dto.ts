@@ -141,6 +141,15 @@ export class ReverseCreditNoteDto {
 
 export const CREDIT_NOTE_SORT_COLUMNS = ['createdAt', 'issuedAt', 'total'] as const;
 
+/**
+ * The return flag (customer:return_flag_ack): goods credited that the godown found not received.
+ *   OPEN: an issued note whose return the godown signed off with goods not received (goodsStage NOT_RECEIVED), and nobody
+ *         has acknowledged it yet. A reversed note is left out: its credit is undone, so nothing is owed for the goods.
+ *   ACKNOWLEDGED: goods not received, and the flag was acknowledged (flagAckAt set), whatever the note's status since.
+ */
+export const CREDIT_NOTE_FLAGS = ['OPEN', 'ACKNOWLEDGED'] as const;
+export type CreditNoteFlag = (typeof CREDIT_NOTE_FLAGS)[number];
+
 export class ListCreditNotesQueryDto extends PaginationQueryDto {
   // Over the note's number and its invoice's number
   @SearchText()
@@ -157,6 +166,11 @@ export class ListCreditNotesQueryDto extends PaginationQueryDto {
 
   @FilterId()
   orderId?: string;
+
+  // The supervisor's queue: flag=OPEN lists goods credited but neither received nor acknowledged (CREDIT_NOTE_FLAGS)
+  @IsOptional()
+  @IsIn(CREDIT_NOTE_FLAGS)
+  flag?: CreditNoteFlag;
 
   // Business dates, on createdAt
   @BusinessDate()

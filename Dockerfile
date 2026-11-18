@@ -1,4 +1,4 @@
-FROM node:22-alpine AS builder
+FROM node:26-alpine AS builder
 
 RUN apk add --no-cache openssl
 
@@ -14,7 +14,7 @@ COPY . .
 RUN npx prisma generate
 RUN npm run build
 
-FROM node:22-alpine AS runner
+FROM node:26-alpine AS runner
 
 RUN apk add --no-cache openssl
 
@@ -35,6 +35,8 @@ COPY --from=builder /app/tsconfig.json ./
 # Not root. storage/ is the one place a service writes, and a mounted volume replaces it
 RUN mkdir -p /app/storage && chown node:node /app/storage
 USER node
+ARG APP_VERSION=dev
+ENV APP_VERSION=${APP_VERSION}
 
 EXPOSE 4002
 

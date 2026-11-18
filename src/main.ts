@@ -69,7 +69,7 @@ async function bootstrap() {
     const config = new DocumentBuilder()
       .setTitle('Choice ERP: Customer & Receivables Service')
       .setDescription('Customer master, credit standing, bill-wise ledger, collections, receipts and counter cash desk APIs')
-      .setVersion('0.0.1')
+      .setVersion(SERVICE_METADATA.version)
       .addBearerAuth()
       .addCookieAuth('access_token')
       .build();
@@ -78,7 +78,7 @@ async function bootstrap() {
   }
 
   await app.listen(port, '0.0.0.0');
-  logger.log(`🚀 customer-receivables-service running on port ${port} [Fastify Engine]`);
+  logger.log(`customer-receivables-service running on port ${port} [Fastify Engine]`);
 }
 
 bootstrap().catch((err: Error) => {

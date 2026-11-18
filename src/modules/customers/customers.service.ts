@@ -11,6 +11,7 @@ import {
   AssignCustomerOwnerDto,
   CustomerLedgerQueryDto,
   TallyGroupSyncedDto,
+  nullFieldsOf,
 } from './dto/customer.dto';
 import { buildPaginatedResponse } from '../../common/dto/pagination.dto';
 import { dateRange, orderByStable, searchAcross } from '../../common/dto/list-query';
@@ -25,6 +26,7 @@ import {
   UNASSIGNED_OWNER,
 } from '../../common/constants/business.constants';
 import { RequestUser } from '../../common/decorators/current-user.decorator';
+import { changesOf, CustomerFields, describeChanges, FieldChange, fieldsOf, gstinMatchesState } from './customer-master.rules';
 
 /** Customer e-mail is stored and compared lower-cased, as the demo; the DTOs do it too, this covers any other caller. */
 const emailOf = <T extends string | null | undefined>(email: T): T => (typeof email === 'string' ? (email.trim().toLowerCase() as T) : email);
@@ -51,9 +53,12 @@ const LEDGER_CURSOR_SORT = 'ledger';
 const byteOrder = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 const compareLedger = (a: LedgerMove, b: LedgerMove) => a.at.getTime() - b.at.getTime() || byteOrder(a.kind, b.kind) || byteOrder(a.id, b.id);
 
-/** The cursor carries the last row's at and "<kind>:<id>". A kind never holds a colon, so the first one splits them. */
-function decodeLedgerCursor(cursor: string): LedgerMove {
-  const position = decodeCursor(cursor, LEDGER_CURSOR_SORT, 'asc');
+/**
+ * The cursor carries the last row's at and "<kind>:<id>". A kind never holds a colon, so the first one splits them. It holds
+ * the order it was made for: an oldest-first cursor sent with entriesOrder=desc is refused, and the other way round.
+ */
+function decodeLedgerCursor(cursor: string, order: 'asc' | 'desc'): LedgerMove {
+  const position = decodeCursor(cursor, LEDGER_CURSOR_SORT, order);
   const split = position.id.indexOf(':');
   const kind = split > 0 ? position.id.slice(0, split) : '';
   const id = position.id.slice(split + 1);
@@ -90,6 +95,8 @@ const afterPosition = (p: LedgerMove) =>
   Prisma.sql`(m.at > ${p.at.toISOString()}::timestamp OR (m.at = ${p.at.toISOString()}::timestamp AND (m.kind COLLATE "C" > ${p.kind} OR (m.kind = ${p.kind} AND m.id COLLATE "C" > ${p.id}))))`;
 const atOrBeforePosition = (p: LedgerMove) =>
   Prisma.sql`(m.at < ${p.at.toISOString()}::timestamp OR (m.at = ${p.at.toISOString()}::timestamp AND (m.kind COLLATE "C" < ${p.kind} OR (m.kind = ${p.kind} AND m.id COLLATE "C" <= ${p.id}))))`;
+const beforePosition = (p: LedgerMove) =>
+  Prisma.sql`(m.at < ${p.at.toISOString()}::timestamp OR (m.at = ${p.at.toISOString()}::timestamp AND (m.kind COLLATE "C" < ${p.kind} OR (m.kind = ${p.kind} AND m.id COLLATE "C" < ${p.id}))))`;
 
 
 // A2 default: a Lulu account bills on Lulu, retail and walk-in on Retail, the rest on Institutional
@@ -155,74 +162,117 @@ export class CustomersService {
     return this.toCustomerView(customer, overdue, rules);
   }
 
-  async createCustomer(companyId: string, dto: CreateCustomerDto) {
-    const existing = await this.prisma.customer.findUnique({ where: { companyId_code: { companyId, code: dto.code } } });
-    if (existing) {
-      throw new ConflictException({
-        error: ERROR_CODES.CUSTOMER_CODE_EXISTS,
-        message: `Customer code ${dto.code} is already in use`,
+  async createCustomer(user: RequestUser, companyId: string, dto: CreateCustomerDto) {
+    const { code, ...rest } = dto;
+    const fields: CustomerFields = {
+      ...rest,
+      tallyName: dto.tallyName ?? null,
+      gstin: dto.gstin ?? null,
+      email: emailOf(dto.email) ?? null,
+    };
+    if (!gstinMatchesState(fields.gstin, fields.stateCode)) throw this.gstinStateMismatch(fields.gstin!, fields.stateCode);
+    try {
+      const customer = await this.prisma.$transaction(async (tx) => {
+        if (await tx.customer.findUnique({ where: { companyId_code: { companyId, code } }, select: { id: true } })) throw this.codeExists(code);
+        return this.insertCustomer(tx, user, companyId, code, fields, 'added');
       });
+      return this.toCustomerView(customer, new Map(), await this.creditStanding.rules(companyId));
+    } catch (err) {
+      // Two people adding the same code at once: the unique key decides
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') throw this.codeExists(code);
+      throw err;
     }
+  }
 
-    const channel = inferChannel(dto);
-    const customer = await this.prisma.customer.create({
+  /**
+   * Adds a customer with its audit line, in the caller's transaction (the page and the import both add here). The channel
+   * and its invoice series follow the type and name (A2); outstanding starts at zero.
+   */
+  async insertCustomer(tx: Prisma.TransactionClient, user: RequestUser, companyId: string, code: string, fields: CustomerFields, how: string) {
+    const channel = inferChannel(fields);
+    const row = await tx.customer.create({
+      data: { ...fields, code, companyId, channel, seriesPrefix: seriesPrefixFor(companyId, channel), currentOutstanding: ZERO },
+    });
+    await tx.customerAuditLog.create({
       data: {
-        ...dto,
         companyId,
-        channel,
-        seriesPrefix: seriesPrefixFor(companyId, channel),
-        email: emailOf(dto.email) ?? null,
-        gstin: dto.gstin ?? null,
-        currentOutstanding: ZERO,
+        customerId: row.id,
+        actorId: user.id,
+        actorRole: user.roleCode ?? 'UNKNOWN',
+        action: CUSTOMER_AUDIT_ACTIONS.CUSTOMER_CREATED,
+        detail: `${row.name} (${row.code}) ${how}: ${row.customerType}, ${row.channel} series ${row.seriesPrefix}, credit ${row.creditLimit.toFixed(2)} for ${row.creditDays} days${row.gstin ? `, GSTIN ${row.gstin}` : ''}`,
       },
     });
-    return this.toCustomerView(customer, new Map(), await this.creditStanding.rules(companyId));
+    return row;
   }
 
   async updateCustomer(user: RequestUser, companyId: string, id: string, dto: UpdateCustomerDto) {
+    // Only tallyName, gstin and email may be cleared; any other field sent as null is refused like a validation error
+    const nulls = nullFieldsOf(dto);
+    if (nulls.length) throw new BadRequestException({ error: 'Bad Request', message: nulls.map((field) => `${field} cannot be empty`) });
     const current = await this.findOrThrow(companyId, id);
     // Named fields, never the DTO: outstanding, series, channel, owner and sister company move only through their own rules
-    const data: Prisma.CustomerUpdateInput = {
-      name: dto.name,
-      tallyName: dto.tallyName,
-      customerType: dto.customerType,
-      gstin: dto.gstin,
-      address: dto.address,
-      area: dto.area,
-      pincode: dto.pincode,
-      distanceKm: dto.distanceKm,
-      phone: dto.phone,
-      stateCode: dto.stateCode,
-      creditLimit: dto.creditLimit,
-      creditDays: dto.creditDays,
-      defaultPriceLevel: dto.defaultPriceLevel,
-      email: emailOf(dto.email),
+    const before = fieldsOf(current);
+    const pick = <K extends keyof CustomerFields>(k: K, v: CustomerFields[K] | undefined): CustomerFields[K] => (v === undefined ? before[k] : v);
+    const after: CustomerFields = {
+      name: pick('name', dto.name),
+      tallyName: pick('tallyName', dto.tallyName),
+      customerType: pick('customerType', dto.customerType),
+      gstin: pick('gstin', dto.gstin),
+      address: pick('address', dto.address),
+      area: pick('area', dto.area),
+      pincode: pick('pincode', dto.pincode),
+      stateCode: pick('stateCode', dto.stateCode),
+      distanceKm: pick('distanceKm', dto.distanceKm),
+      phone: pick('phone', dto.phone),
+      email: pick('email', emailOf(dto.email)),
+      creditLimit: pick('creditLimit', dto.creditLimit),
+      creditDays: pick('creditDays', dto.creditDays),
+      defaultPriceLevel: pick('defaultPriceLevel', dto.defaultPriceLevel),
     };
-    // The same audit line PUT /:id/email writes, and one for credit terms: a higher limit approves orders
-    const changes = [
-      dto.creditLimit !== undefined && !current.creditLimit.equals(dto.creditLimit) ? `credit limit ${current.creditLimit.toFixed(2)} → ${dto.creditLimit.toFixed(2)}` : null,
-      dto.creditDays !== undefined && current.creditDays !== dto.creditDays ? `credit days ${current.creditDays} → ${dto.creditDays}` : null,
-      dto.defaultPriceLevel !== undefined && current.defaultPriceLevel !== dto.defaultPriceLevel ? `price level ${current.defaultPriceLevel} → ${dto.defaultPriceLevel}` : null,
-    ].filter(Boolean);
-    const emailChanged = dto.email !== undefined && current.email !== emailOf(dto.email);
+    if (!gstinMatchesState(after.gstin, after.stateCode)) throw this.gstinStateMismatch(after.gstin!, after.stateCode);
     const customer = await this.prisma.$transaction(async (tx) => {
-      const row = await tx.customer.update({ where: { id }, data, include: { owner: true } });
-      const audit = { companyId, customerId: id, actorId: user.id, actorRole: user.roleCode ?? 'UNKNOWN' };
-      if (emailChanged) {
-        await tx.customerAuditLog.create({
-          data: { ...audit, action: CUSTOMER_AUDIT_ACTIONS.CUSTOMER_EMAIL_CHANGED, detail: `${current.name} (${current.code}): ${current.email ?? '—'} → ${emailOf(dto.email)}` },
-        });
-      }
-      if (changes.length > 0) {
-        await tx.customerAuditLog.create({
-          data: { ...audit, action: CUSTOMER_AUDIT_ACTIONS.CREDIT_TERMS_CHANGED, detail: `${current.name} (${current.code}): ${changes.join(', ')}` },
-        });
-      }
+      const row = await tx.customer.update({ where: { id }, data: after, include: { owner: true } });
+      await this.auditChanges(tx, user, companyId, current, changesOf(before, after), null);
       return row;
     });
 
     const [overdue, rules] = await Promise.all([this.creditStanding.loadOpenBills([id]), this.creditStanding.rules(companyId)]);
     return this.toCustomerView(customer, overdue, rules);
+  }
+
+  /**
+   * The audit lines for an edit: the e-mail and the credit terms keep their own actions (a higher limit approves orders,
+   * reports read them), every other field goes on one CUSTOMER_EDITED line with old and new values.
+   */
+  async auditChanges(tx: Prisma.TransactionClient, user: RequestUser, companyId: string, current: Customer, changes: FieldChange[], via: string | null) {
+    if (!changes.length) return;
+    const audit = { companyId, customerId: current.id, actorId: user.id, actorRole: user.roleCode ?? 'UNKNOWN' };
+    const who = `${current.name} (${current.code})`;
+    const tail = via ? ` (${via})` : '';
+    const email = changes.find((c) => c.field === 'email');
+    const terms = changes.filter((c) => c.field === 'creditLimit' || c.field === 'creditDays' || c.field === 'defaultPriceLevel');
+    const rest = changes.filter((c) => c !== email && !terms.includes(c));
+    if (email) {
+      await tx.customerAuditLog.create({ data: { ...audit, action: CUSTOMER_AUDIT_ACTIONS.CUSTOMER_EMAIL_CHANGED, detail: `${who}: ${email.from ?? '—'} → ${email.to ?? '—'}${tail}` } });
+    }
+    if (terms.length) {
+      await tx.customerAuditLog.create({ data: { ...audit, action: CUSTOMER_AUDIT_ACTIONS.CREDIT_TERMS_CHANGED, detail: `${who}: ${describeChanges(terms)}${tail}` } });
+    }
+    if (rest.length) {
+      await tx.customerAuditLog.create({ data: { ...audit, action: CUSTOMER_AUDIT_ACTIONS.CUSTOMER_EDITED, detail: `${who}: ${describeChanges(rest)}${tail}` } });
+    }
+  }
+
+  codeExists(code: string) {
+    return new ConflictException({ error: ERROR_CODES.CUSTOMER_CODE_EXISTS, message: `Customer code ${code} is already in use` });
+  }
+
+  gstinStateMismatch(gstin: string, stateCode: string) {
+    return new BadRequestException({
+      error: ERROR_CODES.GSTIN_STATE_MISMATCH,
+      message: `GSTIN ${gstin} is from state ${gstin.slice(0, 2)}, but the state code is ${stateCode}. The first two digits of a GSTIN are its state.`,
+    });
   }
 
   async updateEmail(user: RequestUser, companyId: string, id: string, input: UpdateCustomerEmailDto) {
@@ -497,29 +547,47 @@ export class CustomersService {
    * One page of entries at a time (AGENT.md §3.3), in the order (at, kind, id): the rows after the cursor, or from `from`,
    * and before the end of `to`, limit + 1 from each source, merged. The page starts from openingBalance, a SUM of
    * everything before it, so no request reads the customer's whole history. closingBalance is currentOutstanding.
+   *
+   * entriesOrder=desc reads the same rows newest first: the rows before the cursor (or before the end of `to`) and from
+   * `from`. The newest row's balance is the SUM of everything up to that bound, and each older row's balance is the one above
+   * it less that row's movement, so every row still shows the balance after it. openingBalance stays the balance before the
+   * page's oldest entry, in either order.
    */
   private async runningLedger(companyId: string, customer: CustomerWithOwner, query: CustomerLedgerQueryDto) {
     const limit = query.limit;
+    const order = query.entriesOrder ?? 'asc';
+    const newestFirst = order === 'desc';
     const range = dateRange(query.from, query.to);
-    const after = query.cursor !== undefined ? decodeLedgerCursor(query.cursor) : undefined;
+    const position = query.cursor !== undefined ? decodeLedgerCursor(query.cursor, order) : undefined;
+    const after = newestFirst ? undefined : position;
     const from = after ? undefined : range?.gte;
-    const before = range?.lt;
+    // Newest first, the cursor is the upper bound and replaces the end of `to`, which the first page already applied
+    const beforeAt = newestFirst ? position : undefined;
+    const before = beforeAt ? undefined : range?.lt;
     const start = after ? afterPosition(after) : from ? Prisma.sql`m.at >= ${from.toISOString()}::timestamp` : Prisma.sql`TRUE`;
-    const end = before ? Prisma.sql`m.at < ${before.toISOString()}::timestamp` : Prisma.sql`TRUE`;
+    const end = beforeAt ? beforePosition(beforeAt) : before ? Prisma.sql`m.at < ${before.toISOString()}::timestamp` : Prisma.sql`TRUE`;
+    const sorting = newestFirst ? Prisma.sql`m.at DESC, m.kind COLLATE "C" DESC, m.id COLLATE "C" DESC` : Prisma.sql`m.at, m.kind COLLATE "C", m.id COLLATE "C"`;
+
+    // The customer-side SUM a balance starts from: oldest first, everything before the page; newest first, everything up to
+    // the page's upper bound, which is the balance after its newest row
+    const movedUpTo = newestFirst ? true : !!(after || from);
+    const movedBound = newestFirst ? end : after ? atOrBeforePosition(after) : from ? Prisma.sql`m.at < ${from.toISOString()}::timestamp` : Prisma.sql`TRUE`;
+    const invoicedUpTo = newestFirst ? (beforeAt ? { beforePosition: beforeAt } : before ? { before } : { everything: true }) : { position: after, before: from };
 
     const [moves, invoices, movedBefore, invoicedBefore, openMap, rules, credits, unsettled] = await Promise.all([
       this.prisma.$queryRaw<LedgerMove[]>`
         SELECT m.at, m.kind, m.id FROM (${ledgerMoves(companyId, customer.id)}) m
          WHERE ${start} AND ${end}
-         ORDER BY m.at, m.kind COLLATE "C", m.id COLLATE "C"
+         ORDER BY ${sorting}
          LIMIT ${limit + 1}`,
-      this.orders.ledgerInvoices(companyId, customer.id, { after, from, before }, limit + 1),
-      after || from
+      newestFirst
+        ? this.orders.ledgerInvoicesNewestFirst(companyId, customer.id, { beforePosition: beforeAt, before, from }, limit + 1)
+        : this.orders.ledgerInvoices(companyId, customer.id, { after, from, before }, limit + 1),
+      movedUpTo
         ? this.prisma.$queryRaw<{ total: Prisma.Decimal | null }[]>`
-            SELECT SUM(m.amount) AS total FROM (${ledgerMoves(companyId, customer.id)}) m
-             WHERE ${after ? atOrBeforePosition(after) : Prisma.sql`m.at < ${from!.toISOString()}::timestamp`}`
+            SELECT SUM(m.amount) AS total FROM (${ledgerMoves(companyId, customer.id)}) m WHERE ${movedBound}`
         : Promise.resolve([{ total: null }]),
-      this.orders.ledgerInvoicesTotal(companyId, customer.id, { position: after, before: from }),
+      this.orders.ledgerInvoicesTotal(companyId, customer.id, invoicedUpTo),
       this.creditStanding.loadOpenBills([customer.id]),
       this.creditStanding.rules(companyId),
       // Credit still on the account, note by note, oldest first
@@ -530,18 +598,18 @@ export class CustomersService {
       this.orders.unsettledInvoices(companyId, customer.id),
     ]);
 
-    // Merge the two sources in the ledger order and keep limit + 1, so cursorPage knows whether more follow
+    // Merge the two sources in the page's order and keep limit + 1, so cursorPage knows whether more follow
     const merged: LedgerMove[] = [
       ...moves.map((m) => ({ at: m.at, kind: m.kind, id: m.id })),
       ...invoices.map((o) => ({ at: o.invoicedAt, kind: 'INVOICE', id: o.orderId })),
     ]
-      .sort(compareLedger)
+      .sort(newestFirst ? (a, b) => compareLedger(b, a) : compareLedger)
       .slice(0, limit + 1);
     const page = cursorPage(
       merged.map((m) => ({ at: m.at, kind: m.kind, rowId: m.id, id: `${m.kind}:${m.id}` })),
       limit,
       LEDGER_CURSOR_SORT,
-      'asc',
+      order,
       (m) => m.at.toISOString(),
     );
 
@@ -602,23 +670,31 @@ export class CustomersService {
       }
     }
 
-    const openingBalance = new Prisma.Decimal(movedBefore[0]?.total ?? 0).plus(invoicedBefore);
-    let balance = openingBalance;
+    const startingSum = new Prisma.Decimal(movedBefore[0]?.total ?? 0).plus(invoicedBefore);
+    let balance = startingSum;
     const entries = rows.map((r) => {
+      if (newestFirst) {
+        // startingSum is the balance after the newest row; walking back, the balance before a row is the next row's after
+        const afterRow = balance;
+        balance = balance.minus(r.debit).plus(r.credit);
+        return { ...r, balance: toNumber(afterRow) };
+      }
       balance = balance.plus(r.debit).minus(r.credit);
       return { ...r, balance: toNumber(balance) };
     });
+    // The balance before the page's oldest entry: the starting SUM oldest first, what is left after walking back newest first
+    const openingBalance = newestFirst ? balance : startingSum;
 
     const open = openMap.get(customer.id) ?? [];
     const openBills = ageBills(open).map((b) => ({ ...b, bucket: ageBucket(b.overdueDays) }));
     return {
       customer: this.toCustomerView(customer, openMap, rules),
-      // The balance before the first entry of this page
+      // The balance before the oldest entry of this page (the first oldest first, the last newest first)
       openingBalance: toNumber(openingBalance),
       entries,
       // The balance today, whatever page or window was asked for
       closingBalance: toNumber(customer.currentOutstanding),
-      // Continues entries: send it as cursor for the next page of the running ledger
+      // Continues entries: send it as cursor, with the same entriesOrder, for the next page of the running ledger
       nextCursor: page.nextCursor,
       credits: credits.map((n) => ({ id: n.id, cnNo: n.cnNo, issuedAt: n.issuedAt?.toISOString() ?? null, total: toNumber(n.total), onAccount: toNumber(n.onAccount) })),
       creditOnAccount: toNumber(credits.reduce((acc, n) => acc.plus(n.onAccount), new Prisma.Decimal(0))),

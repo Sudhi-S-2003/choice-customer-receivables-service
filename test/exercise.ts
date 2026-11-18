@@ -7,12 +7,15 @@
  */
 import 'reflect-metadata';
 import * as assert from 'assert';
-import { readdirSync, readFileSync, statSync } from 'fs';
+import { spawnSync } from 'child_process';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
 import { join } from 'path';
 import { ForbiddenException, HttpException, Logger, ValidationPipe } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { CashBankKind, Prisma } from '@prisma/client';
 import { dec, ZERO } from '../src/common/utils/money.util';
+import { lineAmounts } from '../src/common/utils/gst-calc.util';
 import { businessDate, financialYearLabel, toDbDate } from '../src/common/utils/date.util';
 import { maskBankName } from '../src/common/utils/mask.util';
 import { CASH_RULES, ERROR_CODES, KAFKA_EVENTS } from '../src/common/constants/business.constants';
@@ -29,7 +32,20 @@ import { OfficeCashBookService } from '../src/modules/office-cash/office-cash-bo
 import { OfficeCashController } from '../src/modules/office-cash/office-cash.controller';
 import { OfficeCashService } from '../src/modules/office-cash/office-cash.service';
 import { ApprovePettyDto, CashToMdDto, ContraDto, RaisePettyDto, RejectPettyDto, ReverseVoucherDto, SaveBankDto, SaveHeadDto, SaveListItemDto } from '../src/modules/office-cash/dto/office-cash.dto';
-import { UpdateCustomerDto, UpdateCustomerEmailDto } from '../src/modules/customers/dto/customer.dto';
+import { nullFieldsOf, UpdateCustomerDto, UpdateCustomerEmailDto } from '../src/modules/customers/dto/customer.dto';
+import { CustomersService } from '../src/modules/customers/customers.service';
+import { CustomerImportService } from '../src/modules/customers/customer-import.service';
+import { CustomersController } from '../src/modules/customers/customers.controller';
+import { changesOf, csvRowOf, CUSTOMER_CSV_COLUMNS, describeChanges, gstinMatchesState, readCustomerRow } from '../src/modules/customers/customer-master.rules';
+import { CustomerLedgerQueryDto } from '../src/modules/customers/dto/customer.dto';
+import { AGE_BUCKETS, ageBucket } from '../src/modules/customers/ageing.util';
+import { ListCreditNotesQueryDto } from '../src/modules/credit-notes/dto/credit-note.dto';
+import { flagWhere } from '../src/modules/credit-notes/credit-notes.service';
+import { ReceivablesController } from '../src/modules/receivables/receivables.controller';
+import { ReceivablesOverviewQueryDto } from '../src/modules/receivables/dto/receivables.dto';
+import { bucketBounds } from '../src/modules/receivables/receivables.service';
+import { addDays, businessDayRange, daysOverdue, startOfBusinessToday } from '../src/common/utils/date.util';
+import { SERVICE_METADATA } from '../src/common/constants/service.constant';
 
 Logger.overrideLogger(false);
 
@@ -375,7 +391,7 @@ function world(opening = 10000) {
   const contra = (body: Partial<ContraDto>, user = ANJALI) => office.recordContra('CTL', user, { sourceRequestId: key(), type: 'DEPOSIT', amount: 1, ...body } as ContraDto);
   const petty = (amount: number, headId = 'head-01', paidTo = 'Crew', user = ANJALI) => office.raisePetty('CTL', user, { sourceRequestId: key(), headId, paidTo, amount });
   const openToday = () => counter.openCounter('CTL', ANJALI, { denominations: FLOAT });
-  return { prisma, db, office, counter, book, openingService, supplierPayments, balance, lines, events, auditTexts, cashToMd, contra, petty, openToday };
+  return { prisma, db, office, counter, book, logistics, openingService, supplierPayments, balance, lines, events, auditTexts, cashToMd, contra, petty, openToday };
 }
 
 async function refuses(run: () => unknown, status: number, code: string, message?: RegExp) {
@@ -857,8 +873,10 @@ async function main() {
     assert.strictEqual((await validates(UpdateCustomerEmailDto, { email: '   ' })).email, null);
     assert.strictEqual((await validates(UpdateCustomerDto, { email: 'Malabar@Gmail.com' })).email, 'malabar@gmail.com');
     await invalid(UpdateCustomerEmailDto, { email: 'NOT AN EMAIL' });
-    const migration = readFileSync(join(__dirname, '../prisma/migrations/20261109000200_customer_email_lowercase/migration.sql'), 'utf8');
-    assert.ok(/lower\(trim\("email"\)\)/.test(migration), 'existing rows are lower-cased');
+    // One migration since 18 Nov 2026 (0.0.3 starts from an empty database): no data step to lower-case old rows, and no
+    // unique index on an e-mail for lower-casing to collide with
+    const migration = readFileSync(join(__dirname, '../prisma/migrations/20261105000000_init/migration.sql'), 'utf8');
+    assert.ok(!/UNIQUE INDEX[^;]*"email"/.test(migration), 'no unique index holds an e-mail');
     const schema = readFileSync(join(__dirname, '../prisma/schema.prisma'), 'utf8');
     assert.ok(!/@@unique\([^)]*email/.test(schema), 'no unique key holds an e-mail, so lower-casing cannot collide');
   });
@@ -872,20 +890,21 @@ async function main() {
     assert.ok(/r\."createdAt"  AS created_at,\s+c\.reference    AS reference\s+FROM payment_components/.test(sql), 'reference is appended last');
   });
 
-  await check('Stage 3: FROM_TALLY is labelled, migrated additively, and tally_master_id is appended last on the five scanned views', async () => {
+  await check('Stage 3: FROM_TALLY is labelled, in the init migration, and the five scanned views end with tally_master_id, then tally_brought_in_by', async () => {
     const { OFFICE_CASH_KIND_LABEL } = await import('../src/modules/office-cash/office-cash.service');
     assert.strictEqual(OFFICE_CASH_KIND_LABEL.FROM_TALLY, 'Entered in Tally');
-    const migration = readFileSync(join(__dirname, '../prisma/migrations/20261109200000_tally_bring_in/migration.sql'), 'utf8');
-    assert.match(migration, /ALTER TYPE "OfficeCashKind" ADD VALUE 'FROM_TALLY'/);
-    assert.ok(!/DROP|NOT NULL/.test(migration.replace(/--.*$/gm, '')), 'additive only: nullable columns, nothing dropped');
+    // One migration since 18 Nov 2026: the kind and the nullable Tally columns are in the tables init creates
+    const migration = readFileSync(join(__dirname, '../prisma/migrations/20261105000000_init/migration.sql'), 'utf8');
+    assert.match(migration, /CREATE TYPE "OfficeCashKind" AS ENUM \([^)]*'FROM_TALLY'/);
     for (const table of ['receipts', 'credit_notes', 'md_cash_vouchers', 'contra_vouchers', 'petty_vouchers']) {
-      assert.match(migration, new RegExp(`ALTER TABLE "${table}"[^;]*"tallyMasterId" INTEGER[^;]*"tallyVoucherNo" TEXT`), table);
+      assert.match(migration, new RegExp(`CREATE TABLE "${table}" \\([^;]*"tallyMasterId" INTEGER,[^;]*"tallyVoucherNo" TEXT,`), table);
     }
     const sql = readFileSync(join(__dirname, '../prisma/sql/contract-views.sql'), 'utf8');
     for (const [view, table] of [['v_tally_receipts', 'receipts'], ['v_tally_credit_notes', 'credit_notes'], ['v_tally_md_vouchers', 'md_cash_vouchers'], ['v_tally_contra_vouchers', 'contra_vouchers'], ['v_tally_petty_vouchers', 'petty_vouchers']]) {
       const start = sql.indexOf(`CREATE OR REPLACE VIEW ${view} AS`);
       const body = sql.slice(start, sql.indexOf(';', start));
-      assert.ok(new RegExp(`AS tally_master_id\\s+FROM ${table} [a-z]$`).test(body.trim()), `${view} ends with tally_master_id`);
+      // Who brought it in (for the linked Tally job) is appended after tally_master_id: no column moves
+      assert.ok(new RegExp(`AS tally_master_id,\\s+[a-z]\\."tallyBroughtInBy"\\s+AS tally_brought_in_by\\s+FROM ${table} [a-z]$`).test(body.trim()), `${view} ends with tally_master_id, then tally_brought_in_by`);
     }
     // v_customer_bills keeps its regex anchors: the expressions of customer_bills_ref_serial_idx
     assert.ok(sql.includes(`substring(b.ref FROM '^([^-/]+)-[0-9]+/[^/]+$') AS ref_prefix`));
@@ -1118,14 +1137,15 @@ async function main() {
     const views = readFileSync(join(process.cwd(), 'prisma', 'sql', 'contract-views.sql'), 'utf8');
     assert.ok(views.includes('v_analytics_office_cash_entries') && views.includes('v_analytics_petty_vouchers'));
     assert.ok(!views.includes(oldName));
-    const migration = readFileSync(join(process.cwd(), 'prisma', 'migrations', '20261107000100_office_cash', 'migration.sql'), 'utf8');
+    const migration = readFileSync(join(process.cwd(), 'prisma', 'migrations', '20261105000000_init', 'migration.sql'), 'utf8');
     assert.match(migration, /CHECK \("balance" >= 0\)/);
   });
 
   // ----------------------------------------------------------------
   await check('data access: the credit note list by issuedAt has a NULLS LAST index; open-bill reads say pending > 0 literally', async () => {
-    const sql = readFileSync(join(process.cwd(), 'prisma', 'migrations', '20261110100000_nulls_last_keyset_indexes', 'migration.sql'), 'utf8');
-    assert.match(sql, /DROP INDEX "credit_notes_companyId_issuedAt_idx";/);
+    // The one migration (18 Nov 2026): the hand-kept keyset index is at the end of init, and no plain one beside it
+    const sql = readFileSync(join(process.cwd(), 'prisma', 'migrations', '20261105000000_init', 'migration.sql'), 'utf8');
+    assert.doesNotMatch(sql, /CREATE INDEX "credit_notes_companyId_issuedAt_idx"/);
     assert.match(sql, /CREATE INDEX "credit_notes_companyId_issuedAt_nulls_last_id_idx" ON "credit_notes"\("companyId", "issuedAt" DESC NULLS LAST, "id" DESC\);/);
     // The partial open-bill indexes stay, with no full ("companyId", "dueDate") index restored beside them
     assert.doesNotMatch(sql, /CREATE INDEX "customer_bills_companyId_dueDate_idx"/);
@@ -1145,6 +1165,375 @@ async function main() {
       const body = new RegExp(`CREATE OR REPLACE VIEW ${view} AS([\\s\\S]*?);`).exec(views)![1];
       assert.match(body, new RegExp(`${alias}\\."tallyMasterId"\\s+AS tally_master_id,\\s+${alias}\\."tallyBroughtInBy"\\s+AS tally_brought_in_by\\s+FROM ${table} ${alias}$`), view);
     }
+  });
+
+  // ---------------------------------------------------------------- the customer master (18 Nov 2026)
+  await check('customer master routes: add, edit, export and import need customer:manage; reading needs customer:read', () => {
+    const meta = (name: string) => Reflect.getMetadata(PERMISSIONS_KEY, (CustomersController.prototype as any)[name]);
+    for (const name of ['createCustomer', 'updateCustomer', 'exportCustomers', 'sampleCustomers', 'previewCustomerImport', 'importCustomers']) {
+      assert.deepStrictEqual(meta(name), [PERMISSIONS.CUSTOMER_MANAGE], name);
+    }
+    assert.deepStrictEqual(meta('searchCustomers'), [PERMISSIONS.CUSTOMER_READ]);
+    // The static paths come before :id, so "export.csv" or "import" is never read as a customer id
+    const source = readFileSync(join(process.cwd(), 'src', 'modules', 'customers', 'customers.controller.ts'), 'utf8');
+    for (const path of ["@Get('export.csv')", "@Get('sample.csv')", "@Post('import/preview')", "@Post('import')"]) assert.ok(source.indexOf(path) < source.indexOf("@Get(':id')"), path);
+  });
+
+  await check('a GSTIN must come from the customer\'s state; a CSV row reads like the form, a blank cell keeps the value', () => {
+    assert.strictEqual(gstinMatchesState('32ABCDE1234F1Z5', '32'), true);
+    assert.strictEqual(gstinMatchesState('29ABCDE1234F1Z5', '32'), false);
+    assert.strictEqual(gstinMatchesState(null, '32'), true);
+    const cells = (values: Partial<Record<string, string>>) => (column: string) => values[column] ?? '';
+    const fresh = readCustomerRow(cells({ code: 'C-9', name: 'Hotel  Sea   Pearl', customer_type: 'horeca', address: 'Beach Rd', area: 'Kovalam', pincode: '695527', state_code: '32', phone: '+91 98470 12345', credit_limit: '₹50,000', credit_days: '15', price_level: 'Cash & Carry' }), null);
+    assert.ok(fresh.ok, !fresh.ok ? fresh.error : '');
+    assert.deepStrictEqual(fresh.ok && [fresh.fields.name, fresh.fields.customerType, fresh.fields.creditLimit, fresh.fields.defaultPriceLevel, fresh.fields.distanceKm], ['Hotel Sea Pearl', 'HORECA', 50000, 'CASH_AND_CARRY', 0]);
+    const missing = readCustomerRow(cells({ code: 'C-9', name: 'Hotel Sea Pearl' }), null);
+    assert.ok(!missing.ok && /needs customer_type, address, area, pincode, state_code, phone, credit_limit, credit_days/.test(missing.error));
+    const existing = {
+      name: 'Hotel Sea Pearl', tallyName: null, customerType: 'HORECA' as const, gstin: null, address: 'Beach Rd', area: 'Kovalam', pincode: '695527', stateCode: '32',
+      distanceKm: 12, phone: '+91 98470 12345', email: null, creditLimit: 50000, creditDays: 15, defaultPriceLevel: 'INSTITUTIONAL' as const,
+    };
+    const kept = readCustomerRow(cells({ code: 'C-9', credit_days: '30' }), existing);
+    assert.ok(kept.ok);
+    const changes = kept.ok ? changesOf(existing, kept.fields) : [];
+    assert.strictEqual(describeChanges(changes), 'Credit days 15 → 30');
+    assert.ok(!readCustomerRow(cells({ code: 'C-9', pincode: '012345' }), existing).ok, 'a PIN code cannot start with 0');
+    assert.ok(!readCustomerRow(cells({ code: 'C-9', customer_type: 'hotel' }), existing).ok, 'not a type');
+    assert.ok(!readCustomerRow(cells({ code: 'C-9', credit_days: '400' }), existing).ok, 'over a year of credit');
+    // The export writes each customer as a row the import reads back unchanged
+    const row = csvRowOf('C-9', existing);
+    const back = readCustomerRow((column) => String(row[CUSTOMER_CSV_COLUMNS.indexOf(column as never)] ?? ''), existing);
+    assert.ok(back.ok && changesOf(existing, back.fields).length === 0);
+  });
+
+  await check('a customer edit is audited field by field: e-mail and credit terms on their own lines, the rest on CUSTOMER_EDITED', () => {
+    const source = readFileSync(join(process.cwd(), 'src', 'modules', 'customers', 'customers.service.ts'), 'utf8');
+    assert.match(source, /CUSTOMER_AUDIT_ACTIONS\.CUSTOMER_EMAIL_CHANGED/);
+    assert.match(source, /CUSTOMER_AUDIT_ACTIONS\.CREDIT_TERMS_CHANGED/);
+    assert.match(source, /CUSTOMER_AUDIT_ACTIONS\.CUSTOMER_EDITED/);
+    assert.match(source, /CUSTOMER_AUDIT_ACTIONS\.CUSTOMER_CREATED/);
+    assert.match(source, /if \(!gstinMatchesState\(after\.gstin, after\.stateCode\)\)/);
+    const importer = readFileSync(join(process.cwd(), 'src', 'modules', 'customers', 'customer-import.service.ts'), 'utf8');
+    assert.match(importer, /this\.customers\.insertCustomer\(tx, user, companyId, c\.code, c\.fields/);
+    assert.match(importer, /this\.customers\.auditChanges\(tx, user, companyId, u\.customer, u\.changes/);
+    assert.match(importer, /CUSTOMER_AUDIT_ACTIONS\.CUSTOMERS_IMPORTED/);
+  });
+
+  // Every GST rate the business uses (the owner, 18 Nov 2026), worked out by hand on one ₹10.10 line (credit notes and
+  // counter sales split tax with this util)
+  await check('every GST rate, 0, 5, 12, 18, 28 and 40%, splits into CGST and SGST or IGST to the paisa', () => {
+    const expected: Record<number, { half: string; igst: string }> = {
+      0: { half: '0.00', igst: '0.00' },
+      5: { half: '0.25', igst: '0.51' },
+      12: { half: '0.61', igst: '1.21' },
+      18: { half: '0.91', igst: '1.82' },
+      28: { half: '1.41', igst: '2.83' },
+      40: { half: '2.02', igst: '4.04' },
+    };
+    for (const rate of [0, 5, 12, 18, 28, 40]) {
+      const within = lineAmounts(1, '10.10', rate, false);
+      assert.deepStrictEqual([within.cgstAmount.toFixed(2), within.sgstAmount.toFixed(2), within.igstAmount.toFixed(2)], [expected[rate].half, expected[rate].half, '0.00'], `${rate}% within the state`);
+      const across = lineAmounts(1, '10.10', rate, true);
+      assert.deepStrictEqual([across.cgstAmount.toFixed(2), across.sgstAmount.toFixed(2), across.igstAmount.toFixed(2)], ['0.00', '0.00', expected[rate].igst], `${rate}% across states`);
+    }
+  });
+
+  await check('an edit refuses null for every field that cannot be cleared (400, before any read); tallyName, gstin and email may be cleared', async () => {
+    // Found by the API test (18 Nov 2026): { name: null } passed PartialType's IsOptional and reached the NOT NULL column as a 500
+    const pipe = new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true });
+    const svc = Object.create(CustomersService.prototype) as any;
+    let reads = 0;
+    svc.findOrThrow = async () => {
+      reads += 1;
+      throw new Error('read the customer before refusing the nulls');
+    };
+    const user = { id: 'usr-arun', roleCode: 'ADMIN', permissions: ['*'] } as unknown as RequestUser;
+    for (const field of ['name', 'customerType', 'address', 'area', 'pincode', 'distanceKm', 'phone', 'stateCode', 'creditLimit', 'creditDays', 'defaultPriceLevel']) {
+      const dto = await pipe.transform({ [field]: null }, { type: 'body', metatype: UpdateCustomerDto });
+      await refuses(() => svc.updateCustomer(user, 'CTL', 'cust-001', dto), 400, 'Bad Request', new RegExp(`${field} cannot be empty`));
+    }
+    assert.strictEqual(reads, 0);
+    assert.deepStrictEqual(nullFieldsOf({ name: null, gstin: null, tallyName: null, email: null, area: 'Kakkanad' }), ['name']);
+    assert.deepStrictEqual(nullFieldsOf({ gstin: null, tallyName: null, email: null }), []);
+  });
+
+  await check('the customer export leaves out the sister company\'s own ledger, which the import refuses, so an unedited export imports', async () => {
+    const svc = Object.create(CustomerImportService.prototype) as any;
+    const wheres: any[] = [];
+    svc.prisma = {
+      customer: {
+        count: async ({ where }: any) => {
+          wheres.push(where);
+          return 0;
+        },
+        findMany: async ({ where }: any) => {
+          wheres.push(where);
+          return [];
+        },
+      },
+    };
+    await svc.exportCsv('CTL');
+    assert.strictEqual(wheres.length, 2);
+    for (const where of wheres) assert.deepStrictEqual({ companyId: where.companyId, sisterCompany: where.sisterCompany }, { companyId: 'CTL', sisterCompany: null });
+  });
+
+  // ---------------------------------------------------------------- The web client review of 19 Nov 2026
+  // The SQL itself (A1 flag, B14 summary, B6 overview, B7 ledger newest first, B8 receipt by id) is proved on a real PostgreSQL
+  // in test/credit-notes-exercise.ts; these are the parts that run without one.
+
+  /** Trips, receipts and handovers for GET /counter/my-cash: Ravi drives, Sunil collects some trips, Anjali is the counter. */
+  function cashWorld() {
+    const w = world();
+    const hours = (n: number) => new Date(Date.now() - n * 3600000);
+    const closedAt = hours(4);
+    const trip = (id: string, status: string, collectorId: string | null, closed: Date | null) => ({ id, companyId: 'CTL', tripNumber: `TRP-${id}`, status, routeName: 'Route A', vehicleReg: 'KL-01-1', driverId: 'usr-ravi', collectorId, closedAt: closed });
+    const trips: Record<string, any> = {
+      't-1': trip('t-1', 'TRIP_CLOSED', null, closedAt),
+      't-2': trip('t-2', 'TRIP_CLOSED', 'usr-sunil', closedAt),
+      't-3': trip('t-3', 'OUT_FOR_DELIVERY', 'usr-sunil', null),
+      't-4': trip('t-4', 'TRIP_CLOSED', null, closedAt),
+      't-5': trip('t-5', 'TRIP_CLOSED', null, hours(24 * 20)),
+      't-8': trip('t-8', 'TRIP_CLOSED', 'usr-sunil', closedAt),
+      // t-6 and t-7: the logistics view no longer finds them
+    };
+    // t-8 answers once only: a second read of the same trips would miss it (the old toReceive carried null)
+    let t8Reads = 0;
+    w.logistics.tripsOf = async (_companyId: string, ids: string[]) =>
+      new Map(ids.filter((id) => trips[id] && (id !== 't-8' || ++t8Reads === 1)).map((id) => [id, trips[id]]));
+    let n = 0;
+    const receipt = (tripId: string, createdBy: string, cash: number, custody: string, at: Date, components: Row[] = [{ mode: 'CASH', amount: dec(cash) }]) =>
+      w.db.rows('receipt').push({ id: `rct-${++n}`, receiptNo: `RCT-${n}`, companyId: 'CTL', orderId: `ord-${n}`, tripId, customerId: 'cust-1', context: 'DELIVERY', createdBy, cashAmount: dec(cash), cashCustody: custody, createdAt: at, components });
+    receipt('t-1', 'usr-ravi', 500, 'HANDED_OVER', hours(5));
+    receipt('t-1', 'usr-ravi', 0, 'HANDED_OVER', hours(5), [{ mode: 'CHEQUE', amount: dec(1000), reference: 'CHQ-1', bankName: 'Demo Bank', chequeDate: null, photoUrl: null }]);
+    receipt('t-1', 'usr-other', 900, 'HANDED_OVER', hours(5));
+    receipt('t-2', 'usr-ravi', 300, 'HANDED_OVER', hours(3));
+    receipt('t-3', 'usr-ravi', 200, 'HELD', hours(1));
+    receipt('t-4', 'usr-ravi', 0, 'HELD', hours(2), [{ mode: 'UPI', amount: dec(400) }]);
+    receipt('t-5', 'usr-ravi', 250, 'HANDED_OVER', hours(24 * 20));
+    receipt('t-6', 'usr-ravi', 100, 'HELD', hours(24 * 20 - 1));
+    receipt('t-8', 'usr-kumar', 50, 'HELD', hours(2));
+    const handover = (id: string, tripId: string, collectorId: string | null, receivedBy: string, amount: number, billingAt: Date | null) =>
+      w.db.rows('cashHandover').push({ id, companyId: 'CTL', sourceType: 'DRIVER_TRIP', tripId, tripNumber: `TRP-${tripId}`, driverId: 'usr-ravi', collectorId, expected: dec(amount), amount: dec(amount), note: null, receivedBy, receivedAt: hours(2), billingAmount: billingAt ? dec(amount) : null, billingNote: null, billingReceivedBy: billingAt ? 'usr-anjali' : null, billingAt, receiptIds: null });
+    handover('h-1', 't-1', null, 'usr-anjali', 500, hours(2));
+    handover('h-2', 't-2', 'usr-sunil', 'usr-sunil', 300, null);
+    handover('h-5', 't-5', null, 'usr-anjali', 250, hours(24 * 19));
+    handover('h-7', 't-7', 'usr-sunil', 'usr-sunil', 80, null);
+    // The fake ignores select: give the driver's read only the components its where asks for, as Prisma would
+    const find = w.prisma.receipt.findMany;
+    w.prisma.receipt.findMany = async (args: any) => {
+      const rows = await find(args);
+      const mode = args?.select?.components?.where?.mode;
+      return mode ? rows.map((r: Row) => ({ ...r, components: (r.components ?? []).filter((c: Row) => c.mode === mode) })) : rows;
+    };
+    return { ...w, closedAt };
+  }
+
+  await check('GET /counter/my-cash (P8): every trip in toReceive, onRoad and holding is a whole object with closedAt, never null', async () => {
+    const w = cashWorld();
+    const mine: any = await w.counter.getMyCash('CTL', 'usr-sunil');
+    assert.deepStrictEqual(mine.toReceive.map((t: any) => [t.id, t.status, t.closedAt]), [['t-8', 'TRIP_CLOSED', w.closedAt.toISOString()]]);
+    assert.deepStrictEqual(mine.onRoad.map((t: any) => [t.id, t.status, t.closedAt]), [['t-3', 'OUT_FOR_DELIVERY', null]]);
+    const held = new Map(mine.holding.map((h: any) => [h.tripId, h.trip]));
+    assert.deepStrictEqual([...held.keys()].sort(), ['t-2', 't-7']);
+    const known: any = held.get('t-2');
+    assert.deepStrictEqual([known.tripNumber, known.status, known.closedAt, known.routeName, known.cashCollected, known.driver.fullName], ['TRP-t-2', 'TRIP_CLOSED', w.closedAt.toISOString(), 'Route A', 300, 'usr-ravi (Role)']);
+    // A trip the logistics view no longer finds is still a whole trip, from its handover; what is not known is null
+    const gone: any = held.get('t-7');
+    assert.deepStrictEqual([gone.id, gone.tripNumber, gone.status, gone.closedAt, gone.routeName, gone.vehicle.regNumber, gone.driverId, gone.collectorId, gone.cashCollected], ['t-7', 'TRP-t-7', 'TRIP_CLOSED', null, null, null, 'usr-ravi', 'usr-sunil', 0]);
+    const fields = ['id', 'tripNumber', 'status', 'closedAt', 'routeName', 'vehicle', 'driverId', 'driver', 'collectorId', 'collector', 'cashCollected', 'cheques', 'chequeTotal'];
+    for (const t of [...mine.toReceive, ...mine.onRoad, ...held.values()]) {
+      assert.ok(t && typeof t === 'object', 'no null trip');
+      assert.deepStrictEqual(Object.keys(t).sort(), [...fields].sort());
+      assert.strictEqual(typeof t.status, 'string');
+    }
+  });
+
+  await check('GET /counter/my-cash driverTrips (P8): per trip of the driver, handed over or not, when and to whom; held cash however old', async () => {
+    const w = cashWorld();
+    const ravi: any = await w.counter.getMyCash('CTL', 'usr-ravi');
+    // Newest first; the UPI-only trip has nothing to hand over; a trip handed over 20 days ago is past the window, one still held is not
+    assert.deepStrictEqual(ravi.driverTrips.map((t: any) => t.tripId), ['t-3', 't-2', 't-1', 't-6']);
+    const [onRoad, withCollector, atCounter, lost] = ravi.driverTrips;
+    assert.deepStrictEqual(onRoad, { tripId: 't-3', tripNumber: 'TRP-t-3', status: 'OUT_FOR_DELIVERY', closedAt: null, cashCollected: 200, cashHeld: 200, chequeCount: 0, chequeTotal: 0, handedOver: false, handover: null });
+    assert.deepStrictEqual([withCollector.handedOver, withCollector.cashCollected, withCollector.cashHeld, withCollector.closedAt], [true, 300, 0, w.closedAt.toISOString()]);
+    assert.deepStrictEqual(withCollector.handover, {
+      id: 'h-2',
+      receivedAt: withCollector.handover.receivedAt,
+      receivedBy: { id: 'usr-sunil', fullName: 'usr-sunil (Role)' },
+      amount: 300,
+      toCollector: true,
+      billingAt: null,
+      billingReceivedBy: null,
+    });
+    // Only Ravi's own receipts count: another driver's 900 on the same trip is not his
+    assert.deepStrictEqual([atCounter.cashCollected, atCounter.cashHeld, atCounter.chequeCount, atCounter.chequeTotal], [500, 0, 1, 1000]);
+    assert.deepStrictEqual([atCounter.handover.toCollector, atCounter.handover.receivedBy.id, atCounter.handover.billingReceivedBy.id, typeof atCounter.handover.billingAt], [false, 'usr-anjali', 'usr-anjali', 'string']);
+    // Not found in logistics and never handed over: the number and status are not known, so null
+    assert.deepStrictEqual([lost.tripNumber, lost.status, lost.closedAt, lost.cashHeld, lost.handedOver, lost.handover], [null, null, null, 100, false, null]);
+    assert.deepStrictEqual([ravi.unhandedAmount, ravi.receiptCount], [300, 2]);
+    assert.deepStrictEqual((await w.counter.getMyCash('CTL', 'usr-nobody') as any).driverTrips, []);
+    assert.deepStrictEqual((await w.counter.getMyCash('FS', 'usr-ravi') as any).driverTrips, [], 'another book');
+  });
+
+  await check('B6 age buckets: each bucket\'s due-date range is what ageBucket(daysOverdue()) gives, for bills due at any hour', () => {
+    const now = new Date();
+    const today = startOfBusinessToday(now);
+    const bounds = bucketBounds(today);
+    for (let days = -3; days <= 45; days += 1) {
+      for (const hour of [0, 10, 23]) {
+        const dueDate = new Date(businessDayRange(businessDate(addDays(now, -days))).start.getTime() + hour * 3600000);
+        const inRange = AGE_BUCKETS.filter(({ key }) => {
+          const { gte, lt } = bounds[key];
+          return (!gte || dueDate >= gte) && (!lt || dueDate < lt);
+        }).map((b) => b.key);
+        assert.deepStrictEqual(inRange, [ageBucket(daysOverdue(dueDate, now))], `${days} days ago at ${hour}:00`);
+      }
+    }
+  });
+
+  await check('A1 flag filter and the new query parameters: OPEN is NOT_RECEIVED with no acknowledgement; bad values are refused (400)', async () => {
+    assert.deepStrictEqual(flagWhere('OPEN'), { hasGoods: true, inspectedAt: { not: null }, notReceivedQty: { gt: 0 }, status: 'ISSUED', flagAckAt: null });
+    assert.deepStrictEqual(flagWhere('ACKNOWLEDGED'), { hasGoods: true, inspectedAt: { not: null }, notReceivedQty: { gt: 0 }, flagAckAt: { not: null } });
+    assert.strictEqual(((await validates(ListCreditNotesQueryDto, { flag: 'OPEN' })) as Row).flag, 'OPEN');
+    await invalid(ListCreditNotesQueryDto, { flag: 'PENDING' });
+    const overview = (await validates(ReceivablesOverviewQueryDto, { bucket: 'CURRENT,D30_PLUS', overdue: 'false' })) as Row;
+    assert.deepStrictEqual([overview.bucket, overview.overdue], [['CURRENT', 'D30_PLUS'], false]);
+    await invalid(ReceivablesOverviewQueryDto, { bucket: 'D45_PLUS' });
+    await invalid(ReceivablesOverviewQueryDto, { overdue: '1' });
+    assert.strictEqual(((await validates(CustomerLedgerQueryDto, { entriesOrder: 'desc' })) as Row).entriesOrder, 'desc');
+    await invalid(CustomerLedgerQueryDto, { entriesOrder: 'DESC' });
+  });
+
+  await check('B8 GET /receivables/receipts/:id: the receipt list\'s permissions, its id through SafeIdPipe', () => {
+    const meta = (name: 'getReceipt' | 'listReceipts') => Reflect.getMetadata(PERMISSIONS_KEY, (ReceivablesController.prototype as any)[name]);
+    assert.deepStrictEqual(meta('getReceipt'), meta('listReceipts'));
+    assert.deepStrictEqual(meta('getReceipt'), [PERMISSIONS.CUSTOMER_LEDGER_VIEW, PERMISSIONS.RECEIVABLES_COLLECT]);
+    assert.strictEqual(Reflect.getMetadata('path', ReceivablesController.prototype.getReceipt), 'receipts/:id');
+    const source = readFileSync(join(process.cwd(), 'src', 'modules', 'receivables', 'receivables.controller.ts'), 'utf8');
+    assert.match(source, /@Param\('id', SafeIdPipe\) id: string\) \{\s+return this\.receivablesService\.getReceipt/);
+  });
+
+  await check('data access (19 Nov 2026): the flag queue and a driver\'s receipts have their indexes, declared and in the one init migration', () => {
+    const migrations = readdirSync(join(process.cwd(), 'prisma', 'migrations')).filter((name) => statSync(join(process.cwd(), 'prisma', 'migrations', name)).isDirectory());
+    assert.deepStrictEqual(migrations, ['20261105000000_init'], 'one migration');
+    const schema = readFileSync(join(process.cwd(), 'prisma', 'schema.prisma'), 'utf8');
+    assert.match(schema, /@@index\(\[companyId, status, flagAckAt, notReceivedQty\]\)/);
+    assert.match(schema, /@@index\(\[createdBy, createdAt\(sort: Desc\)\]\)/);
+    const sql = readFileSync(join(process.cwd(), 'prisma', 'migrations', '20261105000000_init', 'migration.sql'), 'utf8');
+    assert.match(sql, /CREATE INDEX "credit_notes_companyId_status_flagAckAt_notReceivedQty_idx" ON "credit_notes"\("companyId", "status", "flagAckAt", "notReceivedQty"\);/);
+    assert.match(sql, /CREATE INDEX "receipts_createdBy_createdAt_idx" ON "receipts"\("createdBy", "createdAt" DESC\);/);
+    // The hand-kept part still closes the file, after everything Prisma generates
+    assert.ok(sql.indexOf('-- Hand-kept:') > sql.indexOf('receipts_createdBy_createdAt_idx'), 'hand-kept part last');
+  });
+
+  await check('Issue 28 and Issue 3: the real version everywhere', () => {
+    assert.strictEqual(SERVICE_METADATA.version, process.env.APP_VERSION?.trim() || 'dev');
+    const main = readFileSync(join(process.cwd(), 'src', 'main.ts'), 'utf8');
+    assert.match(main, /\.setVersion\(SERVICE_METADATA\.version\)/);
+    assert.doesNotMatch(main, /0\.0\.1/);
+    const docker = readFileSync(join(process.cwd(), 'Dockerfile'), 'utf8');
+    assert.match(docker, /USER node\r?\nARG APP_VERSION=dev\r?\nENV APP_VERSION=\$\{APP_VERSION\}/);
+    const workflow = readFileSync(join(process.cwd(), '.github', 'workflows', 'publish-image.yml'), 'utf8');
+    assert.match(workflow, /build-args: \|\r?\n\s+APP_VERSION=\$\{\{ steps\.meta\.outputs\.version \}\}/);
+  });
+
+  await check('issue 3: the reader password script changes nothing when the role already signs in, and never prints the password', () => {
+    // pg and dotenv replaced in the child process: the reader signs in only with the expected password, as the server would.
+    // STUB_ASKS=0 is a server that trusts the address (the local postgres image and localhost): no password is asked
+    const stubDir = mkdtempSync(join(tmpdir(), 'reader-password-'));
+    const stub = join(stubDir, 'pg-stub.js');
+    writeFileSync(
+      stub,
+      `const Module = require('module');
+const { EventEmitter } = require('events');
+const load = Module._load;
+class Client {
+  constructor(config) {
+    const u = new URL(config.connectionString);
+    this.user = decodeURIComponent(u.username);
+    this.password = decodeURIComponent(u.password);
+    this.queryUser = u.searchParams.get('user');
+    this.connection = new EventEmitter();
+  }
+  async connect() {
+    if (this.user.endsWith('_reader')) {
+      if (process.env.STUB_ASKS !== '0') this.connection.emit('authenticationSASL', { mechanisms: ['SCRAM-SHA-256'] });
+      if (process.env.STUB_SIGNS_IN !== '1') throw Object.assign(new Error('password authentication failed'), { code: '28P01' });
+      if (this.password !== process.env.STUB_EXPECT || this.queryUser) throw Object.assign(new Error('mismatch'), { code: 'STUB_MISMATCH' });
+    }
+    process.stderr.write('STUB connect ' + (this.user || '(none)') + '\\n');
+  }
+  async query(sql) {
+    process.stderr.write('STUB query ' + sql.split(' ').slice(0, 2).join(' ') + '\\n');
+    return { rows: [] };
+  }
+  on() { return this; }
+  async end() {}
+  escapeIdentifier(s) { return '"' + s + '"'; }
+  escapeLiteral(s) { return "'" + s.replace(/'/g, "''") + "'"; }
+}
+Module._load = function (request, ...rest) {
+  if (request === 'pg') return { Client };
+  if (request === 'dotenv') return { config: () => ({}) };
+  return load.call(this, request, ...rest);
+};
+`,
+    );
+    const password = 'Reader%41:pass@/#-2026-xyz';
+    const run = (env: Record<string, string>, args: string[] = []) => {
+      const out = spawnSync(process.execPath, ['-r', stub, join(process.cwd(), 'scripts', 'set-reader-password.js'), ...args], {
+        cwd: process.cwd(),
+        encoding: 'utf8',
+        env: { PATH: process.env.PATH ?? '', CUSTOMER_DATABASE_URL: 'postgresql://owner:owner-pw@db.internal:5432/choice_customer_db?schema=public&user=owner', READER_ROLE_PASSWORD: password, STUB_EXPECT: password, ...env },
+      });
+      return { status: out.status, stdout: out.stdout, stderr: out.stderr, all: out.stdout + out.stderr };
+    };
+    // The stub goes when the check ends, passed or not
+    const cleanUp = () => rmSync(stubDir, { recursive: true, force: true });
+    process.once('exit', cleanUp);
+
+    const same = run({ STUB_SIGNS_IN: '1' });
+    assert.strictEqual(same.status, 0, same.all);
+    assert.strictEqual(same.stdout.trim(), 'choice_customer_reader already signs in with this password: nothing to change.');
+    assert.match(same.stderr, /STUB connect choice_customer_reader\nSTUB query SELECT 1\n/);
+    assert.doesNotMatch(same.all, /ALTER ROLE|STUB connect owner/, 'no owner connection, no ALTER');
+
+    const changed = run({ STUB_SIGNS_IN: '0' });
+    assert.strictEqual(changed.status, 0, changed.all);
+    assert.deepStrictEqual(changed.stdout.trim().split(/\r?\n/), [
+      'Could not confirm that choice_customer_reader signs in with this password (28P01): setting it.',
+      'Password set for choice_customer_reader.',
+    ]);
+    assert.match(changed.stderr, /STUB connect owner\nSTUB query ALTER ROLE\n/);
+
+    // Let in without being asked for a password (trust): that proves nothing, so the password is set as before
+    const trusted = run({ STUB_SIGNS_IN: '1', STUB_ASKS: '0' });
+    assert.strictEqual(trusted.status, 0, trusted.all);
+    assert.deepStrictEqual(trusted.stdout.trim().split(/\r?\n/), [
+      'Could not confirm that choice_customer_reader signs in with this password (NO_PASSWORD_ASKED): setting it.',
+      'Password set for choice_customer_reader.',
+    ]);
+    assert.doesNotMatch(trusted.stderr, /STUB query SELECT 1/, 'nothing is run on a sign-in that proved nothing');
+    assert.match(trusted.stderr, /STUB connect owner\nSTUB query ALTER ROLE\n/);
+    for (const r of [same, changed, trusted]) {
+      assert.ok(!r.all.includes(password) && !r.all.includes(encodeURIComponent(password)), 'the password is never printed');
+    }
+
+    // No host in the owner URL (a socket in the query): never tries as someone else, sets the password as before
+    const socket = run({ STUB_SIGNS_IN: '1', CUSTOMER_DATABASE_URL: 'postgresql:///choice_customer_db?host=/var/run/postgresql' });
+    assert.match(socket.stdout, /\(NO_HOST\): setting it\.\nPassword set for choice_customer_reader\./);
+
+    // --local still works on this machine's database with the sample password, and is still refused anywhere else
+    const local = run({ STUB_SIGNS_IN: '1', READER_ROLE_PASSWORD: '', STUB_EXPECT: 'change-me-customer-reader', CUSTOMER_DATABASE_URL: 'postgresql://owner:pw@localhost:5432/choice_customer_db' }, ['--local']);
+    assert.strictEqual(local.stdout.trim(), 'choice_customer_reader already signs in with this password: nothing to change.', local.all);
+    const remote = run({ READER_ROLE_PASSWORD: '' }, ['--local']);
+    assert.strictEqual(remote.status, 1);
+    assert.match(remote.stderr, /Refusing --local on db\.internal/);
+    const weak = run({ READER_ROLE_PASSWORD: 'short' });
+    assert.strictEqual(weak.status, 1);
+    assert.match(weak.stderr, /READER_ROLE_PASSWORD must be set/);
+    process.removeListener('exit', cleanUp);
+    cleanUp();
   });
 
   // ----------------------------------------------------------------
