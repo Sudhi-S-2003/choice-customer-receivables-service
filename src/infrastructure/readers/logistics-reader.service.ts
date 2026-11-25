@@ -1,5 +1,7 @@
 import { Injectable, Logger, OnModuleDestroy, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+// The pg-reader pattern first: dates as YYYY-MM-DD text, instants as Dates, whatever the process zone
+import './pg-types';
 import { Pool } from 'pg';
 import { ERROR_CODES } from '../../common/constants/business.constants';
 
@@ -69,16 +71,9 @@ export class LogisticsReaderService implements OnModuleDestroy {
       vehicleReg: r.vehicle_reg,
       driverId: r.driver_id,
       collectorId: r.collector_id,
-      closedAt: r.closed_at ? this.asUtc(r.closed_at) : null,
+      // An instant: a Date at that moment, by the pg-reader pattern (pg-types.ts), whatever the process zone
+      closedAt: r.closed_at ?? null,
     };
-  }
-
-  // closed_at is timestamp(3) holding UTC, with no zone: pg reads it in the process's zone, so it is put back as UTC
-  private asUtc(value: Date | string): Date {
-    if (typeof value === 'string') return new Date(`${value.replace(' ', 'T')}Z`);
-    return new Date(
-      Date.UTC(value.getFullYear(), value.getMonth(), value.getDate(), value.getHours(), value.getMinutes(), value.getSeconds(), value.getMilliseconds()),
-    );
   }
 
   private async query(sql: string, params: unknown[]): Promise<any[]> {

@@ -4,21 +4,27 @@ import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { ComplianceSettingsReaderService } from '../../infrastructure/readers/compliance-settings-reader.service';
 import { StaffReaderService } from '../../infrastructure/readers/staff-reader.service';
 import { CUSTOMER_AUDIT_ACTIONS, DOCUMENT_SERIES, ERROR_CODES, KAFKA_EVENTS, KAFKA_TOPICS, TALLY_BRING_IN } from '../../common/constants/business.constants';
-import { assertSameBringIn, bringInRefused, originColumns, runBringIn, tallyRefs, tallyVoucherText, voucherAt } from '../../common/utils/tally-bring-in.util';
+import { assertSameBringIn, bringInRefused, broughtInNo, NumberHolder, originColumns, runBringIn, tallyRefs, tallyVoucherText, voucherInstant } from '../../common/utils/tally-bring-in.util';
+import { TallyBringInDto } from '../../common/dto/tally-bring-in.dto';
 import { OutboxService } from '../../infrastructure/messaging/outbox.service';
 import { PERMISSIONS } from '../../common/constants/permissions.constant';
 import { RequestUser } from '../../common/decorators/current-user.decorator';
 import { dec, formatInr, toNumber } from '../../common/utils/money.util';
-import { businessDate, formatDbDate, toDbDate } from '../../common/utils/date.util';
+import { businessDateOf, fromDbDate, toDbDate } from '../../common/utils/date.util';
 import { nextYearlyNo } from '../../common/utils/document-sequence.util';
 import { maskBankName } from '../../common/utils/mask.util';
 import { BOOK_TX_OPTIONS, OfficeCashBookService } from './office-cash-book.service';
+import { boundedList } from '../../common/dto/bounded-list';
 import { cursorPage, decodeCursor } from '../../common/dto/cursor';
+import { cursorInstant } from '../../common/dto/cursor-instant';
+import { dateRange } from '../../common/dto/list-query';
 import {
   ApprovePettyDto,
   CashToMdDto,
   ContraDto,
   OfficeCashEntriesQueryDto,
+  OfficeCashVouchersQueryDto,
+  PettyVouchersQueryDto,
   RaisePettyDto,
   RejectPettyDto,
   ReverseVoucherDto,
@@ -48,7 +54,36 @@ function withRunningBalance(newestFirst: Omit<BookRow, 'balance'>[], after: Pris
     return row;
   });
 }
+
+// The largest seq a bigint holds
+const MAX_SEQ = 9_223_372_036_854_775_807n;
+
+/**
+ * The book's lines as a page: the cursor's id part is the last line's seq, then what the book held before that line, which is the
+ * balance after the next one. A page so reads its own lines only, and no sum of the newer ones. The balance is the caller's word, like
+ * the rest of a cursor: it only shows on the lines of the page it starts.
+ */
+function bookPage(rows: BookRow[], limit: number) {
+  return cursorPage(
+    rows.map((row) => ({ id: `${row.seq}:${row.balance.minus(row.cashIn).plus(row.cashOut).toFixed(2)}`, row })),
+    limit,
+    'at',
+    'desc',
+    (x) => x.row.at.toISOString(),
+  );
+}
+
+/** Where a page of the book starts: 400 INVALID_CURSOR for anything bookPage does not write. */
+function bookPosition(cursor: string): { at: string; seq: string; balance: Prisma.Decimal } {
+  const position = decodeCursor(cursor, 'at', 'desc');
+  const at = cursorInstant(position.value);
+  const parts = /^(\d{1,19}):(-?\d{1,12}\.\d{2})$/.exec(position.id);
+  if (!at || !parts || BigInt(parts[1]) > MAX_SEQ) throw new BadRequestException({ error: 'INVALID_CURSOR', message: 'The cursor is not valid' });
+  return { at: at.toISOString(), seq: parts[1], balance: dec(parts[2]) };
+}
 const VOUCHER_ROWS = 100;
+/** The order of every voucher list: [companyId, (status,) createdAt desc, id desc]. */
+const NEWEST_VOUCHERS = { sortBy: 'createdAt', sortOrder: 'desc', date: true } as const;
 const LIST_ROWS = 500;
 
 export const OFFICE_CASH_KIND_LABEL: Record<OfficeCashKind, string> = {
@@ -83,6 +118,14 @@ interface BookRow {
   creditNoteId: string | null;
   reversesEntryId: string | null;
 }
+
+/** The vouchers a Tally entry is brought in as: their series, and their name in a refusal. */
+const TALLY_VOUCHERS = {
+  MD: { series: DOCUMENT_SERIES.CASH_TO_MD, label: 'cash to the MD voucher' },
+  PETTY: { series: DOCUMENT_SERIES.PETTY_CASH, label: 'petty cash voucher' },
+  CONTRA: { series: DOCUMENT_SERIES.CONTRA, label: 'Contra voucher' },
+} as const;
+type TallyVoucherKind = keyof typeof TALLY_VOUCHERS;
 
 type ContraWithBanks = ContraVoucher & { fromBank: BankAccount | null; toBank: BankAccount | null };
 type PettyWithHead = PettyVoucher & { head: ExpenseHead };
@@ -128,6 +171,15 @@ const isUnique = (err: unknown) => err instanceof Prisma.PrismaClientKnownReques
 
 const firstName = (names: Map<string, string>, id: string | null) => (id ? names.get(id)?.split(' (')[0] ?? id : '');
 
+/** Everyone a voucher names, for their names. */
+const voucherPeople = (vouchers: { createdBy: string; decidedBy?: string | null; reversedBy: string | null }[]) => vouchers.flatMap((v) => [v.createdBy, v.decidedBy ?? '', v.reversedBy ?? '']);
+
+/** A book's vouchers of a period, by the business day they were made. */
+function voucherWhere(companyId: string, query: OfficeCashVouchersQueryDto) {
+  const createdAt = dateRange(query.from, query.to);
+  return { companyId, ...(createdAt ? { createdAt } : {}) };
+}
+
 const notInUse = (row: ListRow) => `${maskBankName(row.name)}${row.active ? '' : ' (not in use)'}`;
 
 /** For the audit line: a bank's Tally ledger can hold its account number too, so it is masked like the name. */
@@ -156,10 +208,10 @@ export class OfficeCashService {
 
   /** GET /office-cash: the balance, the latest lines with their running balance, the day's movements and the vouchers. */
   async overview(companyId: string, now = new Date()) {
-    const today = businessDate(now);
+    const today = businessDateOf(now);
     const { pettyCashLimit, officeCashLedger, mdCashLedger } = await this.settings.getSettings(companyId);
     // One snapshot: the balance and the rows must agree even while vouchers post
-    const [book, newest, todays, petty, pettyWaiting, mdVouchers, contras, banks, heads] = await this.prisma.$transaction(
+    const [book, newest, todays, pettyRows, waitingRows, mdRows, contraRows, banks, heads] = await this.prisma.$transaction(
       [
         this.prisma.officeCashBook.findUnique({ where: { companyId }, select: { balance: true } }),
         // The newest lines only, on [companyId, at, seq]; one more than shown says whether older lines exist
@@ -170,24 +222,25 @@ export class OfficeCashService {
            ORDER BY e.at DESC, e.seq DESC
            LIMIT ${BOOK_ROWS + 1}`,
         this.prisma.officeCashEntry.aggregate({ where: { companyId, date: toDbDate(today) }, _sum: { cashIn: true, cashOut: true } }),
-        this.prisma.pettyVoucher.findMany({ where: { companyId }, include: { head: true }, orderBy: [{ createdAt: 'desc' }, { id: 'asc' }], take: VOUCHER_ROWS }),
-        this.prisma.pettyVoucher.findMany({ where: { companyId, status: PettyVoucherStatus.AWAITING_APPROVAL }, include: { head: true }, orderBy: [{ createdAt: 'desc' }, { id: 'asc' }], take: VOUCHER_ROWS }),
-        this.prisma.mdCashVoucher.findMany({ where: { companyId }, orderBy: [{ createdAt: 'desc' }, { id: 'asc' }], take: VOUCHER_ROWS }),
-        this.prisma.contraVoucher.findMany({ where: { companyId }, include: { fromBank: true, toBank: true }, orderBy: [{ createdAt: 'desc' }, { id: 'asc' }], take: VOUCHER_ROWS }),
+        // The newest vouchers, each on its own index (companyId, [status,] createdAt, id); one more than shown says whether older ones exist
+        this.prisma.pettyVoucher.findMany({ where: { companyId }, include: { head: true }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: VOUCHER_ROWS + 1 }),
+        this.prisma.pettyVoucher.findMany({ where: { companyId, status: PettyVoucherStatus.AWAITING_APPROVAL }, include: { head: true }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: VOUCHER_ROWS + 1 }),
+        this.prisma.mdCashVoucher.findMany({ where: { companyId }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: VOUCHER_ROWS + 1 }),
+        this.prisma.contraVoucher.findMany({ where: { companyId }, include: { fromBank: true, toBank: true }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: VOUCHER_ROWS + 1 }),
         this.prisma.bankAccount.findMany({ where: { companyId }, orderBy: [{ name: 'asc' }, { id: 'asc' }], take: LIST_ROWS }),
         this.prisma.expenseHead.findMany({ where: { companyId }, orderBy: [{ sampledCount: 'desc' }, { name: 'asc' }, { id: 'asc' }], take: LIST_ROWS }),
       ],
       { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
     );
 
-    const newestPage = cursorPage(newest.map((r) => ({ id: String(r.seq), row: r })), BOOK_ROWS, 'at', 'desc', (x) => x.row.at.toISOString());
-    const rows = withRunningBalance(newestPage.items.map((x) => x.row), dec(book?.balance));
+    const petty = pettyRows.slice(0, VOUCHER_ROWS);
+    const pettyWaiting = waitingRows.slice(0, VOUCHER_ROWS);
+    const mdVouchers = mdRows.slice(0, VOUCHER_ROWS);
+    const contras = contraRows.slice(0, VOUCHER_ROWS);
+    const newestPage = bookPage(withRunningBalance(newest, dec(book?.balance)), BOOK_ROWS);
+    const rows = newestPage.items.map((x) => x.row);
     const hasMore = newestPage.nextCursor !== null;
-    const names = await this.staff.namesOf([
-      ...rows.map((r) => r.actorId),
-      ...[...petty, ...pettyWaiting].flatMap((v) => [v.createdBy, v.decidedBy ?? '', v.reversedBy ?? '']),
-      ...[...mdVouchers, ...contras].flatMap((v) => [v.createdBy, v.reversedBy ?? '']),
-    ]);
+    const names = await this.staff.namesOf([...rows.map((r) => r.actorId), ...voucherPeople([...petty, ...pettyWaiting, ...mdVouchers, ...contras])]);
 
     return {
       balance: toNumber(book?.balance),
@@ -203,8 +256,15 @@ export class OfficeCashService {
       nextCursor: newestPage.nextCursor,
       petty: petty.map((v) => this.pettyView(v, names)),
       pettyWaiting: pettyWaiting.map((v) => this.pettyView(v, names)),
-      mdVouchers: mdVouchers.map((v) => ({ ...this.mdRow(v), createdByName: firstName(names, v.createdBy), reversedByName: firstName(names, v.reversedBy) })),
+      mdVouchers: mdVouchers.map((v) => this.mdView(v, names)),
       contras: contras.map((v) => this.contraView(v, names)),
+      // True: older vouchers than these exist (GET /office-cash/petty, /cash-to-md, /contra)
+      capped: {
+        petty: pettyRows.length > VOUCHER_ROWS,
+        pettyWaiting: waitingRows.length > VOUCHER_ROWS,
+        mdVouchers: mdRows.length > VOUCHER_ROWS,
+        contras: contraRows.length > VOUCHER_ROWS,
+      },
       banks: banks.map((b) => this.bankView(b)),
       heads: heads.map((h) => this.headView(h)),
     };
@@ -212,57 +272,92 @@ export class OfficeCashService {
 
   /**
    * GET /office-cash/entries: the book newest first, by keyset on (at, seq), so lines older than the overview's 200 can be
-   * read. Each line's running balance counts back from the stored balance, less what was posted after the page, all in
-   * one snapshot so the balance and the lines agree.
+   * read. The first page's balances count back from the stored balance, in one snapshot so the balance and the lines agree; a
+   * later page's from the balance its cursor carries (bookPage), so it reads its own lines only, whatever its depth.
+   * from and to narrow the lines, not the balance: with `to` the first page starts from what the book held at the end of that day,
+   * the stored balance less what every later line moved. No balance is stored by day, so that sum reads the later lines, from
+   * [companyId, at, cashIn, cashOut] alone.
    */
   async entries(companyId: string, query: OfficeCashEntriesQueryDto) {
     const limit = query.limit ?? 25;
-    let after: { at: string; seq: string } | null = null;
+    const range = dateRange(query.from, query.to);
+    const since = range?.gte ? Prisma.sql`AND e.at >= ${range.gte.toISOString()}::timestamptz` : Prisma.empty;
+    const until = range?.lt ? Prisma.sql`AND e.at < ${range.lt.toISOString()}::timestamptz` : Prisma.empty;
+    let newestFirst: BookRow[];
     if (query.cursor !== undefined) {
-      const position = decodeCursor(query.cursor, 'at', 'desc');
-      if (typeof position.value !== 'string' || Number.isNaN(Date.parse(position.value)) || !/^\d{1,19}$/.test(position.id)) {
-        throw new BadRequestException({ error: 'INVALID_CURSOR', message: 'The cursor is not valid' });
-      }
-      after = { at: position.value, seq: position.id };
+      const after = bookPosition(query.cursor);
+      // A cursor from past `to`: the balance it carries is not the one at the end of that day
+      if (range?.lt && new Date(after.at) >= range.lt) throw new BadRequestException({ error: 'INVALID_CURSOR', message: 'This cursor was made for other dates' });
+      const lines = await this.prisma.$queryRaw<BookRow[]>`
+        SELECT e.id, e.seq, e.at, e.date, e.kind::text AS kind, e.ref, e."cashIn", e."cashOut", e.narration, e."actorId", e."closingId", e."voucherId", e."creditNoteId", e."reversesEntryId"
+          FROM office_cash_entries e
+         WHERE e."companyId" = ${companyId} AND (e.at, e.seq) < (${after.at}::timestamptz, ${after.seq}::bigint) ${since}
+         ORDER BY e.at DESC, e.seq DESC
+         LIMIT ${limit + 1}`;
+      newestFirst = withRunningBalance(lines, after.balance);
+    } else {
+      const [book, lines, later] = await this.prisma.$transaction(
+        [
+          this.prisma.officeCashBook.findUnique({ where: { companyId }, select: { balance: true } }),
+          this.prisma.$queryRaw<BookRow[]>`
+            SELECT e.id, e.seq, e.at, e.date, e.kind::text AS kind, e.ref, e."cashIn", e."cashOut", e.narration, e."actorId", e."closingId", e."voucherId", e."creditNoteId", e."reversesEntryId"
+              FROM office_cash_entries e
+             WHERE e."companyId" = ${companyId} ${since} ${until}
+             ORDER BY e.at DESC, e.seq DESC
+             LIMIT ${limit + 1}`,
+          this.prisma.$queryRaw<{ moved: Prisma.Decimal | null }[]>`
+            SELECT SUM(e."cashIn" - e."cashOut") AS moved FROM office_cash_entries e
+             WHERE e."companyId" = ${companyId} AND ${range?.lt ? Prisma.sql`e.at >= ${range.lt.toISOString()}::timestamptz` : Prisma.sql`FALSE`}`,
+        ],
+        { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+      );
+      newestFirst = withRunningBalance(lines, dec(book?.balance).minus(dec(later[0]?.moved)));
     }
-    const [book, fetched, newer] = await this.prisma.$transaction(
-      [
-        this.prisma.officeCashBook.findUnique({ where: { companyId }, select: { balance: true } }),
-        after
-          ? this.prisma.$queryRaw<BookRow[]>`
-              SELECT e.id, e.seq, e.at, e.date, e.kind::text AS kind, e.ref, e."cashIn", e."cashOut", e.narration, e."actorId", e."closingId", e."voucherId", e."creditNoteId", e."reversesEntryId"
-                FROM office_cash_entries e
-               WHERE e."companyId" = ${companyId}
-                 AND (e.at < ${after.at}::timestamp OR (e.at = ${after.at}::timestamp AND e.seq < ${after.seq}::bigint))
-               ORDER BY e.at DESC, e.seq DESC
-               LIMIT ${limit + 1}`
-          : this.prisma.$queryRaw<BookRow[]>`
-              SELECT e.id, e.seq, e.at, e.date, e.kind::text AS kind, e.ref, e."cashIn", e."cashOut", e.narration, e."actorId", e."closingId", e."voucherId", e."creditNoteId", e."reversesEntryId"
-                FROM office_cash_entries e
-               WHERE e."companyId" = ${companyId}
-               ORDER BY e.at DESC, e.seq DESC
-               LIMIT ${limit + 1}`,
-        // What was posted after the page's first line: the stored balance less this is the balance after that line
-        after
-          ? this.prisma.$queryRaw<{ moved: Prisma.Decimal | null }[]>`
-              SELECT SUM(e."cashIn" - e."cashOut") AS moved
-                FROM office_cash_entries e
-               WHERE e."companyId" = ${companyId}
-                 AND (e.at > ${after.at}::timestamp OR (e.at = ${after.at}::timestamp AND e.seq >= ${after.seq}::bigint))`
-          : this.prisma.$queryRaw<{ moved: Prisma.Decimal | null }[]>`SELECT NULL::numeric AS moved`,
-      ],
-      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
-    );
-    const page = cursorPage(
-      fetched.map((r) => ({ id: String(r.seq), row: r })),
-      limit,
-      'at',
-      'desc',
-      (x) => x.row.at.toISOString(),
-    );
-    const rows = withRunningBalance(page.items.map((x) => x.row), dec(book?.balance).minus(dec(newer[0]?.moved)));
+    const page = bookPage(newestFirst, limit);
+    const rows = page.items.map((x) => x.row);
     const names = await this.staff.namesOf(rows.map((r) => r.actorId));
     return { items: rows.map((r) => this.bookRowView(r, names)), pagination: page.pagination, nextCursor: page.nextCursor };
+  }
+
+  /** GET /office-cash/petty: every petty voucher, newest first. Several statuses are read one at a time, each on its own index range. */
+  async pettyVouchers(companyId: string, query: PettyVouchersQueryDto) {
+    const statuses = [...new Set(query.status ?? [])];
+    const { rows, pagination, nextCursor } = await boundedList(
+      query,
+      NEWEST_VOUCHERS,
+      voucherWhere(companyId, query) as Prisma.PettyVoucherWhereInput,
+      (args) => this.prisma.pettyVoucher.findMany({ ...args, include: { head: true } }),
+      (args) => this.prisma.pettyVoucher.count(args),
+      statuses.length ? { each: statuses.map((status) => ({ status })), keys: (args) => this.prisma.pettyVoucher.findMany({ ...args, select: { id: true, createdAt: true } }) } : undefined,
+    );
+    const names = await this.staff.namesOf(voucherPeople(rows));
+    return { items: rows.map((v) => this.pettyView(v, names)), pagination, nextCursor };
+  }
+
+  /** GET /office-cash/cash-to-md: every payment to the MD, newest first. */
+  async mdVouchers(companyId: string, query: OfficeCashVouchersQueryDto) {
+    const { rows, pagination, nextCursor } = await boundedList(
+      query,
+      NEWEST_VOUCHERS,
+      voucherWhere(companyId, query) as Prisma.MdCashVoucherWhereInput,
+      (args) => this.prisma.mdCashVoucher.findMany(args),
+      (args) => this.prisma.mdCashVoucher.count(args),
+    );
+    const names = await this.staff.namesOf(voucherPeople(rows));
+    return { items: rows.map((v) => this.mdView(v, names)), pagination, nextCursor };
+  }
+
+  /** GET /office-cash/contra: every Contra, newest first. */
+  async contraVouchers(companyId: string, query: OfficeCashVouchersQueryDto) {
+    const { rows, pagination, nextCursor } = await boundedList(
+      query,
+      NEWEST_VOUCHERS,
+      voucherWhere(companyId, query) as Prisma.ContraVoucherWhereInput,
+      (args) => this.prisma.contraVoucher.findMany({ ...args, include: { fromBank: true, toBank: true } }),
+      (args) => this.prisma.contraVoucher.count(args),
+    );
+    const names = await this.staff.namesOf(voucherPeople(rows));
+    return { items: rows.map((v) => this.contraView(v, names)), pagination, nextCursor };
   }
 
   /** GET /office-cash/lists */
@@ -498,14 +593,14 @@ export class OfficeCashService {
 
   // ---------------------------------------------------------------------------
   // Stage 3: bring-in from Tally (tally-bring-in-contract.md, demo tally/bringIn.ts bringInPayment and bringInContra)
-  // Each takes the ERP's next number, stores the Tally origin, and goes through the book: office cash never below zero.
+  // Each keeps Tally's number (S1-17, tallyNo), stores the Tally origin, and goes through the book: office cash never below zero.
   // dryRun runs the same transaction and rolls it back. A refusal is 409 BRING_IN_REFUSED with the rule's code in details.reason.
   // ---------------------------------------------------------------------------
 
   /** POST /office-cash/tally-bring-in/md: cash taken by the MD, entered in Tally. tally-sync checked it came from the office cash ledger. */
   async bringInMd(companyId: string, user: RequestUser, dto: TallyMdDto) {
     const amount = dec(dto.amount);
-    const at = voucherAt(dto.tallyOrigin.voucherDate);
+    const at = voucherInstant(dto.tallyOrigin.voucherDate);
     const find = async () => {
       const row = await this.prisma.mdCashVoucher.findUnique({ where: { companyId_sourceRequestId: { companyId, sourceRequestId: dto.sourceRequestId } } });
       return row && assertSameBringIn(row.amount.equals(amount) && row.tallyMasterId === dto.tallyOrigin.masterId, row);
@@ -516,7 +611,7 @@ export class OfficeCashService {
       async (endIfDry) => {
         const { officeCashLedger, mdCashLedger } = await this.settings.getSettings(companyId);
         return this.prisma.$transaction(async (tx) => {
-          const voucherNo = await nextYearlyNo(tx, DOCUMENT_SERIES.CASH_TO_MD, companyId);
+          const { no: voucherNo, note } = await this.tallyNo(tx, dto, companyId, 'MD');
           const voucher = await tx.mdCashVoucher.create({
             data: { companyId, voucherNo, amount, note: TALLY_BRING_IN.NOTE, debitLedger: mdCashLedger, creditLedger: officeCashLedger, sourceRequestId: dto.sourceRequestId, createdBy: user.id, createdAt: at, ...originColumns(dto, user) },
           });
@@ -525,12 +620,13 @@ export class OfficeCashService {
             { companyId, kind: OfficeCashKind.CASH_TO_MD, ref: voucherNo, amount, narration: 'Cash taken by the MD, entered in Tally', actorId: user.id, voucherId: voucher.id },
             'cash to the MD',
           );
-          await this.audit(tx, companyId, user, CUSTOMER_AUDIT_ACTIONS.CASH_TO_MD, `${voucherNo}: ${formatInr(amount)} to the MD (Payment: ${mdCashLedger}, from ${officeCashLedger}), brought in from ${tallyVoucherText(dto)}; office cash now ${formatInr(balance)}`, { voucherId: voucher.id, voucherNo, ...tallyRefs(dto) });
+          await this.audit(tx, companyId, user, CUSTOMER_AUDIT_ACTIONS.CASH_TO_MD, `${voucherNo}: ${formatInr(amount)} to the MD (Payment: ${mdCashLedger}, from ${officeCashLedger}), brought in from ${tallyVoucherText(dto)} (${note}); office cash now ${formatInr(balance)}`, { voucherId: voucher.id, voucherNo, ...tallyRefs(dto) });
           endIfDry();
           return voucher;
         }, BOOK_TX_OPTIONS);
       },
       (row) => ({ docId: row.id, docNo: row.voucherNo }),
+      this.numberClash(dto, companyId, 'MD'),
     );
   }
 
@@ -540,7 +636,7 @@ export class OfficeCashService {
    */
   async bringInPetty(companyId: string, user: RequestUser, dto: TallyPettyDto) {
     const amount = dec(dto.amount);
-    const at = voucherAt(dto.tallyOrigin.voucherDate);
+    const at = voucherInstant(dto.tallyOrigin.voucherDate);
     const find = async () => {
       const row = await this.prisma.pettyVoucher.findUnique({ where: { companyId_sourceRequestId: { companyId, sourceRequestId: dto.sourceRequestId } } });
       return row && assertSameBringIn(row.amount.equals(amount) && row.headId === dto.headId && row.tallyMasterId === dto.tallyOrigin.masterId, row);
@@ -555,7 +651,7 @@ export class OfficeCashService {
           throw bringInRefused(ERROR_CODES.HEAD_NOT_FOUND, `Expense head ${dto.headId} is not on this company's list. Add it first, or resolve this with a note.`);
         }
         return this.prisma.$transaction(async (tx) => {
-          const voucherNo = await nextYearlyNo(tx, DOCUMENT_SERIES.PETTY_CASH, companyId);
+          const { no: voucherNo, note } = await this.tallyNo(tx, dto, companyId, 'PETTY');
           const voucher = await tx.pettyVoucher.create({
             data: {
               companyId,
@@ -577,19 +673,20 @@ export class OfficeCashService {
             { companyId, kind: OfficeCashKind.PETTY_CASH, ref: voucherNo, amount, narration: `${head.name}: entered in Tally`, actorId: user.id, voucherId: voucher.id },
             head.name,
           );
-          await this.audit(tx, companyId, user, CUSTOMER_AUDIT_ACTIONS.PETTY_PAID, `${voucherNo}: ${formatInr(amount)} to ${TALLY_BRING_IN.PAID_TO} (${head.name}), brought in from ${tallyVoucherText(dto)}; office cash now ${formatInr(balance)}`, { voucherId: voucher.id, voucherNo, ...tallyRefs(dto) });
+          await this.audit(tx, companyId, user, CUSTOMER_AUDIT_ACTIONS.PETTY_PAID, `${voucherNo}: ${formatInr(amount)} to ${TALLY_BRING_IN.PAID_TO} (${head.name}), brought in from ${tallyVoucherText(dto)} (${note}); office cash now ${formatInr(balance)}`, { voucherId: voucher.id, voucherNo, ...tallyRefs(dto) });
           endIfDry();
           return voucher;
         }, BOOK_TX_OPTIONS);
       },
       (row) => ({ docId: row.id, docNo: row.voucherNo }),
+      this.numberClash(dto, companyId, 'PETTY'),
     );
   }
 
   /** POST /office-cash/tally-bring-in/contra: deposit, withdrawal or bank to bank, as the Tally ledgers show. A deposit needs the cash. */
   async bringInContra(companyId: string, user: RequestUser, dto: TallyContraDto) {
     const amount = dec(dto.amount);
-    const at = voucherAt(dto.tallyOrigin.voucherDate);
+    const at = voucherInstant(dto.tallyOrigin.voucherDate);
     const find = async () => {
       const row = await this.prisma.contraVoucher.findUnique({ where: { companyId_sourceRequestId: { companyId, sourceRequestId: dto.sourceRequestId } } });
       return row && assertSameBringIn(row.amount.equals(amount) && row.type === dto.type && row.tallyMasterId === dto.tallyOrigin.masterId, row);
@@ -610,7 +707,7 @@ export class OfficeCashService {
         const fromName = maskBankName(from?.name);
         const toName = maskBankName(to?.name);
         return this.prisma.$transaction(async (tx) => {
-          const voucherNo = await nextYearlyNo(tx, DOCUMENT_SERIES.CONTRA, companyId);
+          const { no: voucherNo, note } = await this.tallyNo(tx, dto, companyId, 'CONTRA');
           const voucher = await tx.contraVoucher.create({
             data: { companyId, voucherNo, type: dto.type, fromBankId: from?.id ?? null, toBankId: to?.id ?? null, amount, reference: null, note: TALLY_BRING_IN.NOTE, sourceRequestId: dto.sourceRequestId, createdBy: user.id, createdAt: at, ...originColumns(dto, user) },
           });
@@ -627,13 +724,43 @@ export class OfficeCashService {
             route = `${fromName} → ${toName}`;
             balance = await this.book.balance(tx, companyId);
           }
-          await this.audit(tx, companyId, user, CUSTOMER_AUDIT_ACTIONS.CONTRA, `${voucherNo}: ${formatInr(amount)} ${route}, brought in from ${tallyVoucherText(dto)}; office cash now ${formatInr(balance)}`, { voucherId: voucher.id, voucherNo, ...tallyRefs(dto) });
+          await this.audit(tx, companyId, user, CUSTOMER_AUDIT_ACTIONS.CONTRA, `${voucherNo}: ${formatInr(amount)} ${route}, brought in from ${tallyVoucherText(dto)} (${note}); office cash now ${formatInr(balance)}`, { voucherId: voucher.id, voucherNo, ...tallyRefs(dto) });
           endIfDry();
           return voucher;
         }, BOOK_TX_OPTIONS);
       },
       (row) => ({ docId: row.id, docNo: row.voucherNo }),
+      this.numberClash(dto, companyId, 'CONTRA'),
     );
+  }
+
+  /**
+   * S1-17: the voucher keeps Tally's number (broughtInNo): the series moves past it when it is on the book's series (taken
+   * where minting takes the series' lock, before the book), a number already on a voucher of this kind is refused
+   * (NUMBER_USED), another format is kept as issued, and a voucher with no number in Tally takes the series' next.
+   */
+  private tallyNo(tx: Prisma.TransactionClient, dto: TallyBringInDto, companyId: string, kind: TallyVoucherKind) {
+    const { series, label } = TALLY_VOUCHERS[kind];
+    return broughtInNo(tx, dto, { series, companyId, label }, (no) => this.voucherHolding(tx, kind, companyId, no), () => nextYearlyNo(tx, series, companyId));
+  }
+
+  /** runBringIn's clash: two documents saved with Tally's number at the same moment. */
+  private numberClash(dto: TallyBringInDto, companyId: string, kind: TallyVoucherKind) {
+    const { series, label } = TALLY_VOUCHERS[kind];
+    return { field: 'voucherNo', series, label, dto, holder: (no: string) => this.voucherHolding(this.prisma, kind, companyId, no) };
+  }
+
+  /** The voucher of this kind in this book carrying this number, reversed or not: the unique key (companyId, voucherNo), exact. */
+  private async voucherHolding(
+    client: Pick<Prisma.TransactionClient, 'mdCashVoucher' | 'pettyVoucher' | 'contraVoucher'>,
+    kind: TallyVoucherKind,
+    companyId: string,
+    no: string,
+  ): Promise<NumberHolder> {
+    const args = { where: { companyId_voucherNo: { companyId, voucherNo: no } }, select: { voucherNo: true, tallyMasterId: true } };
+    const row =
+      kind === 'MD' ? await client.mdCashVoucher.findUnique(args) : kind === 'PETTY' ? await client.pettyVoucher.findUnique(args) : await client.contraVoucher.findUnique(args);
+    return row && { no: row.voucherNo, tallyMasterId: row.tallyMasterId };
   }
 
   /**
@@ -642,7 +769,7 @@ export class OfficeCashService {
    */
   async bringInCashLine(companyId: string, user: RequestUser, dto: TallyCashLineDto) {
     const amount = dec(dto.amount);
-    voucherAt(dto.tallyOrigin.voucherDate);
+    voucherInstant(dto.tallyOrigin.voucherDate);
     const find = async () => {
       const row = await this.prisma.officeCashEntry.findUnique({ where: { companyId_sourceRequestId: { companyId, sourceRequestId: dto.sourceRequestId } } });
       if (!row) return null;
@@ -908,6 +1035,10 @@ export class OfficeCashService {
     };
   }
 
+  private mdView(v: MdCashVoucher, names: Map<string, string>) {
+    return { ...this.mdRow(v), createdByName: firstName(names, v.createdBy), reversedByName: firstName(names, v.reversedBy) };
+  }
+
   private contraRow(v: ContraVoucher) {
     return {
       id: v.id,
@@ -971,7 +1102,7 @@ export class OfficeCashService {
     return {
       id: r.id,
       at: r.at.toISOString(),
-      date: formatDbDate(r.date),
+      date: fromDbDate(r.date),
       kind: r.kind,
       kindLabel: OFFICE_CASH_KIND_LABEL[r.kind],
       ref: r.ref,

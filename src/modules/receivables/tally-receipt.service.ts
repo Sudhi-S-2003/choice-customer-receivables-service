@@ -1,11 +1,10 @@
 import { Injectable } from '@nestjs/common';
 import { OfficeCashKind, Prisma, TenderMode } from '@prisma/client';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
-import { CASH_CUSTODY, CUSTOMER_AUDIT_ACTIONS, ERROR_CODES, RECEIPT_CONTEXT } from '../../common/constants/business.constants';
+import { CASH_CUSTODY, CUSTOMER_AUDIT_ACTIONS, DOCUMENT_SERIES, ERROR_CODES, RECEIPT_CONTEXT } from '../../common/constants/business.constants';
 import { RequestUser } from '../../common/decorators/current-user.decorator';
 import { dec, formatInr, toNumber, ZERO } from '../../common/utils/money.util';
-import { assertSameBringIn, bringInRefused, BringInResult, originColumns, runBringIn, tallyRefs, tallyVoucherText, voucherAt } from '../../common/utils/tally-bring-in.util';
-import { BOOK_TX_OPTIONS, OfficeCashBookService } from '../office-cash/office-cash-book.service';
+import { assertSameBringIn, bringInRefused, broughtInNo, BringInResult, NumberHolder, originColumns, runBringIn, tallyRefs, tallyVoucherText, voucherInstant } from '../../common/utils/tally-bring-in.util';import { BOOK_TX_OPTIONS, OfficeCashBookService } from '../office-cash/office-cash-book.service';
 import { BillAllocationPlan, ReceiptLedgerService } from './receipt-ledger.service';
 import { PaymentComponentDto, TallyReceiptDto } from './dto/receivables.dto';
 
@@ -15,7 +14,7 @@ const EPS = new Prisma.Decimal('0.004');
 /**
  * Stage 3: a receipt entered only in Tally becomes an ERP collection receipt (tally-bring-in-contract.md; demo tally/bringIn.ts
  * bringInReceipt). Agst Ref only: tally-sync refuses a New Ref before calling, and every bill named must be open for the customer
- * with enough pending. The bills and the outstanding fall, the ERP's next RCT number is taken, and the cash Tally put in the office
+ * with enough pending. The bills and the outstanding fall, the receipt keeps Tally's number (S1-17, broughtInNo), and the cash Tally put in the office
  * cash ledger lands in office cash as one FROM_TALLY line ("Receipt from X entered in Tally"): it never passed through a drawer,
  * a driver or a collector, so the receipt's custody is OFFICE and the counter closing never expects it.
  */
@@ -29,7 +28,7 @@ export class TallyReceiptService {
 
   /** POST /receivables/tally-bring-in/receipt */
   async bringIn(user: RequestUser, companyId: string, dto: TallyReceiptDto): Promise<BringInResult> {
-    const at = voucherAt(dto.tallyOrigin.voucherDate);
+    const at = voucherInstant(dto.tallyOrigin.voucherDate);
     const total = dto.allocations.reduce((acc, a) => acc.plus(dec(a.amount)), ZERO);
     const find = async () => {
       const row = await this.prisma.receipt.findUnique({
@@ -86,7 +85,10 @@ export class TallyReceiptService {
           const taken = allocations.reduce((acc, a) => acc.plus(a.amount), ZERO);
           await tx.customer.update({ where: { id: customer.id }, data: { currentOutstanding: { decrement: taken } } });
 
+          // Tally's number, where minting would take the series' lock: before the book
+          const { no: receiptNo, note } = await broughtInNo(tx, dto, this.doc(companyId), (no) => this.holding(tx, companyId, no), () => this.ledger.nextReceiptNo(tx, companyId));
           const receipt = await this.ledger.mint(tx, {
+            receiptNo,
             companyId,
             customerId: customer.id,
             context: RECEIPT_CONTEXT.COLLECTION,
@@ -118,7 +120,7 @@ export class TallyReceiptService {
               companyId,
               action: CUSTOMER_AUDIT_ACTIONS.COLLECTION,
               customerId: customer.id,
-              detail: `${receipt.receiptNo}: ${formatInr(taken)} from ${customer.name} against ${allocations.map((a) => `${a.ref} ${formatInr(a.amount)}`).join(', ')}, brought in from ${tallyVoucherText(dto)}${cashText}`,
+              detail: `${receipt.receiptNo}: ${formatInr(taken)} from ${customer.name} against ${allocations.map((a) => `${a.ref} ${formatInr(a.amount)}`).join(', ')}, brought in from ${tallyVoucherText(dto)} (${note})${cashText}`,
               actorId: user.id,
               actorRole: user.roleCode ?? 'UNKNOWN',
               refs: { receiptId: receipt.id, receiptNo: receipt.receiptNo, receiptContext: receipt.context, amount: toNumber(taken), against: allocations.map((a) => a.ref).join(', '), ...tallyRefs(dto) },
@@ -130,7 +132,18 @@ export class TallyReceiptService {
         }, BOOK_TX_OPTIONS);
       },
       (row) => ({ docId: row.id, docNo: row.receiptNo }),
+      { field: 'receiptNo', series: DOCUMENT_SERIES.RECEIPT, label: this.doc(companyId).label, dto, holder: (no) => this.holding(this.prisma, companyId, no) },
     );
+  }
+
+  private doc(companyId: string) {
+    return { series: DOCUMENT_SERIES.RECEIPT, companyId, label: 'receipt' };
+  }
+
+  /** The receipt of this book carrying this number, reversed or not: the unique key (companyId, receiptNo), exact. */
+  private async holding(client: Pick<Prisma.TransactionClient, 'receipt'>, companyId: string, no: string): Promise<NumberHolder> {
+    const row = await client.receipt.findUnique({ where: { companyId_receiptNo: { companyId, receiptNo: no } }, select: { receiptNo: true, tallyMasterId: true } });
+    return row && { no: row.receiptNo, tallyMasterId: row.tallyMasterId };
   }
 
   /** Cash is the office cash ledger; a bank tender names a bank on the list and carries the Tally voucher as its reference. */

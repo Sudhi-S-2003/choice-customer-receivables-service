@@ -1,8 +1,9 @@
 // The customer master's rules that need no database: the editable fields, what changed between two versions of a
 // customer, the GSTIN against the state code, and reading one row of a customer CSV. customers.service.ts and
 // customer-import.service.ts apply them inside their transactions.
-import { Customer, CustomerType, PriceLevel } from '@prisma/client';
+import { Customer, CustomerType } from '@prisma/client';
 import { isValidGstin } from '../../common/utils/gstin.util';
+import { CASH_CUSTOMER_TERMS } from '../../common/constants/business.constants';
 
 /** The fields a person edits. Channel, owner, outstanding, series and Tally group move only through their own rules. */
 export interface CustomerFields {
@@ -19,10 +20,21 @@ export interface CustomerFields {
   email: string | null;
   creditLimit: number;
   creditDays: number;
-  defaultPriceLevel: PriceLevel;
+  // The customer's own level, by id and code together; both null: the channel's (P6e)
+  priceLevelId: string | null;
+  priceLevelCode: string | null;
 }
 
-export const FIELD_LABEL: Record<keyof CustomerFields, string> = {
+/** A level as the CSV's price_level names it. */
+export interface LevelName {
+  levelId: string;
+  code: string;
+  name: string;
+  active: boolean;
+}
+
+type ShownField = Exclude<keyof CustomerFields, 'priceLevelId'>;
+export const FIELD_LABEL: Record<ShownField, string> = {
   name: 'Name',
   tallyName: 'Tally name',
   customerType: 'Type',
@@ -36,9 +48,9 @@ export const FIELD_LABEL: Record<keyof CustomerFields, string> = {
   email: 'E-mail',
   creditLimit: 'Credit limit',
   creditDays: 'Credit days',
-  defaultPriceLevel: 'Price level',
+  priceLevelCode: 'Price level',
 };
-const FIELDS = Object.keys(FIELD_LABEL) as (keyof CustomerFields)[];
+const FIELDS = Object.keys(FIELD_LABEL) as ShownField[];
 
 export const CODE_PATTERN = /^[A-Za-z0-9/_.-]{1,30}$/;
 export const TEXT_PATTERN = /^[^\x00-\x1F\x7F]*$/;
@@ -67,28 +79,43 @@ export function fieldsOf(c: Customer): CustomerFields {
     email: c.email,
     creditLimit: Number(c.creditLimit),
     creditDays: c.creditDays,
-    defaultPriceLevel: c.defaultPriceLevel,
+    priceLevelId: c.priceLevelId,
+    priceLevelCode: c.priceLevelCode,
   };
 }
 
+/** One changed field. creditCycle is not a CustomerFields column (it is JSON, kept by credit-terms.rules.ts): from and to are
+ * the cycle in words. */
 export interface FieldChange {
-  field: keyof CustomerFields;
+  field: ShownField | 'creditCycle';
   label: string;
   from: string | number | null;
   to: string | number | null;
 }
 
+/** The credit terms fields: a change of any of them needs customer:credit_terms_manage (D-C2) and has its own audit line. */
+export const CREDIT_TERMS_FIELDS: readonly FieldChange['field'][] = ['creditLimit', 'creditDays', 'creditCycle'];
+
 export function changesOf(before: CustomerFields, after: CustomerFields): FieldChange[] {
   return FIELDS.filter((f) => before[f] !== after[f]).map((f) => ({ field: f, label: FIELD_LABEL[f], from: before[f], to: after[f] }));
 }
 
+/** The columns that changed, to write those alone: another edit's are left as it wrote them. A level is its id and its code together. */
+export function changedColumns(before: CustomerFields, after: CustomerFields): Partial<CustomerFields> {
+  const changed = (Object.keys(after) as (keyof CustomerFields)[]).filter((f) => before[f] !== after[f]);
+  const level = changed.some((f) => f === 'priceLevelId' || f === 'priceLevelCode') ? (['priceLevelId', 'priceLevelCode'] as const) : [];
+  return Object.fromEntries([...new Set([...changed, ...level])].map((f) => [f, after[f]]));
+}
+
 const inr = (n: number) => `₹${n.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-function shown(field: keyof CustomerFields, value: string | number | null): string {
+function shown(field: FieldChange['field'], value: string | number | null): string {
   if (value === null || value === '') return '—';
   if (field === 'creditLimit') return inr(Number(value));
   return String(value);
 }
 export const describeChanges = (changes: FieldChange[]) => changes.map((c) => `${c.label} ${shown(c.field, c.from)} → ${shown(c.field, c.to)}`).join('; ');
+/** The new values only, for a customer being added: "Credit limit ₹50,000.00; Credit days 15". */
+export const describeValues = (changes: FieldChange[]) => changes.map((c) => `${c.label} ${shown(c.field, c.to)}`).join('; ');
 
 // ---------------------------------------------------------------- the CSV
 
@@ -108,10 +135,20 @@ export const CUSTOMER_CSV_COLUMNS = [
   'credit_limit',
   'credit_days',
   'price_level',
+  // yes or no (P6 M3): no deactivates the customer with the reason "CSV", yes reactivates it, blank keeps it
+  'active',
+  // Shown, not set here (PUT /customers/:id/sister-company): a cell that differs from the mark is refused
+  'sister_company',
 ] as const;
 export type CustomerCsvColumn = (typeof CUSTOMER_CSV_COLUMNS)[number];
 
-export const csvRowOf = (code: string, f: CustomerFields) => [
+/** What a customer's row carries beside its fields: its state and its sister mark. */
+export interface CustomerCsvState {
+  active: boolean;
+  sisterCompany: string | null;
+}
+
+export const csvRowOf = (code: string, f: CustomerFields, state: CustomerCsvState = { active: true, sisterCompany: null }) => [
   code,
   f.name,
   f.tallyName,
@@ -126,8 +163,19 @@ export const csvRowOf = (code: string, f: CustomerFields) => [
   f.email,
   f.creditLimit.toFixed(2),
   String(f.creditDays),
-  f.defaultPriceLevel,
+  f.priceLevelCode,
+  state.active ? 'yes' : 'no',
+  state.sisterCompany ?? '',
 ];
+
+/** The active cell: true or false, null when it is blank (keep), undefined when it is neither yes nor no. */
+export function readActiveCell(raw: string): boolean | null | undefined {
+  const v = raw.trim().toLowerCase();
+  if (v === '') return null;
+  if (v === 'yes' || v === 'y' || v === 'true') return true;
+  if (v === 'no' || v === 'n' || v === 'false') return false;
+  return undefined;
+}
 
 export type RowRead = { ok: true; fields: CustomerFields } | { ok: false; error: string };
 
@@ -137,9 +185,10 @@ const decimals = (raw: string) => (raw.includes('.') ? raw.split('.')[1].length 
 /**
  * Reads one row. `existing` is the customer the row's code names, or null for a new one. For an existing customer a blank
  * cell keeps the value; tally name, GSTIN and e-mail are cleared on the customer's page, not by a file. A new customer
- * needs every column but tally_name, gstin, email, distance_km (0) and price_level (INSTITUTIONAL).
+ * needs every column but tally_name, gstin, email, distance_km (0), price_level (its channel's) and credit_limit and
+ * credit_days (a cash customer: limit 0, 0 days). A price level is taken off on the customer's page. `levels`: the book's.
  */
-export function readCustomerRow(cell: (column: CustomerCsvColumn) => string, existing: CustomerFields | null): RowRead {
+export function readCustomerRow(cell: (column: CustomerCsvColumn) => string, existing: CustomerFields | null, levels: readonly LevelName[]): RowRead {
   const fail = (error: string): RowRead => ({ ok: false, error });
   const text = (column: CustomerCsvColumn, max: number) => {
     const v = cell(column).replace(/\s+/g, ' ').trim();
@@ -188,17 +237,18 @@ export function readCustomerRow(cell: (column: CustomerCsvColumn) => string, exi
     creditDays = number(cell('credit_days'));
     if (!Number.isInteger(creditDays) || creditDays < 0 || creditDays > 365) return fail('credit_days: a whole number from 0 to 365');
   }
-  let defaultPriceLevel: PriceLevel | undefined;
+  let level: LevelName | undefined;
   if (cell('price_level')) {
-    // "Cash & Carry", "cash and carry" and "CASH_AND_CARRY" are one level
-    const level = cell('price_level').toUpperCase().replace(/&/g, ' AND ').replace(/[\s_-]+/g, '');
-    const known = (Object.values(PriceLevel) as string[]).find((p) => p.replace(/_/g, '') === level);
-    if (!known) return fail(`price_level: "${cell('price_level')}" is not ${Object.values(PriceLevel).join(', ')}`);
-    defaultPriceLevel = known as PriceLevel;
+    // By code or by name: "Cash & Carry", "cash and carry" and "CASH_AND_CARRY" are one level
+    const key = (text: string) => text.toUpperCase().replace(/&/g, ' AND ').replace(/[\s_-]+/g, '');
+    level = levels.find((l) => key(l.code) === key(cell('price_level'))) ?? levels.find((l) => key(l.name) === key(cell('price_level')));
+    if (!level) return fail(`price_level: "${cell('price_level')}" is not ${levels.filter((l) => l.active).map((l) => l.code).join(', ')}`);
+    if (!level.active && level.code !== existing?.priceLevelCode) return fail(`price_level: ${level.name} is inactive`);
   }
 
   if (!existing) {
-    const missing = (['name', 'customer_type', 'address', 'area', 'pincode', 'state_code', 'phone', 'credit_limit', 'credit_days'] as const).filter((c) => !cell(c));
+    // credit_limit and credit_days left blank: a cash customer (CASH_CUSTOMER_TERMS); credit needs customer:credit_terms_manage
+    const missing = (['name', 'customer_type', 'address', 'area', 'pincode', 'state_code', 'phone'] as const).filter((c) => !cell(c));
     if (missing.length) return fail(`A new customer needs ${missing.join(', ')}`);
   }
   const keep = <K extends keyof CustomerFields>(k: K, v: CustomerFields[K] | undefined): CustomerFields[K] | undefined => (v !== undefined ? v : existing?.[k]);
@@ -214,9 +264,10 @@ export function readCustomerRow(cell: (column: CustomerCsvColumn) => string, exi
     distanceKm: keep('distanceKm', distanceKm) ?? 0,
     phone: keep('phone', phone)!,
     email: keep('email', email) ?? null,
-    creditLimit: keep('creditLimit', creditLimit)!,
-    creditDays: keep('creditDays', creditDays)!,
-    defaultPriceLevel: keep('defaultPriceLevel', defaultPriceLevel) ?? PriceLevel.INSTITUTIONAL,
+    creditLimit: keep('creditLimit', creditLimit) ?? CASH_CUSTOMER_TERMS.creditLimit,
+    creditDays: keep('creditDays', creditDays) ?? CASH_CUSTOMER_TERMS.creditDays,
+    priceLevelId: keep('priceLevelId', level?.levelId) ?? null,
+    priceLevelCode: keep('priceLevelCode', level?.code) ?? null,
   };
   if (!gstinMatchesState(fields.gstin, fields.stateCode)) return fail(`gstin ${fields.gstin} is from state ${fields.gstin!.slice(0, 2)}, not state_code ${fields.stateCode}`);
   return { ok: true, fields };

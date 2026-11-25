@@ -3,7 +3,8 @@ import { Prisma } from '@prisma/client';
 import { ERROR_CODES } from '../constants/business.constants';
 import { RequestUser } from '../decorators/current-user.decorator';
 import { TallyBringInDto } from '../dto/tally-bring-in.dto';
-import { businessDate, isRealDate } from './date.util';
+import { BUSINESS_ZONE, businessDateOf, isRealDate } from './date.util';
+import { heldYearlyNo, keepYearlyNo } from './document-sequence.util';
 
 /** What an applied step answers, and what a dry run answers (tally-bring-in-contract.md, Request Shapes). */
 export type BringInResult = { docId: string; docNo: string } | { ok: true; docId?: string; docNo?: string };
@@ -49,14 +50,16 @@ export function asBringInRefusal(err: unknown): unknown {
 }
 
 /**
- * When the document happened: the voucher's date. Today uses the current time; an earlier (or later) date uses 12:00 IST
- * on that day, so it lands on that business day whatever the timezone arithmetic.
+ * When the document happened: the voucher's date (contract: Dates). A voucher dated today keeps the current time; an earlier (or
+ * later) date is 12:00 on that day in the business zone, worked out by Temporal, so it lands on that business day and stays
+ * midday on a day of 23 or 25 hours.
  */
-export function voucherAt(voucherDate: string, now: Date = new Date()): Date {
+export function voucherInstant(voucherDate: string, now: Date = new Date(), zone: string = BUSINESS_ZONE): Date {
   if (!isRealDate(voucherDate)) {
     throw new BadRequestException({ error: ERROR_CODES.INVALID_DATE, message: `${voucherDate} is not a real date.` });
   }
-  return voucherDate === businessDate(now) ? now : new Date(`${voucherDate}T06:30:00.000Z`);
+  if (voucherDate === businessDateOf(now, zone)) return now;
+  return new Date(Temporal.PlainDate.from(voucherDate).toZonedDateTime({ timeZone: zone, plainTime: '12:00' }).epochMilliseconds);
 }
 
 export function originColumns(dto: TallyBringInDto, user: RequestUser, now: Date = new Date()): TallyOriginColumns {
@@ -82,16 +85,58 @@ export function tallyRefs(dto: TallyBringInDto) {
 const isUniqueOn = (err: unknown, field: string) =>
   err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002' && String(err.meta?.target).includes(field);
 
+/** details.reason when Tally's number is already on a document of this book (the code order-sales and procurement use). */
+export const NUMBER_USED = 'NUMBER_USED';
+
+/** Tally's number for the voucher, trimmed; null when it has none. */
+export const tallyNumberOf = (dto: TallyBringInDto): string | null => dto.tallyOrigin.voucherNo?.trim() || null;
+
+/** The document of this book already carrying a number, as the refusal names it. */
+export type NumberHolder = { no: string; tallyMasterId: number | null } | null;
+
+/** 409 BRING_IN_REFUSED NUMBER_USED: Tally's number is on a document of this book already. Never renumbered. */
+export function tallyNumberUsed(label: string, no: string, holder: NumberHolder, dto: TallyBringInDto): ConflictException {
+  const as = holder && holder.no !== no ? ` (as ${holder.no})` : '';
+  const same = holder && holder.tallyMasterId === dto.tallyOrigin.masterId ? ', brought in from this same Tally voucher' : '';
+  const what = holder ? `already has ${label} ${no}${as}${same}` : `gave ${label} number ${no} to another document at the same moment`;
+  return bringInRefused(NUMBER_USED, `The app ${what}. Two documents cannot share a number: settle it in Tally, or resolve this with a note.`, { docNo: no, existing: holder?.no ?? null });
+}
+
+/**
+ * S1-17: the number of a document brought in from Tally is Tally's, as for a sale (order-sales; compliance adopts it). On the
+ * book's series (RCT, CMD, CTR, PCV) the series moves past it first (keepYearlyNo, under the series row's lock, where minting
+ * takes it), then the book is read (`holder`, cancelled and reversed documents too): a number already there is refused
+ * (NUMBER_USED), never renumbered. Another format is kept as issued and leaves the series alone. A voucher with no number in
+ * Tally takes the book's next number (`mint`), as an app document. `note` says which, for the audit line.
+ */
+export async function broughtInNo(
+  tx: Prisma.TransactionClient,
+  dto: TallyBringInDto,
+  doc: { series: string; companyId: string; label: string },
+  holder: (no: string) => Promise<NumberHolder>,
+  mint: () => Promise<string>,
+): Promise<{ no: string; note: string }> {
+  const no = tallyNumberOf(dto);
+  if (!no) return { no: await mint(), note: `Tally gave it no number: the book's next ${doc.series} number` };
+  // On the series the document holds the series' own spelling, so this one exact look-up finds the number however Tally spelt it
+  const kept = await keepYearlyNo(tx, doc.series, doc.companyId, no);
+  const held = await holder(kept.no);
+  if (held) throw tallyNumberUsed(doc.label, no, held, dto);
+  return { no: kept.no, note: kept.onSeries ? `Tally's number kept, the ${doc.series} series moved past it` : `Tally's number kept as issued (not on the ${doc.series} series)` };
+}
+
 /**
  * The shape of every owner step: a repeat of sourceRequestId returns the first result (a dry run of a step already applied
  * passes, so Bring into the app again resumes after it); otherwise `apply` runs one transaction and calls `endIfDry()` as its
- * last statement, which rolls the dry run back. A refusal leaves as 409 BRING_IN_REFUSED.
+ * last statement, which rolls the dry run back. A refusal leaves as 409 BRING_IN_REFUSED. `clash` names the document's number
+ * column: a unique clash there is the same step's winner, else NUMBER_USED.
  */
 export async function runBringIn<T>(
   dryRun: boolean,
   find: () => Promise<T | null>,
   apply: (endIfDry: () => void) => Promise<T>,
   doc: (row: T) => { docId: string; docNo: string },
+  clash?: { field: string; series: string; label: string; dto: TallyBringInDto; holder: (no: string) => Promise<NumberHolder> },
 ): Promise<BringInResult> {
   const answer = (row: T): BringInResult => (dryRun ? { ok: true, ...doc(row) } : doc(row));
   const repeat = await find();
@@ -104,10 +149,17 @@ export async function runBringIn<T>(
     );
   } catch (err) {
     if (err instanceof DryRunRollback) return { ok: true };
-    if (isUniqueOn(err, 'sourceRequestId')) {
+    const numberTaken = !!clash && isUniqueOn(err, clash.field);
+    // A number refused may be this request's own document, saved a moment before by a repeat of it (it waited at the series' lock)
+    const reason = err instanceof ConflictException ? (err.getResponse() as { details?: { reason?: string } }).details?.reason : undefined;
+    const refusedNo = reason === NUMBER_USED || reason === ERROR_CODES.CREDIT_NOTE_NUMBER_USED;
+    if (numberTaken || refusedNo || isUniqueOn(err, 'sourceRequestId')) {
       const winner = await find();
       if (winner) return answer(winner);
     }
+    // `clash`: another document took Tally's number at the same moment (a number not on the series takes no lock)
+    const no = numberTaken ? tallyNumberOf(clash!.dto) : null;
+    if (no) throw tallyNumberUsed(clash!.label, no, await clash!.holder(heldYearlyNo(clash!.series, no)), clash!.dto);
     throw asBringInRefusal(err);
   }
 }

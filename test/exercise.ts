@@ -16,7 +16,9 @@ import { Reflector } from '@nestjs/core';
 import { CashBankKind, Prisma } from '@prisma/client';
 import { dec, ZERO } from '../src/common/utils/money.util';
 import { lineAmounts } from '../src/common/utils/gst-calc.util';
-import { businessDate, financialYearLabel, toDbDate } from '../src/common/utils/date.util';
+import { addDays, businessDateOf, businessToday, toDbDate } from '../src/common/utils/date.util';
+import { documentNumberYear, onCreditNoteSeries, onYearlySeries } from '../src/common/utils/document-sequence.util';
+import { broughtInNo, NUMBER_USED } from '../src/common/utils/tally-bring-in.util';
 import { maskBankName } from '../src/common/utils/mask.util';
 import { CASH_RULES, ERROR_CODES, KAFKA_EVENTS } from '../src/common/constants/business.constants';
 import { PERMISSIONS } from '../src/common/constants/permissions.constant';
@@ -32,19 +34,22 @@ import { OfficeCashBookService } from '../src/modules/office-cash/office-cash-bo
 import { OfficeCashController } from '../src/modules/office-cash/office-cash.controller';
 import { OfficeCashService } from '../src/modules/office-cash/office-cash.service';
 import { ApprovePettyDto, CashToMdDto, ContraDto, RaisePettyDto, RejectPettyDto, ReverseVoucherDto, SaveBankDto, SaveHeadDto, SaveListItemDto } from '../src/modules/office-cash/dto/office-cash.dto';
-import { nullFieldsOf, UpdateCustomerDto, UpdateCustomerEmailDto } from '../src/modules/customers/dto/customer.dto';
+import { nullFieldsOf, SearchCustomersQueryDto, UpdateCustomerDto, UpdateCustomerEmailDto } from '../src/modules/customers/dto/customer.dto';
 import { CustomersService } from '../src/modules/customers/customers.service';
 import { CustomerImportService } from '../src/modules/customers/customer-import.service';
 import { CustomersController } from '../src/modules/customers/customers.controller';
 import { changesOf, csvRowOf, CUSTOMER_CSV_COLUMNS, describeChanges, gstinMatchesState, readCustomerRow } from '../src/modules/customers/customer-master.rules';
 import { CustomerLedgerQueryDto } from '../src/modules/customers/dto/customer.dto';
-import { AGE_BUCKETS, ageBucket } from '../src/modules/customers/ageing.util';
+import { AGE_BUCKETS, ageBucket, daysOverdue } from '../src/modules/customers/ageing.util';
 import { ListCreditNotesQueryDto } from '../src/modules/credit-notes/dto/credit-note.dto';
-import { flagWhere } from '../src/modules/credit-notes/credit-notes.service';
+import { CreditNotesService, flagWhere } from '../src/modules/credit-notes/credit-notes.service';
+import { agedOpen, assessCredit } from '../src/modules/customers/credit-standing.service';
+import { OrderReaderService } from '../src/infrastructure/readers/order-reader.service';
+import { encodeCursor } from '../src/common/dto/cursor';
 import { ReceivablesController } from '../src/modules/receivables/receivables.controller';
-import { ReceivablesOverviewQueryDto } from '../src/modules/receivables/dto/receivables.dto';
-import { bucketBounds } from '../src/modules/receivables/receivables.service';
-import { addDays, businessDayRange, daysOverdue, startOfBusinessToday } from '../src/common/utils/date.util';
+import { ListReceiptsQueryDto, ReceivablesOverviewQueryDto } from '../src/modules/receivables/dto/receivables.dto';
+import { ReceiptLedgerService } from '../src/modules/receivables/receipt-ledger.service';
+import { bucketBounds, ReceivablesService } from '../src/modules/receivables/receivables.service';
 import { SERVICE_METADATA } from '../src/common/constants/service.constant';
 
 Logger.overrideLogger(false);
@@ -262,17 +267,29 @@ function bookSql(db: FakeDb, sql: string, values: any[]): any {
     row.balance = dec(row.balance).plus(delta);
     return [{ balance: row.balance }];
   }
-  if (sql.includes('NULL::numeric AS moved')) return [{ moved: null }];
+  if (sql.includes('SELECT DISTINCT r."tripId"')) {
+    // The trips whose driver still holds cash or a cheque (CounterService.tripsWithDriverCash): [companyId, limit]
+    const held = db.rows('receipt').filter((r) => r.companyId === values[0] && r.context === 'DELIVERY' && r.cashCustody === 'HELD' && r.tripId && (dec(r.cashAmount).gt(0) || (r.components ?? []).some((c: Row) => c.mode === 'CHEQUE')));
+    return [...new Set(held.map((r) => r.tripId as string))].sort().slice(0, values[1]).map((tripId) => ({ tripId }));
+  }
+  if (sql.includes('r.context = \'DELIVERY\'') && sql.includes('r."tripId" = ANY')) {
+    // What trips took (CounterService.takingsOf): [tripIds, companyId]
+    const taken = sorted(db.rows('receipt').filter((r) => values[0].includes(r.tripId) && r.companyId === values[1] && r.context === 'DELIVERY'), [{ createdAt: 'asc' }, { id: 'asc' }]);
+    if (sql.includes('SUM(r."cashAmount")')) return [...new Set(taken.map((r) => r.tripId))].map((tripId) => ({ tripId, cash: taken.filter((r) => r.tripId === tripId).reduce((acc, r) => acc.plus(r.cashAmount), ZERO) }));
+    return taken.flatMap((r) => (r.components ?? []).filter((c: Row) => c.mode === 'CHEQUE').map((c: Row) => ({ tripId: r.tripId, receiptId: r.id, receiptNo: r.receiptNo, orderId: r.orderId, ...c })));
+  }
   if (sql.includes('FROM office_cash_entries')) {
+    // What came after `to`: none is given here (test/list-filters.ts). Without dates the page's own clauses for them are empty
+    if (sql.includes('SUM(')) return [{ moved: null }];
+    values = values.filter((v) => v !== Prisma.empty);
     let balance = ZERO;
     const lines = sorted(db.rows('officeCashEntry').filter((e) => e.companyId === values[0]), [{ at: 'asc' }, { seq: 'asc' }]).map((e) => {
       balance = balance.plus(e.cashIn).minus(e.cashOut);
       return { ...e, balance };
     });
-    // Keyset reads of GET /office-cash/entries: [companyId, at, at, seq(, limit)]
-    const newer = (e: Row) => e.at.getTime() > new Date(values[1]).getTime() || (e.at.getTime() === new Date(values[1]).getTime() && Number(e.seq) >= Number(values[3]));
-    if (sql.includes('SUM(')) return [{ moved: lines.filter(newer).reduce((acc, e: Row) => acc.plus(e.cashIn).minus(e.cashOut), ZERO) }];
-    const newestFirst = values.length === 5 ? lines.reverse().filter((e) => !newer(e)) : lines.reverse();
+    // The page of GET /office-cash/entries after a cursor: [companyId, at, seq, limit]
+    const newer = (e: Row) => e.at.getTime() > new Date(values[1]).getTime() || (e.at.getTime() === new Date(values[1]).getTime() && Number(e.seq) >= Number(values[2]));
+    const newestFirst = values.length === 4 ? lines.reverse().filter((e) => !newer(e)) : lines.reverse();
     return newestFirst.slice(0, values[values.length - 1] as number);
   }
   if (sql.includes('FOR UPDATE')) return [];
@@ -344,8 +361,8 @@ const ARUN = person('usr-arun', 'Arun (Supervisor)', 'ADMIN', ['*']);
 const MOHAN = person('usr-mohan', 'Mohan (MD)', 'MD', [PERMISSIONS.OFFICE_CASH_VIEW]);
 const MANOJ = person('usr-manoj', 'Manoj K (Inventory)', 'INVENTORY', []);
 
-const FY = financialYearLabel();
-const today = () => businessDate();
+const FY = documentNumberYear();
+const today = () => businessToday();
 const FLOAT = { '500': 8 };
 const SETTINGS = { warnPct: 80, overdueGraceDays: 30, changeFloat: dec(4000), creditNoteLimit: dec(5000), pettyCashLimit: dec(2000), officeCashLedger: 'CASH IN HAND - OFFICE', mdCashLedger: 'CASH TAKEN BY MD' };
 
@@ -492,7 +509,7 @@ async function main() {
 
   await check('a backdated closing keeps its own date but takes its place in posting order', async () => {
     const w = world();
-    const yesterday = businessDate(new Date(Date.now() - 86400000));
+    const yesterday = addDays(businessToday(), -1);
     await w.cashToMd(100);
     await w.counter.openCounter('CTL', ANJALI, { date: yesterday, denominations: FLOAT });
     w.db.rows('receipt').push({ id: 'r1', companyId: 'CTL', context: 'COUNTER', cashCustody: 'DESK', cashAmount: dec(500), createdAt: new Date(Date.now() - 86400000) });
@@ -884,7 +901,8 @@ async function main() {
   await check('v_customer_ledger_moves appends ref and kind last; v_customer_bills and the tender reference are in the contract', async () => {
     const sql = readFileSync(join(__dirname, '../prisma/sql/contract-views.sql'), 'utf8');
     const ledger = sql.slice(sql.indexOf('CREATE OR REPLACE VIEW v_customer_ledger_moves'), sql.indexOf(';', sql.indexOf('CREATE OR REPLACE VIEW v_customer_ledger_moves')));
-    assert.ok(/AS customer_id, b\."billDate" AS at, b\.amount AS amount,\s+b\.ref AS ref, CASE WHEN b\.opening THEN 'OPENING_BILL' ELSE 'INVOICE' END AS kind/.test(ledger), 'existing columns keep their order');
+    // at stays an instant: a bill's billedAt, or for an opening bill (a date only) the start of its day in the business zone
+    assert.ok(/AS customer_id, COALESCE\(b\."billedAt", b\."billDate"::timestamp AT TIME ZONE business_time_zone\(\)\) AS at, b\.amount AS amount,\s+b\.ref AS ref, CASE WHEN b\.opening THEN 'OPENING_BILL' ELSE 'INVOICE' END AS kind/.test(ledger), 'existing columns keep their order');
     for (const kind of ['RECEIPT', 'CREDIT_NOTE', 'CASH_REFUND', 'CREDIT_NOTE_REVERSAL']) assert.ok(ledger.includes(`'${kind}'`), kind);
     assert.ok(/GRANT SELECT ON v_customer_bills TO choice_customer_reader/.test(sql));
     assert.ok(/r\."createdAt"  AS created_at,\s+c\.reference    AS reference\s+FROM payment_components/.test(sql), 'reference is appended last');
@@ -1091,6 +1109,21 @@ async function main() {
     assert.deepStrictEqual(second.items.map((r: Row) => [r.kind, r.balance]), [['CASH_TO_MD', 9000], ['OPENING', 10000]]);
     assert.strictEqual(second.nextCursor, null);
     await refuses(() => w.office.entries('CTL', { limit: 2, cursor: 'not-a-cursor' } as any), 400, 'INVALID_CURSOR');
+    // The cursor carries what the book held before its last line, so a page sums no newer line; anything else in its place is refused
+    const { i } = JSON.parse(Buffer.from(first.nextCursor, 'base64url').toString('utf8'));
+    assert.match(i, /^\d+:9000\.00$/);
+    const at = new Date().toISOString();
+    for (const id of ['5', '5:', '5:1', '5:abc', '5:1e3', ' 5:1.00', '5:1.00 OR 1=1', '9223372036854775808:1.00']) {
+      await refuses(() => w.office.entries('CTL', { limit: 2, cursor: encodeCursor({ value: at, id }, 'at', 'desc') } as any), 400, 'INVALID_CURSOR');
+    }
+    await refuses(() => w.office.entries('CTL', { limit: 2, cursor: encodeCursor({ value: 'noon', id: '5:1.00' }, 'at', 'desc') } as any), 400, 'INVALID_CURSOR');
+    // The overview's cursor is the same one: its 200 newest lines, then the page after them
+    for (let n = 0; n < 205; n += 1) await w.cashToMd(1);
+    const o: any = await w.office.overview('CTL');
+    assert.deepStrictEqual([o.rows.length, o.hasMore, o.rows[0].balance], [200, true, 8095]);
+    const after: any = await w.office.entries('CTL', { limit: 100, cursor: o.nextCursor } as any);
+    assert.deepStrictEqual(after.items.slice(0, 2).map((r: Row) => r.balance), [8295, 8296]);
+    assert.strictEqual(after.items.at(-1).balance, 10000);
   });
 
   await check('the fallback constants are there when v_system_settings is down', async () => {
@@ -1129,6 +1162,8 @@ async function main() {
     const oldName = ['cashHanded', 'ToMd'].join('');
     for (const file of files) {
       const text = readFileSync(file, 'utf8');
+      // The house job runner is the same file in every service: raw statements with bound values, and no Prisma model
+      if (file.endsWith('job-runner.ts')) continue;
       assert.ok(!text.includes(unsafe) && !text.includes(unsafeExec), `${file} uses Unsafe SQL`);
       assert.ok(!/RequirePermissions\([^)]*['"]/.test(text), `${file} has a raw permission string`);
       assert.ok(!text.includes(oldName), `${file} still has the old column name`);
@@ -1143,12 +1178,15 @@ async function main() {
 
   // ----------------------------------------------------------------
   await check('data access: the credit note list by issuedAt has a NULLS LAST index; open-bill reads say pending > 0 literally', async () => {
-    // The one migration (18 Nov 2026): the hand-kept keyset index is at the end of init, and no plain one beside it
+    // The one migration (18 Nov 2026): the hand-kept keyset index is at the end of init, with no plain one ending at the date beside it.
+    // The one ending with id (24 Nov 2026) is the list oldest first, read backwards
     const sql = readFileSync(join(process.cwd(), 'prisma', 'migrations', '20261105000000_init', 'migration.sql'), 'utf8');
     assert.doesNotMatch(sql, /CREATE INDEX "credit_notes_companyId_issuedAt_idx"/);
     assert.match(sql, /CREATE INDEX "credit_notes_companyId_issuedAt_nulls_last_id_idx" ON "credit_notes"\("companyId", "issuedAt" DESC NULLS LAST, "id" DESC\);/);
     // The partial open-bill indexes stay, with no full ("companyId", "dueDate") index restored beside them
     assert.doesNotMatch(sql, /CREATE INDEX "customer_bills_companyId_dueDate_idx"/);
+    // Nor one ending at the date beside the one with the id (P6): it would be chosen, at times, for the overdue page
+    assert.strictEqual((sql.match(/ON "customer_bills"\("companyId", "dueDate"/g) ?? []).length, 1);
     const schema = readFileSync(join(process.cwd(), 'prisma', 'schema.prisma'), 'utf8');
     assert.doesNotMatch(schema, /@@index\(\[companyId, issuedAt\(sort: Desc\)\]\)/);
     // A generic plan cannot prove "pending" > $n against the partial index's WHERE "pending" > 0: the literal can
@@ -1156,7 +1194,8 @@ async function main() {
     assert.match(overview, /FROM customer_bills\s+WHERE "companyId" = \$\{companyId\} AND pending > 0/);
     assert.doesNotMatch(overview, /customerBill\.aggregate/);
     const standing = readFileSync(join(process.cwd(), 'src', 'modules', 'customers', 'credit-standing.service.ts'), 'utf8');
-    assert.match(standing, /WHERE "customerId" = ANY\(\$\{customerIds\}::text\[\]\) AND pending > 0/);
+    assert.match(standing, /WHERE "customerId" >= c\.id AND "customerId" <= c\.id AND pending > 0 ORDER BY "customerId", "billDate", id LIMIT/);
+    assert.match(standing, /WHERE "customerId" = ANY\(\$\{ids\}::text\[\]\) AND pending > 0/);
   });
 
   await check('views: each v_tally_* view with tally_master_id appends tally_brought_in_by after it, no column moved', async () => {
@@ -1184,25 +1223,30 @@ async function main() {
     assert.strictEqual(gstinMatchesState('29ABCDE1234F1Z5', '32'), false);
     assert.strictEqual(gstinMatchesState(null, '32'), true);
     const cells = (values: Partial<Record<string, string>>) => (column: string) => values[column] ?? '';
-    const fresh = readCustomerRow(cells({ code: 'C-9', name: 'Hotel  Sea   Pearl', customer_type: 'horeca', address: 'Beach Rd', area: 'Kovalam', pincode: '695527', state_code: '32', phone: '+91 98470 12345', credit_limit: '₹50,000', credit_days: '15', price_level: 'Cash & Carry' }), null);
+    const LEVELS = [{ levelId: 'lvl-cc', code: 'CASH_AND_CARRY', name: 'Cash & Carry', active: true }, { levelId: 'lvl-old', code: 'OLD', name: 'Old', active: false }];
+    const fresh = readCustomerRow(cells({ code: 'C-9', name: 'Hotel  Sea   Pearl', customer_type: 'horeca', address: 'Beach Rd', area: 'Kovalam', pincode: '695527', state_code: '32', phone: '+91 98470 12345', credit_limit: '₹50,000', credit_days: '15', price_level: 'Cash & Carry' }), null, LEVELS);
     assert.ok(fresh.ok, !fresh.ok ? fresh.error : '');
-    assert.deepStrictEqual(fresh.ok && [fresh.fields.name, fresh.fields.customerType, fresh.fields.creditLimit, fresh.fields.defaultPriceLevel, fresh.fields.distanceKm], ['Hotel Sea Pearl', 'HORECA', 50000, 'CASH_AND_CARRY', 0]);
-    const missing = readCustomerRow(cells({ code: 'C-9', name: 'Hotel Sea Pearl' }), null);
-    assert.ok(!missing.ok && /needs customer_type, address, area, pincode, state_code, phone, credit_limit, credit_days/.test(missing.error));
+    assert.deepStrictEqual(fresh.ok && [fresh.fields.name, fresh.fields.customerType, fresh.fields.creditLimit, fresh.fields.priceLevelId, fresh.fields.priceLevelCode, fresh.fields.distanceKm], ['Hotel Sea Pearl', 'HORECA', 50000, 'lvl-cc', 'CASH_AND_CARRY', 0]);
+    assert.ok(!readCustomerRow(cells({ code: 'C-9', price_level: 'Hotels' }), null, LEVELS).ok, 'not a level of the book');
+    const missing = readCustomerRow(cells({ code: 'C-9', name: 'Hotel Sea Pearl' }), null, LEVELS);
+    assert.ok(!missing.ok && /needs customer_type, address, area, pincode, state_code, phone$/.test(missing.error));
+    // 0.1.0 (D-C2): blank credit cells on a new customer make a cash customer, limit 0 and 0 days
+    const cash = readCustomerRow(cells({ code: 'C-9', name: 'Hotel Sea Pearl', customer_type: 'horeca', address: 'Beach Rd', area: 'Kovalam', pincode: '695527', state_code: '32', phone: '+91 98470 12345' }), null, LEVELS);
+    assert.deepStrictEqual(cash.ok && [cash.fields.creditLimit, cash.fields.creditDays], [0, 0]);
     const existing = {
       name: 'Hotel Sea Pearl', tallyName: null, customerType: 'HORECA' as const, gstin: null, address: 'Beach Rd', area: 'Kovalam', pincode: '695527', stateCode: '32',
-      distanceKm: 12, phone: '+91 98470 12345', email: null, creditLimit: 50000, creditDays: 15, defaultPriceLevel: 'INSTITUTIONAL' as const,
+      distanceKm: 12, phone: '+91 98470 12345', email: null, creditLimit: 50000, creditDays: 15, priceLevelId: 'lvl-cc', priceLevelCode: 'CASH_AND_CARRY',
     };
-    const kept = readCustomerRow(cells({ code: 'C-9', credit_days: '30' }), existing);
+    const kept = readCustomerRow(cells({ code: 'C-9', credit_days: '30' }), existing, LEVELS);
     assert.ok(kept.ok);
     const changes = kept.ok ? changesOf(existing, kept.fields) : [];
     assert.strictEqual(describeChanges(changes), 'Credit days 15 → 30');
-    assert.ok(!readCustomerRow(cells({ code: 'C-9', pincode: '012345' }), existing).ok, 'a PIN code cannot start with 0');
-    assert.ok(!readCustomerRow(cells({ code: 'C-9', customer_type: 'hotel' }), existing).ok, 'not a type');
-    assert.ok(!readCustomerRow(cells({ code: 'C-9', credit_days: '400' }), existing).ok, 'over a year of credit');
+    assert.ok(!readCustomerRow(cells({ code: 'C-9', pincode: '012345' }), existing, LEVELS).ok, 'a PIN code cannot start with 0');
+    assert.ok(!readCustomerRow(cells({ code: 'C-9', customer_type: 'hotel' }), existing, LEVELS).ok, 'not a type');
+    assert.ok(!readCustomerRow(cells({ code: 'C-9', credit_days: '400' }), existing, LEVELS).ok, 'over a year of credit');
     // The export writes each customer as a row the import reads back unchanged
     const row = csvRowOf('C-9', existing);
-    const back = readCustomerRow((column) => String(row[CUSTOMER_CSV_COLUMNS.indexOf(column as never)] ?? ''), existing);
+    const back = readCustomerRow((column) => String(row[CUSTOMER_CSV_COLUMNS.indexOf(column as never)] ?? ''), existing, LEVELS);
     assert.ok(back.ok && changesOf(existing, back.fields).length === 0);
   });
 
@@ -1248,7 +1292,7 @@ async function main() {
       throw new Error('read the customer before refusing the nulls');
     };
     const user = { id: 'usr-arun', roleCode: 'ADMIN', permissions: ['*'] } as unknown as RequestUser;
-    for (const field of ['name', 'customerType', 'address', 'area', 'pincode', 'distanceKm', 'phone', 'stateCode', 'creditLimit', 'creditDays', 'defaultPriceLevel']) {
+    for (const field of ['name', 'customerType', 'address', 'area', 'pincode', 'distanceKm', 'phone', 'stateCode', 'creditLimit', 'creditDays']) {
       const dto = await pipe.transform({ [field]: null }, { type: 'body', metatype: UpdateCustomerDto });
       await refuses(() => svc.updateCustomer(user, 'CTL', 'cust-001', dto), 400, 'Bad Request', new RegExp(`${field} cannot be empty`));
     }
@@ -1257,13 +1301,14 @@ async function main() {
     assert.deepStrictEqual(nullFieldsOf({ gstin: null, tallyName: null, email: null }), []);
   });
 
-  await check('the customer export leaves out the sister company\'s own ledger, which the import refuses, so an unedited export imports', async () => {
+  await check('the customer export holds the whole book, the sister ledger and inactive customers included (P6 M3): no filter but the book', async () => {
     const svc = Object.create(CustomerImportService.prototype) as any;
     const wheres: any[] = [];
     svc.prisma = {
       customer: {
-        count: async ({ where }: any) => {
+        count: async ({ where, take }: any) => {
           wheres.push(where);
+          assert.strictEqual(take, 50_001, 'counted no further than a file holds');
           return 0;
         },
         findMany: async ({ where }: any) => {
@@ -1274,7 +1319,7 @@ async function main() {
     };
     await svc.exportCsv('CTL');
     assert.strictEqual(wheres.length, 2);
-    for (const where of wheres) assert.deepStrictEqual({ companyId: where.companyId, sisterCompany: where.sisterCompany }, { companyId: 'CTL', sisterCompany: null });
+    for (const where of wheres) assert.deepStrictEqual(where, { companyId: 'CTL' });
   });
 
   // ---------------------------------------------------------------- The web client review of 19 Nov 2026
@@ -1375,18 +1420,18 @@ async function main() {
     assert.deepStrictEqual((await w.counter.getMyCash('FS', 'usr-ravi') as any).driverTrips, [], 'another book');
   });
 
-  await check('B6 age buckets: each bucket\'s due-date range is what ageBucket(daysOverdue()) gives, for bills due at any hour', () => {
-    const now = new Date();
-    const today = startOfBusinessToday(now);
-    const bounds = bucketBounds(today);
-    for (let days = -3; days <= 45; days += 1) {
-      for (const hour of [0, 10, 23]) {
-        const dueDate = new Date(businessDayRange(businessDate(addDays(now, -days))).start.getTime() + hour * 3600000);
+  await check('B6 age buckets: each bucket\'s due-date range is what ageBucket(daysOverdue()) gives, for every due date as a DATE', () => {
+    // 0.1.0: "dueDate" is a DATE, so a bucket is a range of business dates; the DATE column reads back as UTC midnight
+    for (const now of [new Date(), new Date('2026-11-22T18:29:59Z'), new Date('2026-11-22T18:30:00Z')]) {
+      const bounds = bucketBounds(businessDateOf(now));
+      for (let days = -3; days <= 45; days += 1) {
+        const due = addDays(businessDateOf(now), -days);
         const inRange = AGE_BUCKETS.filter(({ key }) => {
           const { gte, lt } = bounds[key];
-          return (!gte || dueDate >= gte) && (!lt || dueDate < lt);
+          return (!gte || due >= gte) && (!lt || due < lt);
         }).map((b) => b.key);
-        assert.deepStrictEqual(inRange, [ageBucket(daysOverdue(dueDate, now))], `${days} days ago at ${hour}:00`);
+        assert.deepStrictEqual(inRange, [ageBucket(daysOverdue(toDbDate(due), now))], `${days} days ago`);
+        assert.strictEqual(daysOverdue(toDbDate(due), now), Math.max(days, 0), `${days} days ago`);
       }
     }
   });
@@ -1424,6 +1469,35 @@ async function main() {
     assert.match(sql, /CREATE INDEX "receipts_createdBy_createdAt_idx" ON "receipts"\("createdBy", "createdAt" DESC\);/);
     // The hand-kept part still closes the file, after everything Prisma generates
     assert.ok(sql.indexOf('-- Hand-kept:') > sql.indexOf('receipts_createdBy_createdAt_idx'), 'hand-kept part last');
+  });
+
+  await check('S3 7.6: the credit-note sweeps\' partial indexes ("issuedAt", id) WHERE issued and ("reversedAt", id) WHERE reversed, in the init\'s hand-kept part with their queries; the view exposes both orders', () => {
+    const root = process.cwd();
+    const sql = readFileSync(join(root, 'prisma', 'migrations', '20261105000000_init', 'migration.sql'), 'utf8').replace(/\r/g, '');
+    const ddl = 'CREATE INDEX "credit_notes_issuedAt_id_issued_idx" ON "credit_notes"("issuedAt", "id") WHERE "issuedAt" IS NOT NULL;';
+    assert.strictEqual(sql.split(ddl).length, 2, 'the index, once');
+    assert.ok(sql.indexOf(ddl) > sql.indexOf('-- Hand-kept:'), 'in the hand-kept part');
+    // Its comment names the query it serves
+    const before = sql.slice(0, sql.indexOf(ddl)).split('\n').slice(-3, -1).join('\n');
+    assert.match(before, /^-- analytics' sale_line_facts sweep \(S3 7\.6\): v_analytics_credit_notes WHERE \(issued_at, credit_note_id\) > \(\$1, \$2\) AND issued_at IS\n-- NOT NULL ORDER BY issued_at, credit_note_id LIMIT 100\./);
+    assert.match(readFileSync(join(root, 'prisma', 'schema.prisma'), 'utf8'), /credit_notes_issuedAt_id_issued_idx\)\. Prisma 5 cannot declare a partial index/);
+    // The reversed-note sweep's index beside it, with its query
+    const reversed = 'CREATE INDEX "credit_notes_reversedAt_id_reversed_idx" ON "credit_notes"("reversedAt", "id") WHERE "reversedAt" IS NOT NULL;';
+    assert.strictEqual(sql.split(reversed).length, 2, 'the reversed index, once');
+    assert.ok(sql.indexOf(reversed) > sql.indexOf(ddl), 'next to the issued one, in the hand-kept part');
+    const reversedComment = sql.slice(0, sql.indexOf(reversed)).split('\n').slice(-4, -1).join('\n');
+    assert.match(reversedComment, /^-- analytics' NOTES_REVERSED sweep \(sale_line_facts, S3 7\.6\): v_analytics_credit_notes WHERE reversed_at IS NOT NULL AND \(reversed_at,\n-- credit_note_id\) > \(\$1, \$2\) \[AND \(reversed_at, credit_note_id\) <= \(\$3, \$4\)\] ORDER BY reversed_at, credit_note_id LIMIT 100\.\n-- Partial on reversed notes\.$/);
+    // The order the sweep reads: issued_at and credit_note_id are columns of the view analytics reads, and the view says how to read it
+    const views = readFileSync(join(root, 'prisma', 'sql', 'contract-views.sql'), 'utf8').replace(/\r/g, '');
+    const view = /CREATE OR REPLACE VIEW v_analytics_credit_notes AS\nSELECT\n([\s\S]*?)\nFROM credit_notes n\n/.exec(views)![1];
+    assert.match(view, /^\s+n\.id\s+AS credit_note_id,$/m);
+    assert.match(view, /^\s+n\."issuedAt"\s+AS issued_at,$/m);
+    assert.match(view, /^\s+n\."reversedAt"\s+AS reversed_at,$/m);
+    assert.ok(views.includes('--   WHERE (issued_at, credit_note_id) > ($1, $2) AND issued_at IS NOT NULL ORDER BY issued_at, credit_note_id LIMIT 100\n'));
+    // Its volume suite is a script of its own, outside the in-process zone runs
+    const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+    assert.strictEqual(pkg.scripts['test:credit-note-sweep-db'], 'ts-node test/credit-note-sweep-volume.ts');
+    assert.ok(!readFileSync(join(root, 'test', 'run-zones.js'), 'utf8').includes("'test/credit-note-sweep-volume.ts'"));
   });
 
   await check('Issue 28 and Issue 3: the real version everywhere', () => {
@@ -1534,6 +1608,208 @@ Module._load = function (request, ...rest) {
     assert.match(weak.stderr, /READER_ROLE_PASSWORD must be set/);
     process.removeListener('exit', cleanUp);
     cleanUp();
+  });
+
+  await check('contract views: every one is granted to the reader role, and to it alone; no table is', () => {
+    const views = readFileSync(join(process.cwd(), 'prisma', 'sql', 'contract-views.sql'), 'utf8').replace(/^\s*--.*$/gm, '');
+    const made = [...views.matchAll(/CREATE OR REPLACE VIEW (\w+) AS/g)].map((m) => m[1]);
+    const granted = [...views.matchAll(/GRANT SELECT ON ([\w,\s]+?) TO (\w+);/g)].flatMap((m) => m[1].split(',').map((v) => [v.trim(), m[2]]));
+    assert.ok(made.length > 40, `${made.length} views`);
+    assert.strictEqual(new Set(made).size, made.length, 'no view is made twice');
+    assert.deepStrictEqual(granted.map(([v]) => v).sort(), [...made].sort(), 'each view granted once, and nothing else');
+    assert.deepStrictEqual([...new Set(granted.map(([, role]) => role))], ['choice_customer_reader']);
+    assert.match(views, /REVOKE ALL ON ALL TABLES IN SCHEMA public FROM choice_customer_reader;/);
+    // Beside a text-cast enum a consumer filters on without an id or a date range, the raw enum as <column>_key, appended last
+    for (const [view, column] of [['v_customer_contact', 'customer_type_key'], ['v_credit_notes', 'status_key'], ['v_analytics_petty_vouchers', 'status_key'], ['v_analytics_customers', 'channel_key'], ['v_analytics_office_cash_lines', 'kind_key']]) {
+      const body = new RegExp(`CREATE OR REPLACE VIEW ${view} AS\\s+SELECT([\\s\\S]*?)\\sFROM \\w+ \\w\\b`).exec(views)![1].trim();
+      assert.match(body, new RegExp(`\\w\\."?\\w+"?\\s+AS ${column}$`), `${view}.${column}`);
+    }
+  });
+
+  // ---------------------------------------------------------------- the paging audit (24 Nov 2026)
+  // What each list reads is proved on PostgreSQL at 500,000 rows in test/paging-volume.ts; these are the parts that need none.
+
+  /** A table the services list: every findMany, count and aggregate they send is kept, and `rows` answers each findMany. */
+  function listed(rows: (args: any) => any[] = () => []) {
+    const calls: { op: string; args: any }[] = [];
+    const op = (name: string, answer: (args: any) => any) => async (args: any) => {
+      calls.push({ op: name, args });
+      return answer(args);
+    };
+    return {
+      calls,
+      table: {
+        findMany: op('findMany', rows),
+        count: op('count', ({ take }) => take),
+        aggregate: op('aggregate', ({ take }) => ({ _count: { _all: take }, _sum: { total: dec(take) } })),
+      },
+    };
+  }
+  const page = (type: new () => object, over: object): any => Object.assign(new type(), over);
+  const standingStub: any = { loadOpenBills: async () => new Map(), rules: async () => ({ warnPct: 80, overdueGraceDays: 30 }) };
+  const noNames: any = { namesOf: async () => new Map(), ordersOf: async () => new Map(), creditNoteDocuments: async () => new Map() };
+  const noteRow = (n: number) => ({ id: `cn-${n}`, customerId: 'cust-1', customer: {}, lines: [], allocations: [], status: 'ISSUED', kind: 'GOODS_RETURN', reason: 'OTHER', createdAt: new Date(Date.UTC(2026, 0, 1) - n * 1000), createdBy: 'u', onAccount: ZERO, cashRefunded: ZERO, subtotal: ZERO, cgstAmount: ZERO, sgstAmount: ZERO, igstAmount: ZERO, discountAmount: ZERO, roundOff: ZERO, total: dec(10), notReceivedQty: ZERO, cnNo: null });
+  const notesOver = (rows: (args: any) => any[] = () => []) => {
+    const { calls, table } = listed(rows);
+    const prisma: any = { creditNote: table, $queryRaw: async () => [] };
+    return { calls, notes: new CreditNotesService(prisma, {} as any, {} as any, noNames, {} as any, {} as any, noNames, {} as any) };
+  };
+  const receiptsOver = (rows: (args: any) => any[] = () => []) => {
+    const { calls, table } = listed(rows);
+    return { calls, receivables: new ReceivablesService({ receipt: table } as any, new ReceiptLedgerService({} as any), standingStub, {} as any, noNames, noNames) };
+  };
+  const customersOver = (rows: (args: any) => any[] = () => []) => {
+    const { calls, table } = listed(rows);
+    return { calls, customers: new CustomersService({ customer: table } as any, standingStub, {} as any, {} as any) };
+  };
+
+  await check('paging: a cursor whose date is not a date, whose amount is not a number or whose name is not a text is 400 INVALID_CURSOR through the real lists, before any read', async () => {
+    const { calls, notes } = notesOver();
+    const bad = (value: any, sortBy: string) => encodeCursor({ value, id: 'x' }, sortBy, 'desc');
+    for (const value of ['tomorrow', '', 5, null]) await refuses(() => notes.list('CTL', page(ListCreditNotesQueryDto, { cursor: bad(value, 'createdAt') })), 400, 'INVALID_CURSOR');
+    for (const value of ['abc', '1e5', '', null]) await refuses(() => notes.list('CTL', page(ListCreditNotesQueryDto, { sortBy: 'total', cursor: bad(value, 'total') })), 400, 'INVALID_CURSOR');
+    await refuses(() => notes.list('CTL', page(ListCreditNotesQueryDto, { cursor: bad('2026-01-01T00:00:00.000Z', 'issuedAt') })), 400, 'INVALID_CURSOR');
+    const r = receiptsOver();
+    await refuses(() => r.receivables.listReceipts('CTL', page(ListReceiptsQueryDto, { cursor: bad('tomorrow', 'createdAt') })), 400, 'INVALID_CURSOR');
+    await refuses(() => r.receivables.listReceipts('CTL', page(ListReceiptsQueryDto, { sortBy: 'receiptNo', cursor: bad(5, 'receiptNo') })), 400, 'INVALID_CURSOR');
+    const c = customersOver();
+    await refuses(() => c.customers.searchCustomers('CTL', page(SearchCustomersQueryDto, { cursor: encodeCursor({ value: 5, id: 'x' }, 'name', 'asc') })), 400, 'INVALID_CURSOR');
+    await refuses(() => c.customers.searchCustomers('CTL', page(SearchCustomersQueryDto, { sortBy: 'createdAt', cursor: bad('noon', 'createdAt') })), 400, 'INVALID_CURSOR');
+    await refuses(() => r.receivables.getOverview('CTL', page(ReceivablesOverviewQueryDto, { cursor: bad('lots', 'currentOutstanding') })), 400, 'INVALID_CURSOR');
+    const orders = new OrderReaderService({ get: (_: string, d?: string) => d } as any);
+    await refuses(() => orders.creditableInvoices('CTL', null, { page: 1, skip: 0, limit: 5, cursor: bad('noon', 'invoicedAt') }), 400, 'INVALID_CURSOR');
+    assert.deepStrictEqual([...calls, ...r.calls, ...c.calls], []);
+    await invalid(SearchCustomersQueryDto, { cursor: 'x', page: '2' });
+    await invalid(CustomerLedgerQueryDto, { billsCursor: 'not a cursor!' });
+  });
+
+  await check('paging: one status, kind or context is sent as itself, not as a list; several are read one at a time, each a range', async () => {
+    const one = notesOver();
+    await one.notes.list('CTL', page(ListCreditNotesQueryDto, { status: ['ISSUED'] }));
+    assert.deepStrictEqual(one.calls.map((c) => [c.op, c.args.where]), [['findMany', { companyId: 'CTL', status: 'ISSUED' }]]);
+    await one.notes.list('CTL', page(ListCreditNotesQueryDto, { status: ['ISSUED', 'ISSUED'], kind: ['ON_ACCOUNT'] }));
+    assert.deepStrictEqual(one.calls[1].args.where, { companyId: 'CTL', status: 'ISSUED', kind: 'ON_ACCOUNT' });
+    const two = notesOver();
+    await two.notes.list('CTL', page(ListCreditNotesQueryDto, { status: ['ISSUED', 'REVERSED'], kind: ['ON_ACCOUNT', 'PRICE_CORRECTION'] }));
+    assert.deepStrictEqual(two.calls.map((c) => c.args.where.AND[1]), [{ status: 'ISSUED', kind: 'ON_ACCOUNT' }, { status: 'ISSUED', kind: 'PRICE_CORRECTION' }, { status: 'REVERSED', kind: 'ON_ACCOUNT' }, { status: 'REVERSED', kind: 'PRICE_CORRECTION' }]);
+    assert.ok(two.calls.every((c) => !JSON.stringify(c.args.where).includes('"in"')), 'no IN');
+    // One customer's notes are few: read once, the statuses checked on each
+    await two.notes.list('CTL', page(ListCreditNotesQueryDto, { status: ['ISSUED', 'REVERSED'], customerId: 'cust-1' }));
+    assert.deepStrictEqual(two.calls[4].args.where, { companyId: 'CTL', status: { in: ['ISSUED', 'REVERSED'] }, customerId: 'cust-1' });
+    const r = receiptsOver();
+    await r.receivables.listReceipts('CTL', page(ListReceiptsQueryDto, { context: ['COUNTER'] }));
+    assert.deepStrictEqual(r.calls[0].args.where, { companyId: 'CTL', context: 'COUNTER' });
+    await r.receivables.listReceipts('CTL', page(ListReceiptsQueryDto, { context: ['COUNTER', 'DELIVERY'], customerId: 'cust-1' }));
+    assert.deepStrictEqual(r.calls.slice(1).map((c) => c.args.where.AND), [[{ companyId: 'CTL', customerId: 'cust-1' }, { context: 'COUNTER' }], [{ companyId: 'CTL', customerId: 'cust-1' }, { context: 'DELIVERY' }]]);
+  });
+
+  await check('paging: a cursor page is exact ranges, each stating where it starts; the null block comes last, and a page past the first 1,000 rows is 400 USE_CURSOR', async () => {
+    const { calls, notes } = notesOver();
+    const at = '2026-01-01T00:00:00.000Z';
+    await notes.list('CTL', page(ListCreditNotesQueryDto, { sortBy: 'issuedAt', sortOrder: 'asc', cursor: encodeCursor({ value: at, id: 'cn-5' }, 'issuedAt', 'asc') }));
+    assert.deepStrictEqual(calls.map((c) => c.args.where.AND[1]), [{ issuedAt: new Date(at), id: { gt: 'cn-5' } }, { issuedAt: { gt: new Date(at) } }, { issuedAt: null }]);
+    assert.ok(calls.every((c) => c.args.skip === undefined && !JSON.stringify(c.args.where).includes('"OR"')));
+    for (const [run, name] of [
+      [(over: object) => notes.list('CTL', page(ListCreditNotesQueryDto, over)), 'credit notes'],
+      [(over: object) => receiptsOver().receivables.listReceipts('CTL', page(ListReceiptsQueryDto, over)), 'receipts'],
+      [(over: object) => customersOver().customers.searchCustomers('CTL', page(SearchCustomersQueryDto, over)), 'customers'],
+      [(over: object) => receiptsOver().receivables.getOverview('CTL', page(ReceivablesOverviewQueryDto, over)), 'the overview'],
+    ] as [(over: object) => Promise<any>, string][]) {
+      await refuses(() => run({ page: 42, limit: 25 }), 400, 'USE_CURSOR');
+      await refuses(() => run({ page: 12, limit: 100 }), 400, 'USE_CURSOR');
+      assert.ok(name);
+    }
+    await notes.list('CTL', page(ListCreditNotesQueryDto, { page: 41, limit: 25 }));
+    await receiptsOver().receivables.listReceipts('CTL', page(ListReceiptsQueryDto, { page: 11, limit: 100 }));
+  });
+
+  await check('paging: the first page counts to 1,001 and says at least 1,000 (totalCapped); a later page and the cursor path count nothing; the summary is the same read, capped', async () => {
+    const { calls, notes } = notesOver(({ take }) => Array.from({ length: Math.min(take, 26) }, (_, n) => noteRow(n)));
+    const first: any = await notes.list('CTL', page(ListCreditNotesQueryDto, { limit: 25 }));
+    assert.deepStrictEqual([first.pagination.totalItems, first.pagination.totalCapped, first.pagination.totalPages, first.items.length], [1000, true, 40, 25]);
+    assert.deepStrictEqual(calls.filter((c) => c.op === 'aggregate').map((c) => [c.args.take, c.args.orderBy]), [[1001, [{ createdAt: 'desc' }, { id: 'desc' }]], [1000, [{ createdAt: 'desc' }, { id: 'desc' }]]]);
+    assert.deepStrictEqual(first.summary, { count: 1000, total: 1000, capped: true });
+    calls.length = 0;
+    const second: any = await notes.list('CTL', page(ListCreditNotesQueryDto, { limit: 25, page: 2 }));
+    assert.deepStrictEqual([second.pagination.totalItems, second.pagination.totalCapped, second.summary], [51, true, null]);
+    const next: any = await notes.list('CTL', page(ListCreditNotesQueryDto, { limit: 25, cursor: first.nextCursor }));
+    assert.deepStrictEqual([next.pagination, next.summary], [{ limit: 25, totalItems: null }, null]);
+    assert.deepStrictEqual(calls.filter((c) => c.op !== 'findMany'), []);
+    // A page that shows the end has its total, and its summary, without a count
+    const few = notesOver(() => [noteRow(1), noteRow(2)]);
+    const only: any = await few.notes.list('CTL', page(ListCreditNotesQueryDto, { limit: 25 }));
+    assert.deepStrictEqual([only.pagination.totalItems, only.pagination.totalCapped, only.summary], [2, false, { count: 2, total: 20, capped: false }]);
+    assert.deepStrictEqual(few.calls.map((c) => c.op), ['findMany']);
+    const r = receiptsOver(({ take }) => Array.from({ length: Math.min(take, 26) }, (_, n) => ({ id: `r-${n}`, createdAt: new Date(0), total: ZERO, change: ZERO, components: [], allocations: [], createdBy: 'u' })));
+    const receipts: any = await r.receivables.listReceipts('CTL', page(ListReceiptsQueryDto, { limit: 25, context: ['COUNTER'] }));
+    assert.deepStrictEqual([receipts.pagination.totalItems, receipts.pagination.totalCapped, r.calls.filter((c) => c.op === 'count').map((c) => c.args.take)], [1000, true, [1001]]);
+  });
+
+  await check('paging: a sort a filter has no index for is 400 SORT_NOT_SUPPORTED, with the sorts it has; everything the web asks for passes', async () => {
+    const { notes } = notesOver();
+    for (const over of [{ sortBy: 'total', status: ['ISSUED'] }, { sortBy: 'issuedAt', kind: ['ON_ACCOUNT'] }, { sortBy: 'issuedAt', customerId: 'c' }, { sortBy: 'total', flag: 'OPEN' }, { sortBy: 'total', from: '2026-01-01' }]) {
+      await refuses(() => notes.list('CTL', page(ListCreditNotesQueryDto, over)), 400, 'SORT_NOT_SUPPORTED');
+    }
+    for (const over of [{}, { status: ['ISSUED'] }, { flag: 'OPEN' }, { flag: 'ACKNOWLEDGED' }, { sortBy: 'total', search: 'CN' }, { sortBy: 'issuedAt', orderId: 'o' }]) await notes.list('CTL', page(ListCreditNotesQueryDto, over));
+    const { receivables } = receiptsOver();
+    for (const over of [{ customerId: 'c' }, { context: ['COUNTER'] }, { to: '2026-01-01' }]) await refuses(() => receivables.listReceipts('CTL', page(ListReceiptsQueryDto, { sortBy: 'receiptNo', ...over })), 400, 'SORT_NOT_SUPPORTED');
+    for (const over of [{ sortBy: 'receiptNo' }, { sortBy: 'receiptNo', orderId: 'o' }, { context: ['COUNTER'], from: '2026-01-01', sortBy: 'createdAt', sortOrder: 'desc' }]) await receivables.listReceipts('CTL', page(ListReceiptsQueryDto, over));
+    const { customers } = customersOver();
+    for (const over of [{ customerType: 'HORECA' }, { channel: 'LULU' }, { ownerId: 'UNASSIGNED' }]) {
+      for (const sortBy of ['code', 'currentOutstanding', 'createdAt']) await refuses(() => customers.searchCustomers('CTL', page(SearchCustomersQueryDto, { sortBy, ...over })), 400, 'SORT_NOT_SUPPORTED');
+      await customers.searchCustomers('CTL', page(SearchCustomersQueryDto, over));
+    }
+    await customers.searchCustomers('CTL', page(SearchCustomersQueryDto, { sortBy: 'currentOutstanding', sisterCompany: 'FS' }));
+  });
+
+  await check('paging: a customer with more open bills than are kept has the figures of all of them, and how many there are', () => {
+    const bill = (n: number, daysAgo: number, pending: number): any => ({ id: `b-${n}`, customerId: 'c', ref: `CW-${n}`, billDate: toDbDate(addDays(businessToday(), -daysAgo - 10)), dueDate: toDbDate(addDays(businessToday(), -daysAgo)), amount: dec(pending), pending: dec(pending), orderId: null });
+    const bills = [bill(1, 40, 100), bill(2, 5, 50), bill(3, -3, 25.5)];
+    const whole = agedOpen(bills).totals;
+    assert.deepStrictEqual([whole.count, whole.overdueAmount.toFixed(2), whole.oldestOverdue, whole.riskScore], [3, '150.00', { ref: 'CW-1', days: 40 }, 4250]);
+    const customer: any = { creditLimit: dec(1000), currentOutstanding: dec(175.5) };
+    const rules: any = { warnPct: 80, overdueGraceDays: 30 };
+    const shown = assessCredit(customer, { bills: [bills[1]], totals: whole }, rules, ZERO, 'CREDIT');
+    const full = assessCredit(customer, bills, rules, ZERO, 'CREDIT');
+    assert.deepStrictEqual({ ...shown, bills: [] }, { ...full, bills: [] });
+    assert.deepStrictEqual([shown.bills.length, shown.billsTotal, shown.stage], [1, 3, 'BLOCK']);
+  });
+
+  await check('a delivery with cash or a cheque is HELD by the driver; one of UPI and cards alone has nothing to hand over, and is never open work', async () => {
+    for (const [modes, custody] of [[['CASH'], 'HELD'], [['CHEQUE'], 'HELD'], [['UPI', 'CASH'], 'HELD'], [['UPI'], 'DESK'], [['UPI', 'CARD'], 'DESK']] as [string[], string][]) {
+      const made: any[] = [];
+      const tx: any = { $queryRaw: async () => [{ issued: 1 }], receipt: { create: async ({ data }: any) => (made.push(data), { ...data, id: 'r', components: [], allocations: [], createdAt: new Date() }) } };
+      const svc = new ReceivablesService({ receipt: { findFirst: async () => null }, $transaction: async (run: any) => run(tx) } as any, new ReceiptLedgerService({ add: async () => undefined } as any), standingStub, {} as any, { ordersOf: async () => new Map([['o', { orderId: 'o', companyId: 'CTL', customerId: 'c' }]]) } as any, noNames);
+      await svc.handleDelivered({ tripId: 't', orderId: 'o', deliveredByDriverId: 'd', collection: modes.map((mode) => ({ mode, amount: 10, reference: 'x' })) as any });
+      assert.deepStrictEqual(made.map((m) => m.cashCustody), [custody], modes.join());
+    }
+  });
+
+  await check("S1-17: a brought-in receipt or office cash voucher keeps Tally's number; only the book's own series moves, never backwards", async () => {
+    assert.deepStrictEqual(onYearlySeries('RCT', ' rct-7/26-27 '), { value: 7, fy: '26-27' });
+    assert.strictEqual(onYearlySeries('RCT', 'R-12'), null);
+    assert.strictEqual(onYearlySeries('CMD', 'CTR-00001/26-27'), null);
+    assert.deepStrictEqual(onCreditNoteSeries('CTL', 'ctl/cn-0281/26-27'), { value: 281, fy: '26-27' });
+    assert.strictEqual(onCreditNoteSeries('CTL', 'FS/CN-281/26-27'), null, "another company's prefix is another format");
+    assert.strictEqual(onCreditNoteSeries('CTL', 'TCN-90000'), null, "Tally's own prefix never moves the CN series");
+    const seen: unknown[][] = [];
+    const tx: any = { $executeRaw: (_s: TemplateStringsArray, ...values: unknown[]) => (seen.push(values), Promise.resolve(1)) };
+    const dto = (voucherNo: string | null) => ({ dryRun: false, sourceRequestId: 'tally-bring-in:d:receipt', tallyOrigin: { masterId: 7, voucherNo, voucherDate: '2026-11-08' } });
+    const doc = { series: 'RCT', companyId: 'CTL', label: 'receipt' };
+    const none = async () => null;
+    // On the series the receipt holds the series' own spelling: Tally's text stays in tallyVoucherNo
+    assert.deepStrictEqual(await broughtInNo(tx, dto(`rct-7/26-27`), doc, none, async () => 'MINTED'), { no: 'RCT-00007/26-27', note: "Tally's number kept, the RCT series moved past it" });
+    assert.deepStrictEqual(seen, [['RCT:CTL:26-27', 7, 7]]);
+    assert.deepStrictEqual(await broughtInNo(tx, dto('R-12'), doc, none, async () => 'MINTED'), { no: 'R-12', note: "Tally's number kept as issued (not on the RCT series)" });
+    assert.deepStrictEqual(await broughtInNo(tx, dto(null), doc, none, async () => 'MINTED'), { no: 'MINTED', note: "Tally gave it no number: the book's next RCT number" });
+    assert.strictEqual(seen.length, 1, 'neither another format nor a missing number touches the series by keeping');
+    // The same number padded or cased otherwise is one exact look-up of the series' spelling, and refused
+    const asked: string[] = [];
+    await assert.rejects(
+      broughtInNo(tx, dto('Rct-0007/26-27'), doc, async (s) => (asked.push(s), { no: 'RCT-00007/26-27', tallyMasterId: 9 }), async () => 'MINTED'),
+      (err: any) => err.getStatus() === 409 && err.getResponse().details.reason === NUMBER_USED && /already has receipt Rct-0007\/26-27 \(as RCT-00007\/26-27\)\./.test(err.getResponse().message),
+    );
+    assert.deepStrictEqual(asked, ['RCT-00007/26-27']);
   });
 
   // ----------------------------------------------------------------

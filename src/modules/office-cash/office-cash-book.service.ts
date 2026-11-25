@@ -3,7 +3,7 @@ import { OfficeCashEntry, OfficeCashKind, Prisma } from '@prisma/client';
 import { OutboxService } from '../../infrastructure/messaging/outbox.service';
 import { ERROR_CODES, KAFKA_EVENTS, KAFKA_TOPICS } from '../../common/constants/business.constants';
 import { dec, formatInr, toNumber, ZERO } from '../../common/utils/money.util';
-import { businessDate, toDbDate } from '../../common/utils/date.util';
+import { businessToday, startOfBusinessDay, toDbDate } from '../../common/utils/date.util';
 import { maskBankName } from '../../common/utils/mask.util';
 
 type Tx = Prisma.TransactionClient;
@@ -66,9 +66,9 @@ export class OfficeCashBookService {
     const value = amount.toFixed(2);
     const rows = await tx.$queryRaw<Moved[]>`
       UPDATE office_cash_books
-         SET balance = balance - ${value}::numeric, "updatedAt" = now() AT TIME ZONE 'UTC'
+         SET balance = balance - ${value}::numeric, "updatedAt" = now()
        WHERE "companyId" = ${line.companyId} AND balance >= ${value}::numeric
-      RETURNING balance, clock_timestamp() AT TIME ZONE 'UTC' AS at`;
+      RETURNING balance, clock_timestamp() AS at`;
     if (rows.length === 0) throw this.shortOf(await this.balance(tx, line.companyId), amount, what ?? line.ref);
     return this.post(tx, line, ZERO, amount, rows[0]);
   }
@@ -79,10 +79,10 @@ export class OfficeCashBookService {
     const value = amount.toFixed(2);
     const rows = await tx.$queryRaw<Moved[]>`
       INSERT INTO office_cash_books ("companyId", balance, "updatedAt")
-      VALUES (${line.companyId}, ${value}::numeric, now() AT TIME ZONE 'UTC')
+      VALUES (${line.companyId}, ${value}::numeric, now())
       ON CONFLICT ("companyId") DO UPDATE
         SET balance = office_cash_books.balance + EXCLUDED.balance, "updatedAt" = EXCLUDED."updatedAt"
-      RETURNING balance, clock_timestamp() AT TIME ZONE 'UTC' AS at`;
+      RETURNING balance, clock_timestamp() AS at`;
     return this.post(tx, line, amount, ZERO, rows[0]);
   }
 
@@ -113,11 +113,11 @@ export class OfficeCashBookService {
 
     await tx.$executeRaw`
       INSERT INTO office_cash_books ("companyId", balance, "updatedAt")
-      VALUES (${companyId}, 0, now() AT TIME ZONE 'UTC')
+      VALUES (${companyId}, 0, now())
       ON CONFLICT ("companyId") DO NOTHING`;
     const rows = await tx.$queryRaw<{ balance: Prisma.Decimal }[]>`
       UPDATE office_cash_books
-         SET balance = balance + ${value}::numeric, "updatedAt" = now() AT TIME ZONE 'UTC'
+         SET balance = balance + ${value}::numeric, "updatedAt" = now()
        WHERE "companyId" = ${companyId} AND balance + ${value}::numeric >= 0
       RETURNING balance`;
     if (rows.length === 0) {
@@ -133,7 +133,8 @@ export class OfficeCashBookService {
       orderBy: [{ at: 'asc' }, { seq: 'asc' }],
       select: { at: true },
     });
-    const midnight = toDbDate(asOf);
+    // The start of the opening day in the business zone, ahead of everything already posted
+    const midnight = startOfBusinessDay(asOf);
     const at = first && first.at <= midnight ? new Date(first.at.getTime() - 1) : midnight;
     for (const c of cash) {
       if (c.amount.isZero()) continue;
@@ -144,7 +145,7 @@ export class OfficeCashBookService {
   }
 
   private async post(tx: Tx, line: BookLine, cashIn: Prisma.Decimal, cashOut: Prisma.Decimal, moved: Moved): Promise<PostedLine> {
-    const date = line.date ?? businessDate();
+    const date = line.date ?? businessToday();
     const entry = await tx.officeCashEntry.create({
       data: {
         companyId: line.companyId,

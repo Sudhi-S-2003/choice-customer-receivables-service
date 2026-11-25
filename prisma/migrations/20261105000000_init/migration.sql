@@ -3,6 +3,23 @@
 -- prisma/schema.prisma, then the hand-kept part below. From the first production deploy on, migrations are only added.
 -- Regenerated 19 Nov 2026 from the schema, on the owner's decision to keep one migration: two indexes added (the credit-note
 -- flag queue, a driver's receipts by date). The hand-kept part is unchanged.
+-- Regenerated 22 Nov 2026 for release 0.1.0 (a clean install, one init per service): customers gain "creditCycle" and "active"
+-- with two list indexes, and customer_bills."dueDate" is a DATE. The hand-kept part is unchanged.
+-- Regenerated 22 Nov 2026 for release 0.1.0 A7: customers gain "minShelfLifeDays" (default 0), with a 0-to-365 CHECK added
+-- to the hand-kept part.
+-- Regenerated 22 Nov 2026 for P9: every instant is timestamptz, CustomerBill.billDate is a date with billedAt, chequeDate is a
+-- date, and the database runs in UTC.
+-- Regenerated 23 Nov 2026 for S3 A9-A10: the hand-kept part gains credit_notes_issuedAt_id_issued_idx ("issuedAt", "id") WHERE
+-- "issuedAt" IS NOT NULL, for analytics' credit-note sweep. The generated part is unchanged.
+-- Regenerated 23 Nov 2026 for S3 7.6: the hand-kept part gains credit_notes_reversedAt_id_reversed_idx ("reversedAt", "id") WHERE
+-- "reversedAt" IS NOT NULL, for analytics' reversed-note sweep. The generated part is unchanged.
+-- Regenerated 24 Nov 2026 for P6: collection_owners become a master ("nameKey" unique per book, active, deactivation), one customer
+-- per sister company in a book, and notification's reads of the customer master (without e-mail, and by customer type) in the hand-kept part. Also the pages other
+-- services read a book by: customers ("companyId", id), and in the hand-kept part the credit customers, and the open bills by due date with "id" added, and by book.
+-- Regenerated 24 Nov 2026 for the paging audit (every list paged on exact index ranges): list indexes end with id, new ones for GET /customers, receipts and credit notes; hand-kept: the partial indexes of the paging audit below.
+-- Regenerated 25 Nov 2026 for P6e: customers have their own price level (the PriceLevel enum is gone), customer_prices say how each
+-- price came about, customer_price_rules, price_refreshes, the job runner's tables; their partial indexes and checks in the hand-kept part.
+-- Regenerated 25 Nov 2026 for the list filters (dates, party, search): indexes only.
 
 -- CreateExtension
 CREATE EXTENSION IF NOT EXISTS "pg_trgm";
@@ -17,16 +34,28 @@ CREATE TYPE "CustomerChannel" AS ENUM ('INSTITUTIONAL', 'RETAIL', 'LULU');
 CREATE TYPE "ChannelSource" AS ENUM ('SAMPLES', 'GROUP', 'DEFAULT', 'MANUAL');
 
 -- CreateEnum
-CREATE TYPE "CustomerPriceSource" AS ENUM ('SEED', 'SAMPLES', 'MANUAL');
+CREATE TYPE "CustomerPriceSource" AS ENUM ('SEED', 'SAMPLES', 'MANUAL', 'IMPORT', 'RULE');
+
+-- CreateEnum
+CREATE TYPE "CustomerPriceKind" AS ENUM ('FIXED', 'PERCENT', 'RULE');
+
+-- CreateEnum
+CREATE TYPE "PriceRuleScope" AS ENUM ('ALL', 'CATEGORY', 'BRAND');
+
+-- CreateEnum
+CREATE TYPE "PriceRefreshKind" AS ENUM ('CUSTOMER', 'LEVEL', 'ITEM');
+
+-- CreateEnum
+CREATE TYPE "PriceRefreshCause" AS ENUM ('BASE', 'RULE', 'PERCENT', 'LEVEL', 'ITEM', 'DAILY');
+
+-- CreateEnum
+CREATE TYPE "PriceRefreshState" AS ENUM ('UPDATING', 'DONE', 'STOPPED');
 
 -- CreateEnum
 CREATE TYPE "CashBankKind" AS ENUM ('CASH', 'BANK');
 
 -- CreateEnum
 CREATE TYPE "TenderMode" AS ENUM ('CASH', 'UPI', 'CARD', 'BANK', 'CHEQUE');
-
--- CreateEnum
-CREATE TYPE "PriceLevel" AS ENUM ('INSTITUTIONAL', 'CASH_AND_CARRY', 'RETAIL', 'LULU', 'MRP');
 
 -- CreateEnum
 CREATE TYPE "OfficeCashKind" AS ENUM ('OPENING', 'COUNTER_CLOSING', 'CASH_TO_MD', 'BANK_DEPOSIT', 'BANK_WITHDRAWAL', 'PETTY_CASH', 'CREDIT_NOTE_REFUND', 'FROM_TALLY');
@@ -57,8 +86,13 @@ CREATE TABLE "collection_owners" (
     "title" TEXT,
     "tallyGroup" TEXT NOT NULL,
     "staffUserId" TEXT,
-    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "nameKey" TEXT NOT NULL,
+    "active" BOOLEAN NOT NULL DEFAULT true,
+    "deactivatedAt" TIMESTAMPTZ(3),
+    "deactivatedBy" TEXT,
+    "deactivateReason" TEXT,
+    "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "collection_owners_pkey" PRIMARY KEY ("id")
 );
@@ -85,13 +119,17 @@ CREATE TABLE "customers" (
     "creditLimit" DECIMAL(12,2) NOT NULL,
     "currentOutstanding" DECIMAL(12,2) NOT NULL,
     "creditDays" INTEGER NOT NULL,
-    "defaultPriceLevel" "PriceLevel" NOT NULL,
+    "creditCycle" JSONB,
+    "active" BOOLEAN NOT NULL DEFAULT true,
+    "minShelfLifeDays" INTEGER NOT NULL DEFAULT 0,
+    "priceLevelId" TEXT,
+    "priceLevelCode" TEXT,
     "email" TEXT,
     "ownerId" TEXT,
     "tallyGroup" TEXT,
     "tallyGroupPending" TEXT,
-    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "customers_pkey" PRIMARY KEY ("id")
 );
@@ -103,13 +141,14 @@ CREATE TABLE "customer_bills" (
     "customerId" TEXT NOT NULL,
     "ref" TEXT NOT NULL,
     "opening" BOOLEAN NOT NULL DEFAULT false,
-    "billDate" TIMESTAMP(3) NOT NULL,
-    "dueDate" TIMESTAMP(3) NOT NULL,
+    "billDate" DATE NOT NULL,
+    "billedAt" TIMESTAMPTZ(3),
+    "dueDate" DATE NOT NULL,
     "amount" DECIMAL(12,2) NOT NULL,
     "pending" DECIMAL(12,2) NOT NULL,
     "orderId" TEXT,
     "tripId" TEXT,
-    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "customer_bills_pkey" PRIMARY KEY ("id")
 );
@@ -129,11 +168,11 @@ CREATE TABLE "receipts" (
     "cashCustody" TEXT NOT NULL DEFAULT 'DESK',
     "handoverId" TEXT,
     "createdBy" TEXT NOT NULL,
-    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "sourceRequestId" TEXT,
     "tallyMasterId" INTEGER,
     "tallyVoucherNo" TEXT,
-    "tallyBroughtInAt" TIMESTAMP(3),
+    "tallyBroughtInAt" TIMESTAMPTZ(3),
     "tallyBroughtInBy" TEXT,
 
     CONSTRAINT "receipts_pkey" PRIMARY KEY ("id")
@@ -147,7 +186,7 @@ CREATE TABLE "payment_components" (
     "amount" DECIMAL(12,2) NOT NULL,
     "reference" TEXT,
     "bankName" TEXT,
-    "chequeDate" TIMESTAMP(3),
+    "chequeDate" DATE,
     "photoUrl" TEXT,
 
     CONSTRAINT "payment_components_pkey" PRIMARY KEY ("id")
@@ -173,7 +212,7 @@ CREATE TABLE "counter_openings" (
     "changeFloat" DECIMAL(10,2) NOT NULL,
     "denominations" JSONB NOT NULL,
     "openedBy" TEXT NOT NULL,
-    "openedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "openedAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "counter_openings_pkey" PRIMARY KEY ("id")
 );
@@ -185,7 +224,7 @@ CREATE TABLE "counter_closings" (
     "date" DATE NOT NULL,
     "counterId" TEXT NOT NULL DEFAULT 'COUNTER-01',
     "closedBy" TEXT NOT NULL,
-    "closedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "closedAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "changeFloat" DECIMAL(10,2) NOT NULL,
     "floatDenominations" JSONB NOT NULL,
     "cashSales" DECIMAL(12,2) NOT NULL,
@@ -216,11 +255,11 @@ CREATE TABLE "cash_handovers" (
     "receiptIds" JSONB,
     "note" TEXT,
     "receivedBy" TEXT NOT NULL,
-    "receivedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "receivedAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "billingAmount" DECIMAL(12,2),
     "billingNote" TEXT,
     "billingReceivedBy" TEXT,
-    "billingAt" TIMESTAMP(3),
+    "billingAt" TIMESTAMPTZ(3),
 
     CONSTRAINT "cash_handovers_pkey" PRIMARY KEY ("id")
 );
@@ -234,7 +273,7 @@ CREATE TABLE "cash_bank_openings" (
     "amount" DECIMAL(12,2) NOT NULL,
     "asOf" DATE NOT NULL,
     "createdBy" TEXT NOT NULL,
-    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "cash_bank_openings_pkey" PRIMARY KEY ("id")
 );
@@ -242,9 +281,9 @@ CREATE TABLE "cash_bank_openings" (
 -- CreateTable
 CREATE TABLE "opening_balance_state" (
     "companyId" TEXT NOT NULL,
-    "goLiveAt" TIMESTAMP(3),
+    "goLiveAt" TIMESTAMPTZ(3),
     "goLiveBy" TEXT,
-    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "opening_balance_state_pkey" PRIMARY KEY ("companyId")
 );
@@ -258,7 +297,7 @@ CREATE TABLE "opening_import_logs" (
     "total" DECIMAL(16,2) NOT NULL,
     "replaced" BOOLEAN NOT NULL DEFAULT false,
     "createdBy" TEXT NOT NULL,
-    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "opening_import_logs_pkey" PRIMARY KEY ("id")
 );
@@ -269,16 +308,132 @@ CREATE TABLE "customer_prices" (
     "companyId" TEXT NOT NULL,
     "customerId" TEXT NOT NULL,
     "itemId" TEXT NOT NULL,
-    "unitPrice" DECIMAL(12,2) NOT NULL,
+    "kind" "CustomerPriceKind" NOT NULL DEFAULT 'FIXED',
+    "unitPrice" DECIMAL(14,4),
+    "baseLevelCode" TEXT,
+    "percent" DECIMAL(9,4),
+    "basePrice" DECIMAL(14,4),
+    "ruleId" TEXT,
+    "effectiveFrom" DATE NOT NULL,
+    "effectiveTo" DATE,
+    "calculatedAt" TIMESTAMPTZ(3),
+    "version" INTEGER NOT NULL DEFAULT 1,
     "source" "CustomerPriceSource" NOT NULL,
     "sampleCount" INTEGER,
     "lastDate" DATE,
     "levelLabel" TEXT,
     "updatedById" TEXT,
-    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "customer_prices_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "customer_price_rules" (
+    "id" TEXT NOT NULL,
+    "companyId" TEXT NOT NULL,
+    "customerId" TEXT NOT NULL,
+    "scope" "PriceRuleScope" NOT NULL,
+    "scopeId" TEXT,
+    "scopeName" TEXT,
+    "baseLevelCode" TEXT NOT NULL,
+    "percent" DECIMAL(9,4) NOT NULL,
+    "effectiveFrom" DATE NOT NULL,
+    "effectiveTo" DATE,
+    "reason" TEXT NOT NULL,
+    "active" BOOLEAN NOT NULL DEFAULT true,
+    "deactivatedAt" TIMESTAMPTZ(3),
+    "deactivatedBy" TEXT,
+    "deactivateReason" TEXT,
+    "createdBy" TEXT NOT NULL,
+    "updatedBy" TEXT NOT NULL,
+    "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT "customer_price_rules_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "price_refreshes" (
+    "id" TEXT NOT NULL,
+    "kind" "PriceRefreshKind" NOT NULL,
+    "companyId" TEXT NOT NULL,
+    "key" TEXT NOT NULL,
+    "cause" "PriceRefreshCause" NOT NULL,
+    "why" TEXT NOT NULL,
+    "state" "PriceRefreshState" NOT NULL DEFAULT 'UPDATING',
+    "errorCode" TEXT,
+    "wider" BOOLEAN NOT NULL DEFAULT false,
+    "levelCodes" TEXT[] DEFAULT ARRAY[]::TEXT[],
+    "phase" INTEGER NOT NULL DEFAULT 0,
+    "afterKey" TEXT NOT NULL DEFAULT '',
+    "done" INTEGER NOT NULL DEFAULT 0,
+    "total" INTEGER,
+    "changed" INTEGER NOT NULL DEFAULT 0,
+    "checks" INTEGER NOT NULL DEFAULT 0,
+    "maxPct" DECIMAL(12,2),
+    "oldBase" DECIMAL(14,4),
+    "newBase" DECIMAL(14,4),
+    "requestedBy" TEXT NOT NULL,
+    "requestedAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "startedAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "finishedAt" TIMESTAMPTZ(3),
+
+    CONSTRAINT "price_refreshes_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "job_runs" (
+    "id" TEXT NOT NULL,
+    "job" TEXT NOT NULL,
+    "runKey" TEXT NOT NULL,
+    "status" TEXT NOT NULL DEFAULT 'RUNNING',
+    "startedAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "finishedAt" TIMESTAMPTZ(3),
+    "rows" INTEGER NOT NULL DEFAULT 0,
+
+    CONSTRAINT "job_runs_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "job_cursors" (
+    "runId" TEXT NOT NULL,
+    "partition" INTEGER NOT NULL,
+    "cursor" JSONB NOT NULL,
+    "rows" INTEGER NOT NULL DEFAULT 0,
+    "done" BOOLEAN NOT NULL DEFAULT false,
+    "attempts" INTEGER NOT NULL DEFAULT 0,
+    "lastErrorCode" TEXT,
+    "parkedAt" TIMESTAMPTZ(3),
+    "alertedAt" TIMESTAMPTZ(3),
+
+    CONSTRAINT "job_cursors_pkey" PRIMARY KEY ("runId","partition")
+);
+
+-- CreateTable
+CREATE TABLE "job_chunks" (
+    "runId" TEXT NOT NULL,
+    "startKey" TEXT NOT NULL,
+    "endKey" TEXT NOT NULL,
+    "status" TEXT NOT NULL DEFAULT 'PENDING',
+    "rows" INTEGER NOT NULL DEFAULT 0,
+    "attempts" INTEGER NOT NULL DEFAULT 0,
+    "lastErrorCode" TEXT,
+    "parkedAt" TIMESTAMPTZ(3),
+    "alertedAt" TIMESTAMPTZ(3),
+
+    CONSTRAINT "job_chunks_pkey" PRIMARY KEY ("runId","startKey")
+);
+
+-- CreateTable
+CREATE TABLE "job_frontier" (
+    "runId" TEXT NOT NULL,
+    "nextKey" TEXT NOT NULL,
+    "endKey" TEXT,
+    "exhausted" BOOLEAN NOT NULL DEFAULT false,
+
+    CONSTRAINT "job_frontier_pkey" PRIMARY KEY ("runId")
 );
 
 -- CreateTable
@@ -288,13 +443,16 @@ CREATE TABLE "customer_price_changes" (
     "customerId" TEXT NOT NULL,
     "customerName" TEXT NOT NULL,
     "itemId" TEXT NOT NULL,
-    "oldPrice" DECIMAL(12,2),
-    "newPrice" DECIMAL(12,2),
+    "oldPrice" DECIMAL(14,4),
+    "newPrice" DECIMAL(14,4),
+    "oldKind" "CustomerPriceKind",
+    "newKind" "CustomerPriceKind",
+    "detail" TEXT,
     "effectiveFrom" DATE NOT NULL,
     "reason" TEXT NOT NULL,
     "source" "CustomerPriceSource" NOT NULL,
     "changedBy" TEXT NOT NULL,
-    "changedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "changedAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "customer_price_changes_pkey" PRIMARY KEY ("id")
 );
@@ -311,7 +469,7 @@ CREATE TABLE "customer_audit_logs" (
     "actorId" TEXT NOT NULL,
     "actorRole" TEXT NOT NULL,
     "refs" JSONB,
-    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "customer_audit_logs_pkey" PRIMARY KEY ("id")
 );
@@ -320,8 +478,8 @@ CREATE TABLE "customer_audit_logs" (
 CREATE TABLE "office_cash_books" (
     "companyId" TEXT NOT NULL,
     "balance" DECIMAL(14,2) NOT NULL DEFAULT 0,
-    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "office_cash_books_pkey" PRIMARY KEY ("companyId")
 );
@@ -331,7 +489,7 @@ CREATE TABLE "office_cash_entries" (
     "id" TEXT NOT NULL,
     "seq" BIGSERIAL NOT NULL,
     "companyId" TEXT NOT NULL,
-    "at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "at" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "date" DATE NOT NULL,
     "kind" "OfficeCashKind" NOT NULL,
     "ref" TEXT NOT NULL,
@@ -359,14 +517,14 @@ CREATE TABLE "md_cash_vouchers" (
     "creditLedger" TEXT NOT NULL,
     "sourceRequestId" TEXT NOT NULL,
     "createdBy" TEXT NOT NULL,
-    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "reversedBy" TEXT,
-    "reversedAt" TIMESTAMP(3),
+    "reversedAt" TIMESTAMPTZ(3),
     "reversalReason" TEXT,
     "reversalRequestId" TEXT,
     "tallyMasterId" INTEGER,
     "tallyVoucherNo" TEXT,
-    "tallyBroughtInAt" TIMESTAMP(3),
+    "tallyBroughtInAt" TIMESTAMPTZ(3),
     "tallyBroughtInBy" TEXT,
 
     CONSTRAINT "md_cash_vouchers_pkey" PRIMARY KEY ("id")
@@ -385,14 +543,14 @@ CREATE TABLE "contra_vouchers" (
     "note" TEXT,
     "sourceRequestId" TEXT NOT NULL,
     "createdBy" TEXT NOT NULL,
-    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "reversedBy" TEXT,
-    "reversedAt" TIMESTAMP(3),
+    "reversedAt" TIMESTAMPTZ(3),
     "reversalReason" TEXT,
     "reversalRequestId" TEXT,
     "tallyMasterId" INTEGER,
     "tallyVoucherNo" TEXT,
-    "tallyBroughtInAt" TIMESTAMP(3),
+    "tallyBroughtInAt" TIMESTAMPTZ(3),
     "tallyBroughtInBy" TEXT,
 
     CONSTRAINT "contra_vouchers_pkey" PRIMARY KEY ("id")
@@ -410,19 +568,19 @@ CREATE TABLE "petty_vouchers" (
     "status" "PettyVoucherStatus" NOT NULL,
     "sourceRequestId" TEXT NOT NULL,
     "createdBy" TEXT NOT NULL,
-    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "decidedBy" TEXT,
-    "decidedAt" TIMESTAMP(3),
+    "decidedAt" TIMESTAMPTZ(3),
     "decisionNote" TEXT,
     "decisionRequestId" TEXT,
-    "paidAt" TIMESTAMP(3),
+    "paidAt" TIMESTAMPTZ(3),
     "reversedBy" TEXT,
-    "reversedAt" TIMESTAMP(3),
+    "reversedAt" TIMESTAMPTZ(3),
     "reversalReason" TEXT,
     "reversalRequestId" TEXT,
     "tallyMasterId" INTEGER,
     "tallyVoucherNo" TEXT,
-    "tallyBroughtInAt" TIMESTAMP(3),
+    "tallyBroughtInAt" TIMESTAMPTZ(3),
     "tallyBroughtInBy" TEXT,
 
     CONSTRAINT "petty_vouchers_pkey" PRIMARY KEY ("id")
@@ -436,8 +594,8 @@ CREATE TABLE "bank_accounts" (
     "tallyName" TEXT,
     "active" BOOLEAN NOT NULL DEFAULT true,
     "sourceRequestId" TEXT,
-    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "bank_accounts_pkey" PRIMARY KEY ("id")
 );
@@ -452,8 +610,8 @@ CREATE TABLE "expense_heads" (
     "sampledCount" INTEGER NOT NULL DEFAULT 0,
     "active" BOOLEAN NOT NULL DEFAULT true,
     "sourceRequestId" TEXT,
-    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "expense_heads_pkey" PRIMARY KEY ("id")
 );
@@ -486,24 +644,24 @@ CREATE TABLE "credit_notes" (
     "approvalReasons" JSONB NOT NULL,
     "hasGoods" BOOLEAN NOT NULL DEFAULT false,
     "inspectionId" TEXT,
-    "inspectedAt" TIMESTAMP(3),
+    "inspectedAt" TIMESTAMPTZ(3),
     "notReceivedQty" DECIMAL(12,3) NOT NULL DEFAULT 0,
-    "flagAckAt" TIMESTAMP(3),
+    "flagAckAt" TIMESTAMPTZ(3),
     "sourceRequestId" TEXT NOT NULL,
     "createdBy" TEXT NOT NULL,
-    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "decidedBy" TEXT,
-    "decidedAt" TIMESTAMP(3),
+    "decidedAt" TIMESTAMPTZ(3),
     "decisionNote" TEXT,
     "decisionRequestId" TEXT,
-    "issuedAt" TIMESTAMP(3),
+    "issuedAt" TIMESTAMPTZ(3),
     "reversedBy" TEXT,
-    "reversedAt" TIMESTAMP(3),
+    "reversedAt" TIMESTAMPTZ(3),
     "reversalReason" TEXT,
     "reversalRequestId" TEXT,
     "tallyMasterId" INTEGER,
     "tallyVoucherNo" TEXT,
-    "tallyBroughtInAt" TIMESTAMP(3),
+    "tallyBroughtInAt" TIMESTAMPTZ(3),
     "tallyBroughtInBy" TEXT,
 
     CONSTRAINT "credit_notes_pkey" PRIMARY KEY ("id")
@@ -521,7 +679,7 @@ CREATE TABLE "credit_note_lines" (
     "hsnCode" TEXT,
     "orderItemId" TEXT,
     "qty" DECIMAL(12,3),
-    "rate" DECIMAL(12,2),
+    "rate" DECIMAL(14,4),
     "gstRate" DECIMAL(5,2) NOT NULL,
     "taxableAmount" DECIMAL(12,2) NOT NULL,
     "cgstAmount" DECIMAL(12,2) NOT NULL,
@@ -547,7 +705,7 @@ CREATE TABLE "credit_note_allocations" (
     "source" "CreditAllocationSource" NOT NULL,
     "requestId" TEXT,
     "createdBy" TEXT NOT NULL,
-    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "credit_note_allocations_pkey" PRIMARY KEY ("id")
 );
@@ -557,7 +715,7 @@ CREATE TABLE "document_sequences" (
     "key" TEXT NOT NULL,
     "lastValue" INTEGER NOT NULL DEFAULT 0,
     "highestIssued" INTEGER NOT NULL DEFAULT 0,
-    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "document_sequences_pkey" PRIMARY KEY ("key")
 );
@@ -572,16 +730,28 @@ CREATE TABLE "outbox_events" (
     "headers" JSONB,
     "traceId" TEXT,
     "attempts" INTEGER NOT NULL DEFAULT 0,
-    "nextAttemptAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    "publishedAt" TIMESTAMP(3),
+    "nextAttemptAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "publishedAt" TIMESTAMPTZ(3),
     "lastErrorCode" TEXT,
-    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "outbox_events_pkey" PRIMARY KEY ("id")
 );
 
 -- CreateIndex
-CREATE INDEX "collection_owners_companyId_name_idx" ON "collection_owners"("companyId", "name");
+CREATE INDEX "collection_owners_companyId_name_id_idx" ON "collection_owners"("companyId", "name", "id");
+
+-- CreateIndex
+CREATE INDEX "collection_owners_companyId_active_name_id_idx" ON "collection_owners"("companyId", "active", "name", "id");
+
+-- CreateIndex
+CREATE INDEX "collection_owners_companyId_active_tallyGroup_id_idx" ON "collection_owners"("companyId", "active", "tallyGroup", "id");
+
+-- CreateIndex
+CREATE INDEX "collection_owners_name_trgm" ON "collection_owners" USING GIN ("name" gin_trgm_ops);
+
+-- CreateIndex
+CREATE INDEX "collection_owners_tally_group_trgm" ON "collection_owners" USING GIN ("tallyGroup" gin_trgm_ops);
 
 -- CreateIndex
 CREATE UNIQUE INDEX "collection_owners_companyId_tallyGroup_key" ON "collection_owners"("companyId", "tallyGroup");
@@ -590,25 +760,40 @@ CREATE UNIQUE INDEX "collection_owners_companyId_tallyGroup_key" ON "collection_
 CREATE UNIQUE INDEX "collection_owners_companyId_staffUserId_key" ON "collection_owners"("companyId", "staffUserId");
 
 -- CreateIndex
-CREATE INDEX "customers_companyId_name_idx" ON "customers"("companyId", "name");
+CREATE UNIQUE INDEX "collection_owners_companyId_nameKey_key" ON "collection_owners"("companyId", "nameKey");
 
 -- CreateIndex
-CREATE INDEX "customers_companyId_channel_name_idx" ON "customers"("companyId", "channel", "name");
+CREATE INDEX "customers_companyId_active_name_id_idx" ON "customers"("companyId", "active", "name", "id");
 
 -- CreateIndex
-CREATE INDEX "customers_companyId_customerType_name_idx" ON "customers"("companyId", "customerType", "name");
+CREATE INDEX "customers_companyId_active_code_id_idx" ON "customers"("companyId", "active", "code", "id");
 
 -- CreateIndex
-CREATE INDEX "customers_companyId_ownerId_name_idx" ON "customers"("companyId", "ownerId", "name");
+CREATE INDEX "customers_companyId_active_currentOutstanding_id_idx" ON "customers"("companyId", "active", "currentOutstanding" DESC, "id" DESC);
 
 -- CreateIndex
-CREATE INDEX "customers_companyId_sisterCompany_idx" ON "customers"("companyId", "sisterCompany");
+CREATE INDEX "customers_companyId_active_createdAt_id_idx" ON "customers"("companyId", "active", "createdAt" DESC, "id" DESC);
 
 -- CreateIndex
-CREATE INDEX "customers_companyId_currentOutstanding_idx" ON "customers"("companyId", "currentOutstanding" DESC);
+CREATE INDEX "customers_companyId_active_channel_name_id_idx" ON "customers"("companyId", "active", "channel", "name", "id");
 
 -- CreateIndex
-CREATE INDEX "customers_companyId_createdAt_idx" ON "customers"("companyId", "createdAt" DESC);
+CREATE INDEX "customers_companyId_active_customerType_name_id_idx" ON "customers"("companyId", "active", "customerType", "name", "id");
+
+-- CreateIndex
+CREATE INDEX "customers_companyId_active_ownerId_name_id_idx" ON "customers"("companyId", "active", "ownerId", "name", "id");
+
+-- CreateIndex
+CREATE INDEX "customers_companyId_priceLevelCode_active_idx" ON "customers"("companyId", "priceLevelCode", "active");
+
+-- CreateIndex
+CREATE INDEX "customers_companyId_currentOutstanding_id_idx" ON "customers"("companyId", "currentOutstanding" DESC, "id" DESC);
+
+-- CreateIndex
+CREATE INDEX "customers_companyId_createdAt_id_idx" ON "customers"("companyId", "createdAt" DESC, "id" DESC);
+
+-- CreateIndex
+CREATE INDEX "customers_companyId_id_idx" ON "customers"("companyId", "id");
 
 -- CreateIndex
 CREATE INDEX "customers_name_trgm" ON "customers" USING GIN ("name" gin_trgm_ops);
@@ -627,6 +812,9 @@ CREATE INDEX "customers_area_trgm" ON "customers" USING GIN ("area" gin_trgm_ops
 
 -- CreateIndex
 CREATE UNIQUE INDEX "customers_companyId_code_key" ON "customers"("companyId", "code");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "customers_companyId_sisterCompany_key" ON "customers"("companyId", "sisterCompany");
 
 -- CreateIndex
 CREATE INDEX "customer_bills_companyId_opening_idx" ON "customer_bills"("companyId", "opening");
@@ -653,10 +841,13 @@ CREATE UNIQUE INDEX "customer_bills_companyId_customerId_ref_opening_key" ON "cu
 CREATE INDEX "receipts_companyId_createdAt_id_idx" ON "receipts"("companyId", "createdAt" DESC, "id" DESC);
 
 -- CreateIndex
-CREATE INDEX "receipts_companyId_context_createdAt_idx" ON "receipts"("companyId", "context", "createdAt" DESC);
+CREATE INDEX "receipts_companyId_context_createdAt_id_idx" ON "receipts"("companyId", "context", "createdAt" DESC, "id" DESC);
 
 -- CreateIndex
-CREATE INDEX "receipts_companyId_customerId_createdAt_idx" ON "receipts"("companyId", "customerId", "createdAt" DESC);
+CREATE INDEX "receipts_companyId_customerId_createdAt_id_idx" ON "receipts"("companyId", "customerId", "createdAt" DESC, "id" DESC);
+
+-- CreateIndex
+CREATE INDEX "receipts_companyId_customerId_context_createdAt_id_idx" ON "receipts"("companyId", "customerId", "context", "createdAt" DESC, "id" DESC);
 
 -- CreateIndex
 CREATE INDEX "receipts_createdBy_cashCustody_idx" ON "receipts"("createdBy", "cashCustody");
@@ -672,6 +863,9 @@ CREATE INDEX "receipts_context_createdAt_idx" ON "receipts"("context", "createdA
 
 -- CreateIndex
 CREATE INDEX "receipts_tripId_idx" ON "receipts"("tripId");
+
+-- CreateIndex
+CREATE INDEX "receipts_receipt_no_trgm" ON "receipts" USING GIN ("receiptNo" gin_trgm_ops);
 
 -- CreateIndex
 CREATE UNIQUE INDEX "receipts_companyId_receiptNo_key" ON "receipts"("companyId", "receiptNo");
@@ -719,19 +913,43 @@ CREATE UNIQUE INDEX "cash_bank_openings_companyId_account_key" ON "cash_bank_ope
 CREATE INDEX "opening_import_logs_companyId_createdAt_idx" ON "opening_import_logs"("companyId", "createdAt" DESC);
 
 -- CreateIndex
-CREATE INDEX "customer_prices_companyId_customerId_idx" ON "customer_prices"("companyId", "customerId");
-
--- CreateIndex
-CREATE INDEX "customer_prices_companyId_customerId_updatedAt_idx" ON "customer_prices"("companyId", "customerId", "updatedAt" DESC);
-
--- CreateIndex
-CREATE INDEX "customer_prices_companyId_itemId_idx" ON "customer_prices"("companyId", "itemId");
+CREATE INDEX "customer_prices_customerId_idx" ON "customer_prices"("customerId");
 
 -- CreateIndex
 CREATE UNIQUE INDEX "customer_prices_companyId_customerId_itemId_key" ON "customer_prices"("companyId", "customerId", "itemId");
 
 -- CreateIndex
-CREATE INDEX "customer_price_changes_companyId_itemId_changedAt_idx" ON "customer_price_changes"("companyId", "itemId", "changedAt" DESC);
+CREATE INDEX "customer_price_rules_companyId_customerId_active_createdAt__idx" ON "customer_price_rules"("companyId", "customerId", "active", "createdAt" DESC, "id" DESC);
+
+-- CreateIndex
+CREATE INDEX "customer_price_rules_companyId_customerId_createdAt_id_idx" ON "customer_price_rules"("companyId", "customerId", "createdAt" DESC, "id" DESC);
+
+-- CreateIndex
+CREATE INDEX "customer_price_rules_customerId_active_idx" ON "customer_price_rules"("customerId", "active");
+
+-- CreateIndex
+CREATE INDEX "customer_price_rules_companyId_active_customerId_idx" ON "customer_price_rules"("companyId", "active", "customerId");
+
+-- CreateIndex
+CREATE INDEX "customer_price_rules_companyId_baseLevelCode_active_custome_idx" ON "customer_price_rules"("companyId", "baseLevelCode", "active", "customerId");
+
+-- CreateIndex
+CREATE INDEX "customer_price_rules_scopeId_active_idx" ON "customer_price_rules"("scopeId", "active");
+
+-- CreateIndex
+CREATE INDEX "job_runs_job_startedAt_idx" ON "job_runs"("job", "startedAt" DESC);
+
+-- CreateIndex
+CREATE UNIQUE INDEX "job_runs_job_runKey_key" ON "job_runs"("job", "runKey");
+
+-- CreateIndex
+CREATE INDEX "customer_price_changes_companyId_itemId_changedAt_id_idx" ON "customer_price_changes"("companyId", "itemId", "changedAt" DESC, "id" DESC);
+
+-- CreateIndex
+CREATE INDEX "customer_price_changes_companyId_customerId_changedAt_id_idx" ON "customer_price_changes"("companyId", "customerId", "changedAt" DESC, "id" DESC);
+
+-- CreateIndex
+CREATE INDEX "customer_price_changes_companyId_customerId_itemId_changedA_idx" ON "customer_price_changes"("companyId", "customerId", "itemId", "changedAt" DESC, "id" DESC);
 
 -- CreateIndex
 CREATE INDEX "customer_audit_logs_customerId_createdAt_idx" ON "customer_audit_logs"("customerId", "createdAt");
@@ -755,6 +973,9 @@ CREATE UNIQUE INDEX "office_cash_entries_reversesEntryId_key" ON "office_cash_en
 CREATE INDEX "office_cash_entries_companyId_at_seq_idx" ON "office_cash_entries"("companyId", "at", "seq");
 
 -- CreateIndex
+CREATE INDEX "office_cash_entries_companyId_at_cashIn_cashOut_idx" ON "office_cash_entries"("companyId", "at", "cashIn", "cashOut");
+
+-- CreateIndex
 CREATE INDEX "office_cash_entries_companyId_date_idx" ON "office_cash_entries"("companyId", "date" DESC);
 
 -- CreateIndex
@@ -770,7 +991,7 @@ CREATE INDEX "office_cash_entries_creditNoteId_idx" ON "office_cash_entries"("cr
 CREATE UNIQUE INDEX "office_cash_entries_companyId_sourceRequestId_key" ON "office_cash_entries"("companyId", "sourceRequestId");
 
 -- CreateIndex
-CREATE INDEX "md_cash_vouchers_companyId_createdAt_idx" ON "md_cash_vouchers"("companyId", "createdAt" DESC);
+CREATE INDEX "md_cash_vouchers_companyId_createdAt_id_idx" ON "md_cash_vouchers"("companyId", "createdAt" DESC, "id" DESC);
 
 -- CreateIndex
 CREATE UNIQUE INDEX "md_cash_vouchers_companyId_voucherNo_key" ON "md_cash_vouchers"("companyId", "voucherNo");
@@ -779,7 +1000,7 @@ CREATE UNIQUE INDEX "md_cash_vouchers_companyId_voucherNo_key" ON "md_cash_vouch
 CREATE UNIQUE INDEX "md_cash_vouchers_companyId_sourceRequestId_key" ON "md_cash_vouchers"("companyId", "sourceRequestId");
 
 -- CreateIndex
-CREATE INDEX "contra_vouchers_companyId_createdAt_idx" ON "contra_vouchers"("companyId", "createdAt" DESC);
+CREATE INDEX "contra_vouchers_companyId_createdAt_id_idx" ON "contra_vouchers"("companyId", "createdAt" DESC, "id" DESC);
 
 -- CreateIndex
 CREATE INDEX "contra_vouchers_fromBankId_idx" ON "contra_vouchers"("fromBankId");
@@ -794,10 +1015,10 @@ CREATE UNIQUE INDEX "contra_vouchers_companyId_voucherNo_key" ON "contra_voucher
 CREATE UNIQUE INDEX "contra_vouchers_companyId_sourceRequestId_key" ON "contra_vouchers"("companyId", "sourceRequestId");
 
 -- CreateIndex
-CREATE INDEX "petty_vouchers_companyId_createdAt_idx" ON "petty_vouchers"("companyId", "createdAt" DESC);
+CREATE INDEX "petty_vouchers_companyId_createdAt_id_idx" ON "petty_vouchers"("companyId", "createdAt" DESC, "id" DESC);
 
 -- CreateIndex
-CREATE INDEX "petty_vouchers_companyId_status_createdAt_idx" ON "petty_vouchers"("companyId", "status", "createdAt" DESC);
+CREATE INDEX "petty_vouchers_companyId_status_createdAt_id_idx" ON "petty_vouchers"("companyId", "status", "createdAt" DESC, "id" DESC);
 
 -- CreateIndex
 CREATE INDEX "petty_vouchers_companyId_paidAt_idx" ON "petty_vouchers"("companyId", "paidAt" DESC);
@@ -827,22 +1048,37 @@ CREATE UNIQUE INDEX "expense_heads_companyId_sourceRequestId_key" ON "expense_he
 CREATE INDEX "credit_notes_companyId_createdAt_id_idx" ON "credit_notes"("companyId", "createdAt" DESC, "id" DESC);
 
 -- CreateIndex
-CREATE INDEX "credit_notes_companyId_status_createdAt_idx" ON "credit_notes"("companyId", "status", "createdAt" DESC);
+CREATE INDEX "credit_notes_companyId_status_createdAt_id_idx" ON "credit_notes"("companyId", "status", "createdAt" DESC, "id" DESC);
 
 -- CreateIndex
-CREATE INDEX "credit_notes_companyId_kind_createdAt_idx" ON "credit_notes"("companyId", "kind", "createdAt" DESC);
+CREATE INDEX "credit_notes_companyId_kind_createdAt_id_idx" ON "credit_notes"("companyId", "kind", "createdAt" DESC, "id" DESC);
+
+-- CreateIndex
+CREATE INDEX "credit_notes_companyId_status_kind_createdAt_id_idx" ON "credit_notes"("companyId", "status", "kind", "createdAt" DESC, "id" DESC);
+
+-- CreateIndex
+CREATE INDEX "credit_notes_companyId_total_id_idx" ON "credit_notes"("companyId", "total" DESC, "id" DESC);
 
 -- CreateIndex
 CREATE INDEX "credit_notes_companyId_status_flagAckAt_notReceivedQty_idx" ON "credit_notes"("companyId", "status", "flagAckAt", "notReceivedQty");
 
 -- CreateIndex
-CREATE INDEX "credit_notes_customerId_createdAt_idx" ON "credit_notes"("customerId", "createdAt" DESC);
+CREATE INDEX "credit_notes_companyId_issuedAt_id_idx" ON "credit_notes"("companyId", "issuedAt" DESC, "id" DESC);
+
+-- CreateIndex
+CREATE INDEX "credit_notes_customerId_createdAt_id_idx" ON "credit_notes"("customerId", "createdAt" DESC, "id" DESC);
 
 -- CreateIndex
 CREATE INDEX "credit_notes_customerId_issuedAt_idx" ON "credit_notes"("customerId", "issuedAt");
 
 -- CreateIndex
 CREATE INDEX "credit_notes_orderId_idx" ON "credit_notes"("orderId");
+
+-- CreateIndex
+CREATE INDEX "credit_notes_cn_no_trgm" ON "credit_notes" USING GIN ("cnNo" gin_trgm_ops);
+
+-- CreateIndex
+CREATE INDEX "credit_notes_invoice_no_trgm" ON "credit_notes" USING GIN ("invoiceNo" gin_trgm_ops);
 
 -- CreateIndex
 CREATE UNIQUE INDEX "credit_notes_companyId_cnNo_key" ON "credit_notes"("companyId", "cnNo");
@@ -893,6 +1129,18 @@ ALTER TABLE "bill_allocations" ADD CONSTRAINT "bill_allocations_billId_fkey" FOR
 ALTER TABLE "customer_prices" ADD CONSTRAINT "customer_prices_customerId_fkey" FOREIGN KEY ("customerId") REFERENCES "customers"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
 
 -- AddForeignKey
+ALTER TABLE "customer_price_rules" ADD CONSTRAINT "customer_price_rules_customerId_fkey" FOREIGN KEY ("customerId") REFERENCES "customers"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+
+-- AddForeignKey
+ALTER TABLE "job_cursors" ADD CONSTRAINT "job_cursors_runId_fkey" FOREIGN KEY ("runId") REFERENCES "job_runs"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+
+-- AddForeignKey
+ALTER TABLE "job_chunks" ADD CONSTRAINT "job_chunks_runId_fkey" FOREIGN KEY ("runId") REFERENCES "job_runs"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+
+-- AddForeignKey
+ALTER TABLE "job_frontier" ADD CONSTRAINT "job_frontier_runId_fkey" FOREIGN KEY ("runId") REFERENCES "job_runs"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+
+-- AddForeignKey
 ALTER TABLE "office_cash_entries" ADD CONSTRAINT "office_cash_entries_reversesEntryId_fkey" FOREIGN KEY ("reversesEntryId") REFERENCES "office_cash_entries"("id") ON DELETE SET NULL ON UPDATE CASCADE;
 
 -- AddForeignKey
@@ -926,16 +1174,163 @@ CREATE UNIQUE INDEX "bank_accounts_companyId_name_ci" ON "bank_accounts" ("compa
 CREATE UNIQUE INDEX "expense_heads_companyId_name_ci" ON "expense_heads" ("companyId", upper("name"));
 CREATE UNIQUE INDEX "bank_accounts_companyId_tallyName_ci" ON "bank_accounts" ("companyId", upper("tallyName")) WHERE "tallyName" IS NOT NULL;
 CREATE UNIQUE INDEX "expense_heads_companyId_tallyName_ci" ON "expense_heads" ("companyId", upper("tallyName")) WHERE "tallyName" IS NOT NULL;
-CREATE INDEX "customer_bills_companyId_dueDate_open_idx" ON "customer_bills"("companyId", "dueDate") WHERE "pending" > 0;
+-- notification's page of a book's overdue bills (the overdue sweep) through v_customer_open_bills, oldest due first: WHERE (company_id,
+-- due_date, bill_id) > ($1, $3, $4) AND (company_id, due_date) < ($1, $2) ORDER BY company_id, due_date, bill_id LIMIT n. id is in it (P6)
+-- because many bills fall due on one date: an index ending at the date has every bill of the date read and sorted for each page, and
+-- beside this one is sometimes chosen for it
+CREATE INDEX "customer_bills_companyId_dueDate_id_open_idx" ON "customer_bills"("companyId", "dueDate", "id") WHERE "pending" > 0;
+-- All of a book's open bills, WHERE "companyId" = $1 AND pending > 0: the ageing buckets and the overview's (receivables.service.ts), each
+-- owner's ageing (owners.service.ts) and analytics' dashboard (v_analytics_open_bills). Small, so a large book's sum is not read from
+-- the customers' index of every book's open bills instead (P6)
+CREATE INDEX "customer_bills_companyId_open_idx" ON "customer_bills"("companyId") WHERE "pending" > 0;
 CREATE INDEX "customer_bills_customerId_open_idx" ON "customer_bills"("customerId") WHERE "pending" > 0;
 CREATE INDEX "credit_notes_companyId_tally_at_idx" ON "credit_notes"("companyId", (COALESCE("issuedAt", "createdAt")), "id");
 CREATE INDEX "petty_vouchers_companyId_tally_at_idx" ON "petty_vouchers"("companyId", (COALESCE("paidAt", "createdAt")), "id");
 CREATE INDEX "outbox_events_unpublished_topic_key_seq_idx" ON "outbox_events"("topic", "key", "seq") WHERE "publishedAt" IS NULL;
 CREATE INDEX "customer_bills_ref_serial_idx" ON "customer_bills" ( "companyId", (substring("ref" FROM '^([^-/]+)-[0-9]+/[^/]+$')), (substring("ref" FROM '^[^-/]+-[0-9]+/([^/]+)$')), ((substring("ref" FROM '^[^-/]+-([0-9]{1,18})/[^/]+$'))::bigint) );
 CREATE INDEX "credit_notes_companyId_issuedAt_nulls_last_id_idx" ON "credit_notes"("companyId", "issuedAt" DESC NULLS LAST, "id" DESC);
+-- analytics' sale_line_facts sweep (S3 7.6): v_analytics_credit_notes WHERE (issued_at, credit_note_id) > ($1, $2) AND issued_at IS
+-- NOT NULL ORDER BY issued_at, credit_note_id LIMIT 100. Partial on issued notes (ISSUED, and REVERSED, which keeps its issuedAt).
+CREATE INDEX "credit_notes_issuedAt_id_issued_idx" ON "credit_notes"("issuedAt", "id") WHERE "issuedAt" IS NOT NULL;
+-- analytics' NOTES_REVERSED sweep (sale_line_facts, S3 7.6): v_analytics_credit_notes WHERE reversed_at IS NOT NULL AND (reversed_at,
+-- credit_note_id) > ($1, $2) [AND (reversed_at, credit_note_id) <= ($3, $4)] ORDER BY reversed_at, credit_note_id LIMIT 100.
+-- Partial on reversed notes.
+CREATE INDEX "credit_notes_reversedAt_id_reversed_idx" ON "credit_notes"("reversedAt", "id") WHERE "reversedAt" IS NOT NULL;
+
+-- One owner per Tally group in a book, compared in capitals as Tally compares it (OwnersService.assertTallyGroupFree):
+-- WHERE "companyId" = $1 AND upper("tallyGroup") = upper($2)
+CREATE UNIQUE INDEX "collection_owners_companyId_tallyGroup_ci" ON "collection_owners" ("companyId", upper("tallyGroup"));
+-- notification's "customers without e-mail" through v_customer_contact: WHERE company_id >= $1 AND company_id <= $1 AND active AND
+-- sister_company IS NULL AND (email IS NULL OR btrim(email) = '') ORDER BY company_id, customer_id LIMIT n, and its count (P6 M3)
+CREATE INDEX "customers_companyId_id_no_email_idx" ON "customers"("companyId", "id") WHERE active AND "sisterCompany" IS NULL AND ("email" IS NULL OR btrim("email") = '');
+-- notification's fan-out page by customer type through v_customer_contact (pageCustomers), its ids picked per type: WHERE active AND
+-- sister_company IS NULL AND (company_id, customer_type_key, customer_id) > ($1, t.type, $3) AND (company_id, customer_type_key) <=
+-- ($1, t.type) ORDER BY company_id, customer_type_key, customer_id LIMIT n; and its count by type (P6)
+CREATE INDEX "customers_companyId_customerType_id_active_idx" ON "customers"("companyId", "customerType", "id") WHERE active AND "sisterCompany" IS NULL;
+-- notification's page of a book's credit customers (the monthly statement) through v_customer_credit_snapshot: WHERE credit_limit > 0
+-- AND (company_id, customer_id) > ($1, $2) AND company_id <= $1 ORDER BY company_id, customer_id LIMIT n (P6)
+CREATE INDEX "customers_companyId_id_credit_idx" ON "customers"("companyId", "id") WHERE "creditLimit" > 0;
+
+-- The paging audit (24 Nov 2026), each with the query it serves. A condition the client sends as a parameter cannot prove a partial
+-- index in a generic plan, so each predicate below is one it writes out (IS NULL, IS NOT NULL) or is read by raw SQL.
+-- GET /customers?ownerId=UNASSIGNED by name, without the inactive ones and with them
+CREATE INDEX "customers_unassigned_active_name_idx" ON "customers"("companyId", "active", "name", "id") WHERE "ownerId" IS NULL AND "sisterCompany" IS NULL;
+CREATE INDEX "customers_unassigned_name_idx" ON "customers"("companyId", "name", "id") WHERE "ownerId" IS NULL AND "sisterCompany" IS NULL;
+-- GET /receivables: the customers it lists by default, WHERE (active OR "currentOutstanding" > 0), by each of its sorts, (column, id) past
+-- the cursor's; and by what is owed for one type, one channel, one owner and the unassigned
+CREATE INDEX "customers_listed_outstanding_idx" ON "customers"("companyId", "currentOutstanding" DESC, "id" DESC) WHERE active OR "currentOutstanding" > 0;
+CREATE INDEX "customers_listed_name_idx" ON "customers"("companyId", "name", "id") WHERE active OR "currentOutstanding" > 0;
+CREATE INDEX "customers_listed_type_outstanding_idx" ON "customers"("companyId", "customerType", "currentOutstanding" DESC, "id" DESC) WHERE active OR "currentOutstanding" > 0;
+CREATE INDEX "customers_listed_channel_outstanding_idx" ON "customers"("companyId", "channel", "currentOutstanding" DESC, "id" DESC) WHERE active OR "currentOutstanding" > 0;
+CREATE INDEX "customers_listed_owner_outstanding_idx" ON "customers"("companyId", "ownerId", "currentOutstanding" DESC, "id" DESC) WHERE active OR "currentOutstanding" > 0;
+CREATE INDEX "customers_listed_unassigned_outstanding_idx" ON "customers"("companyId", "currentOutstanding" DESC, "id" DESC) WHERE "ownerId" IS NULL AND "sisterCompany" IS NULL AND (active OR "currentOutstanding" > 0);
+-- GET /customers/:id/ledger: one customer's open bills by each sort of its list; by bill date also the standing's oldest bills
+-- (credit-standing.service.ts), a collection spread oldest first and a credit note's set-off; by due date notification's bills due on a
+-- day, v_customer_open_bills WHERE customer_id = $1 AND due_date = $2
+CREATE INDEX "customer_bills_customerId_dueDate_id_open_idx" ON "customer_bills"("customerId", "dueDate", "id") WHERE "pending" > 0;
+CREATE INDEX "customer_bills_customerId_billDate_id_open_idx" ON "customer_bills"("customerId", "billDate", "id") WHERE "pending" > 0;
+-- The running ledger's opening bills: one customer's bills of no order, WHERE "customerId" = $1 AND ("orderId" IS NULL) IS TRUE. Said so, the
+-- index on "orderId", where every book's opening bills lie together, is no way to them
+CREATE INDEX "customer_bills_customerId_opening_idx" ON "customer_bills"("customerId", "billDate", "id") WHERE ("orderId" IS NULL) IS TRUE;
+-- GET /counter/day and /counter/my-cash: the trips whose driver still holds cash or cheques, WHERE "companyId" = $1 AND context = 'DELIVERY'
+-- AND "cashCustody" = 'HELD' AND "tripId" IS NOT NULL. Open work only: a delivery with nothing to hand over is never HELD
+CREATE INDEX "receipts_held_trips_idx" ON "receipts"("companyId", "tripId") WHERE "context" = 'DELIVERY' AND "cashCustody" = 'HELD' AND "tripId" IS NOT NULL;
+-- GET /receivables/credit-notes?flag=OPEN and ?flag=ACKNOWLEDGED (only a flag is acknowledged), by creation: raw, the condition written out
+CREATE INDEX "credit_notes_open_flags_idx" ON "credit_notes"("companyId", "createdAt", "id") WHERE "status" = 'ISSUED' AND "flagAckAt" IS NULL AND "notReceivedQty" > 0;
+CREATE INDEX "credit_notes_acknowledged_flags_idx" ON "credit_notes"("companyId", "createdAt", "id") WHERE "flagAckAt" IS NOT NULL;
+-- The notes with credit still on account, of one customer (the ledger, GET /receivables, v_analytics_customers) and of a book (analytics'
+-- dashboard: v_credit_notes WHERE company_id = $1 AND status_key = 'ISSUED' AND on_account > 0): what is still open, however many were issued
+CREATE INDEX "credit_notes_on_account_idx" ON "credit_notes"("companyId", "customerId", "issuedAt", "id") WHERE "status" = 'ISSUED' AND "onAccount" > 0;
+-- For the running ledger, one customer's refunds (few among its notes), its reversed notes (v_customer_ledger_moves' too), and the reversed
+-- refunds among them: WHERE "customerId" = $1 AND ("reversedAt" IS NOT NULL) IS TRUE, said so for the sweep's index to be no way to them
+CREATE INDEX "credit_notes_customerId_refund_idx" ON "credit_notes"("customerId", "issuedAt") WHERE "refundCash";
+CREATE INDEX "credit_notes_customerId_refund_reversed_idx" ON "credit_notes"("customerId", "reversedAt") WHERE "refundCash" AND ("reversedAt" IS NOT NULL) IS TRUE;
+CREATE INDEX "credit_notes_customerId_reversedAt_idx" ON "credit_notes"("customerId", "reversedAt") WHERE ("reversedAt" IS NOT NULL) IS TRUE;
+-- tally-sync's numbers of one series and year through v_tally_credit_notes, whose series_no and fy these expressions are: WHERE company_id = $1
+-- AND fy = $2 AND series_no BETWEEN $3 AND $4 ORDER BY series_no, and MIN(series_no)
+CREATE INDEX "credit_notes_series_idx" ON "credit_notes"("companyId", (substring("cnNo" from '/([0-9]{2}-[0-9]{2})$')), ((substring("cnNo" from '-H?([0-9]{1,9})(?:/|$)'))::int));
+-- document-scan's customer candidates by phone (masters-reader partyCandidatesSql) through v_customer_contact: WHERE company_id = $1 AND
+-- right(regexp_replace(phone, '\D', '', 'g'), 10) = $2, the last ten digits; the expression is exactly that one.
+CREATE INDEX "customers_company_phone_key_idx" ON "customers" ("companyId", (right(regexp_replace(phone, '\D', '', 'g'), 10)));
+-- A book's customers with the inactive ones, by name. The included columns are never read: they make these wider than the ones with active
+-- (the default list), because where most customers are active the planner takes the narrower index, reading past the inactive ones, and those
+-- may all lie at one end. Every read names a company, so the condition always holds: it is there for Prisma, whose diff leaves partial
+-- indexes alone and would drop these. GET /customers?includeInactive=true by name: the whole book, one type, one channel, one owner
+CREATE INDEX "customers_companyId_name_id_idx" ON "customers"("companyId", "name", "id") INCLUDE ("code", "phone") WHERE "companyId" IS NOT NULL;
+CREATE INDEX "customers_companyId_customerType_name_id_idx" ON "customers"("companyId", "customerType", "name", "id") INCLUDE ("code", "phone") WHERE "companyId" IS NOT NULL;
+CREATE INDEX "customers_companyId_channel_name_id_idx" ON "customers"("companyId", "channel", "name", "id") INCLUDE ("code", "phone") WHERE "companyId" IS NOT NULL;
+CREATE INDEX "customers_companyId_ownerId_name_id_idx" ON "customers"("companyId", "ownerId", "name", "id") INCLUDE ("code", "phone") WHERE "companyId" IS NOT NULL;
+-- A list page that starts among rows of one sort value (a day's, an import's date, a zero balance) is (the filters, that value, id past the
+-- cursor). An id is a uuid in time order, as the rows lie, so the planner would think it cheap to read the primary key from that id on and
+-- filter, and read until the table ends when the value's rows are behind it. Without statistics on id it takes the list's index.
+ALTER TABLE "customers" ALTER COLUMN "id" SET STATISTICS 0;
+ALTER TABLE "customer_bills" ALTER COLUMN "id" SET STATISTICS 0;
+ALTER TABLE "receipts" ALTER COLUMN "id" SET STATISTICS 0;
+ALTER TABLE "credit_notes" ALTER COLUMN "id" SET STATISTICS 0;
+ALTER TABLE "customer_prices" ALTER COLUMN "id" SET STATISTICS 0;
+-- GET /office-cash/petty, /cash-to-md, /contra: vouchers brought in from Tally share their day's instant
+ALTER TABLE "petty_vouchers" ALTER COLUMN "id" SET STATISTICS 0;
+ALTER TABLE "md_cash_vouchers" ALTER COLUMN "id" SET STATISTICS 0;
+ALTER TABLE "contra_vouchers" ALTER COLUMN "id" SET STATISTICS 0;
+-- The outbox relay's claim: the unpublished events in seq order
+CREATE INDEX "outbox_events_unpublished_seq_idx" ON "outbox_events"("seq") WHERE "publishedAt" IS NULL;
 
 ALTER TABLE "office_cash_books" ADD CONSTRAINT "office_cash_books_balance_non_negative" CHECK ("balance" >= 0);
 ALTER TABLE "office_cash_entries" ADD CONSTRAINT "office_cash_entries_one_way" CHECK ("cashIn" >= 0 AND "cashOut" >= 0 AND NOT ("cashIn" > 0 AND "cashOut" > 0));
 ALTER TABLE "md_cash_vouchers" ADD CONSTRAINT "md_cash_vouchers_amount_positive" CHECK ("amount" > 0);
 ALTER TABLE "contra_vouchers" ADD CONSTRAINT "contra_vouchers_amount_positive" CHECK ("amount" > 0);
 ALTER TABLE "petty_vouchers" ADD CONSTRAINT "petty_vouchers_amount_positive" CHECK ("amount" > 0);
+ALTER TABLE "customers" ADD CONSTRAINT "customers_min_shelf_life_days_range" CHECK ("minShelfLifeDays" BETWEEN 0 AND 365);
+
+-- P6e: a customer's prices. Own ones (typed, or a percentage) and the ones the price jobs work out are two populations of one table, and
+-- the second may be far larger: each list and job reads only its own, through a partial index (the queries repeat the condition).
+-- GET /customers/:id/prices, newest change first; the price file and the products' own ones, by item
+CREATE INDEX "customer_prices_own_list_idx" ON "customer_prices"("companyId", "customerId", "updatedAt" DESC, "id" DESC) WHERE "kind" <> 'RULE';
+CREATE INDEX "customer_prices_own_idx" ON "customer_prices"("companyId", "customerId", "itemId") WHERE "kind" <> 'RULE';
+-- v_customer_prices by item (inventory's count of customers with a price of their own): WHERE company_id = $1 AND item_id = ANY($2) AND kind_key <> 'RULE'
+CREATE INDEX "customer_prices_own_item_idx" ON "customer_prices"("companyId", "itemId") WHERE "kind" <> 'RULE';
+-- The jobs' walks (customer-price-jobs.service.ts): an item's worked-out rows by customer, a customer's by item
+CREATE INDEX "customer_prices_computed_item_idx" ON "customer_prices"("companyId", "itemId", "customerId") WHERE "kind" <> 'FIXED';
+CREATE INDEX "customer_prices_computed_customer_idx" ON "customer_prices"("companyId", "customerId", "itemId") WHERE "kind" <> 'FIXED';
+-- v_price_level_uses: the percentages on a level
+CREATE INDEX "customer_prices_percent_level_idx" ON "customer_prices"("companyId", "baseLevelCode") WHERE "kind" = 'PERCENT';
+-- The daily price run: the rules that start, and those that ended
+CREATE INDEX "customer_price_rules_starts_idx" ON "customer_price_rules"("effectiveFrom", "id") WHERE "active";
+CREATE INDEX "customer_price_rules_ends_idx" ON "customer_price_rules"("effectiveTo", "id") WHERE "active" AND "effectiveTo" IS NOT NULL;
+-- The unfinished refreshes: one per thing covered (the ON CONFLICT of requestPrices, v_price_refreshes, the pages' state), the copies'
+-- next ones, a book's by time (GET /customer-price-jobs/refreshes); the finished ones by end, for the prune
+CREATE UNIQUE INDEX "price_refreshes_open_key" ON "price_refreshes"("kind", "companyId", "key") WHERE "state" <> 'DONE';
+CREATE INDEX "price_refreshes_next_idx" ON "price_refreshes"("kind", "requestedAt", "id") WHERE "state" = 'UPDATING';
+CREATE INDEX "price_refreshes_open_list_idx" ON "price_refreshes"("companyId", "startedAt", "id") WHERE "state" <> 'DONE';
+CREATE INDEX "price_refreshes_done_idx" ON "price_refreshes"("finishedAt") WHERE "state" = 'DONE';
+-- A typed price is a price; a percentage has its base and percent, and only a wider rule's price names a rule
+ALTER TABLE "customer_prices" ADD CONSTRAINT "customer_prices_kind_ck" CHECK (
+  ("kind" = 'FIXED' AND "unitPrice" IS NOT NULL AND "baseLevelCode" IS NULL AND "percent" IS NULL AND "ruleId" IS NULL)
+  OR ("kind" = 'PERCENT' AND "baseLevelCode" IS NOT NULL AND "percent" IS NOT NULL AND "ruleId" IS NULL)
+  OR ("kind" = 'RULE' AND "unitPrice" IS NOT NULL AND "basePrice" IS NOT NULL AND "baseLevelCode" IS NOT NULL AND "percent" IS NOT NULL AND "ruleId" IS NOT NULL));
+ALTER TABLE "customer_prices" ADD CONSTRAINT "customer_prices_dates_ck" CHECK ("effectiveTo" IS NULL OR "effectiveTo" >= "effectiveFrom");
+ALTER TABLE "customer_price_rules" ADD CONSTRAINT "customer_price_rules_scope_ck" CHECK (("scope" = 'ALL') = ("scopeId" IS NULL));
+ALTER TABLE "customer_price_rules" ADD CONSTRAINT "customer_price_rules_dates_ck" CHECK ("effectiveTo" IS NULL OR "effectiveTo" >= "effectiveFrom");
+-- A customer's own level: its id and its code together, or neither (its channel's)
+ALTER TABLE "customers" ADD CONSTRAINT "customers_price_level_ck" CHECK (("priceLevelId" IS NULL) = ("priceLevelCode" IS NULL));
+
+-- ===== The job runner's claim indexes (src/common/jobs/job-runner.md): the same block in every service that runs jobs =====
+-- A cursor claim (job-runner.ts cursorStep):
+--   SELECT ... FROM job_cursors WHERE "runId" = $1 AND done = false AND "parkedAt" IS NULL ... ORDER BY partition FOR UPDATE SKIP LOCKED LIMIT 1
+-- Small, because done and parked cursors drop out of it
+CREATE INDEX "job_cursors_claim_idx" ON "job_cursors"("runId", "partition") WHERE "done" = false AND "parkedAt" IS NULL;
+-- A chunk claim (job-runner.ts workChunk):
+--   SELECT ... FROM job_chunks WHERE "runId" = $1 AND status = 'PENDING' ... ORDER BY "startKey" FOR UPDATE SKIP LOCKED LIMIT 1
+-- Small, because done and parked chunks drop out of it
+CREATE INDEX "job_chunks_claim_idx" ON "job_chunks"("runId", "startKey") WHERE "status" = 'PENDING';
+-- The park alerts (job-runner.ts alertParked), each tick, the oldest park first:
+--   SELECT ... FROM job_cursors c JOIN job_runs r ON r.id = c."runId" WHERE r.job = $1 AND c."parkedAt" IS NOT NULL AND c."alertedAt" IS NULL ORDER BY c."parkedAt" ... FOR UPDATE OF c SKIP LOCKED LIMIT 1
+--   SELECT ... FROM job_chunks c JOIN job_runs r ON r.id = c."runId" WHERE r.job = $1 AND c.status = 'PARKED' AND c."alertedAt" IS NULL ORDER BY c."parkedAt" ... FOR UPDATE OF c SKIP LOCKED LIMIT 1
+-- Empty while no park waits for its alert, so the look each tick costs nothing
+CREATE INDEX "job_cursors_alert_idx" ON "job_cursors"("parkedAt") WHERE "parkedAt" IS NOT NULL AND "alertedAt" IS NULL;
+CREATE INDEX "job_chunks_alert_idx" ON "job_chunks"("parkedAt") WHERE "status" = 'PARKED' AND "alertedAt" IS NULL;
+-- ===== End of the job runner's claim indexes =====
+
+-- The database runs in UTC (P9): now() and any accidental cast are predictable. Needs the database owner, which the migration
+-- role is. The business zone is not written here: scripts/set-business-zone.js writes it (npm run db:views).
+DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET timezone TO %L', current_database(), 'UTC'); END $$;

@@ -1,0 +1,191 @@
+{
+  "about": "Due dates by credit terms (release 0.1.0, S2). Bill and due dates are Indian business dates, YYYY-MM-DD. creditCycle null means \"Days\": bill date + creditDays. Generated from the demo rules (choice-mvp 96c3473, creditTerms.ts dueDateFor). Keep this file byte-identical in customer-receivables-service and order-sales-service.",
+  "cases": [
+    {
+      "name": "Days: 0 days is the bill date itself",
+      "creditDays": 0,
+      "creditCycle": null,
+      "billDate": "2026-11-22",
+      "dueDate": "2026-11-22"
+    },
+    {
+      "name": "Days: 21 days",
+      "creditDays": 21,
+      "creditCycle": null,
+      "billDate": "2026-11-22",
+      "dueDate": "2026-12-13"
+    },
+    {
+      "name": "Days: 30 days across a short February",
+      "creditDays": 30,
+      "creditCycle": null,
+      "billDate": "2027-01-31",
+      "dueDate": "2027-03-02"
+    },
+    {
+      "name": "Monthly: due the 5th of the next month",
+      "creditDays": 0,
+      "creditCycle": {
+        "kind": "MONTHLY",
+        "payDay": 5
+      },
+      "billDate": "2026-11-22",
+      "dueDate": "2026-12-05"
+    },
+    {
+      "name": "Monthly: the 31st in February falls on its last day",
+      "creditDays": 0,
+      "creditCycle": {
+        "kind": "MONTHLY",
+        "payDay": 31
+      },
+      "billDate": "2027-01-15",
+      "dueDate": "2027-02-28"
+    },
+    {
+      "name": "Monthly: the 30th in a leap February falls on the 29th",
+      "creditDays": 0,
+      "creditCycle": {
+        "kind": "MONTHLY",
+        "payDay": 30
+      },
+      "billDate": "2028-01-10",
+      "dueDate": "2028-02-29"
+    },
+    {
+      "name": "Monthly: a December bill is due in January of the next year",
+      "creditDays": 0,
+      "creditCycle": {
+        "kind": "MONTHLY",
+        "payDay": 5
+      },
+      "billDate": "2026-12-31",
+      "dueDate": "2027-01-05"
+    },
+    {
+      "name": "Half-monthly: a bill on the 15th is due the first pay day that month",
+      "creditDays": 0,
+      "creditCycle": {
+        "kind": "HALF_MONTHLY",
+        "firstPayDay": 25,
+        "secondPayDay": 10
+      },
+      "billDate": "2026-11-15",
+      "dueDate": "2026-11-25"
+    },
+    {
+      "name": "Half-monthly: a bill on the 16th is due the second pay day next month",
+      "creditDays": 0,
+      "creditCycle": {
+        "kind": "HALF_MONTHLY",
+        "firstPayDay": 25,
+        "secondPayDay": 10
+      },
+      "billDate": "2026-11-16",
+      "dueDate": "2026-12-10"
+    },
+    {
+      "name": "Half-monthly: a first pay day of the 31st in February falls on its last day",
+      "creditDays": 0,
+      "creditCycle": {
+        "kind": "HALF_MONTHLY",
+        "firstPayDay": 31,
+        "secondPayDay": 15
+      },
+      "billDate": "2027-02-03",
+      "dueDate": "2027-02-28"
+    },
+    {
+      "name": "Half-monthly: a late-December bill is due in January of the next year",
+      "creditDays": 0,
+      "creditCycle": {
+        "kind": "HALF_MONTHLY",
+        "firstPayDay": 20,
+        "secondPayDay": 5
+      },
+      "billDate": "2026-12-20",
+      "dueDate": "2027-01-05"
+    },
+    {
+      "name": "Weekly: a Sunday bill on Monday-Saturday weeks is due the Monday after next",
+      "creditDays": 0,
+      "creditCycle": {
+        "kind": "WEEKLY",
+        "periodEndDay": 6,
+        "payDay": 1
+      },
+      "billDate": "2026-11-22",
+      "dueDate": "2026-11-30"
+    },
+    {
+      "name": "Weekly: a bill on the period-end day closes that week",
+      "creditDays": 0,
+      "creditCycle": {
+        "kind": "WEEKLY",
+        "periodEndDay": 6,
+        "payDay": 1
+      },
+      "billDate": "2026-11-28",
+      "dueDate": "2026-11-30"
+    },
+    {
+      "name": "Weekly: paid on the period-end weekday means a week later",
+      "creditDays": 0,
+      "creditCycle": {
+        "kind": "WEEKLY",
+        "periodEndDay": 5,
+        "payDay": 5
+      },
+      "billDate": "2026-11-23",
+      "dueDate": "2026-12-04"
+    },
+    {
+      "name": "Custom: inside the first period",
+      "creditDays": 0,
+      "creditCycle": {
+        "kind": "CUSTOM",
+        "periodDays": 14,
+        "payAfterDays": 3,
+        "startDate": "2026-11-01"
+      },
+      "billDate": "2026-11-10",
+      "dueDate": "2026-11-17"
+    },
+    {
+      "name": "Custom: the first day of the second period",
+      "creditDays": 0,
+      "creditCycle": {
+        "kind": "CUSTOM",
+        "periodDays": 14,
+        "payAfterDays": 3,
+        "startDate": "2026-11-01"
+      },
+      "billDate": "2026-11-15",
+      "dueDate": "2026-12-01"
+    },
+    {
+      "name": "Custom: a bill before the start counts in the first period",
+      "creditDays": 0,
+      "creditCycle": {
+        "kind": "CUSTOM",
+        "periodDays": 14,
+        "payAfterDays": 3,
+        "startDate": "2026-11-01"
+      },
+      "billDate": "2026-10-20",
+      "dueDate": "2026-11-17"
+    },
+    {
+      "name": "Custom: thirty-day periods a year on, paid at period end",
+      "creditDays": 0,
+      "creditCycle": {
+        "kind": "CUSTOM",
+        "periodDays": 30,
+        "payAfterDays": 0,
+        "startDate": "2026-04-01"
+      },
+      "billDate": "2027-03-31",
+      "dueDate": "2027-04-25"
+    }
+  ]
+}

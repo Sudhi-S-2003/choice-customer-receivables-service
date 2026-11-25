@@ -1,12 +1,19 @@
-import { PrismaClient, ChannelSource, CustomerChannel, CustomerPriceSource, CustomerType, OfficeCashKind, Prisma, PriceLevel, TenderMode } from '@prisma/client';
+import { PrismaClient, ChannelSource, CustomerChannel, CustomerPriceSource, CustomerType, OfficeCashKind, Prisma, TenderMode } from '@prisma/client';
 import { seriesPrefixFor, UNASSIGNED_GROUP } from '../src/common/constants/business.constants';
-import { financialYearLabel } from '../src/common/utils/date.util';
+import { addDays, businessDateOf, businessToday, toDbDate } from '../src/common/utils/date.util';
+import { documentNumberYear } from '../src/common/utils/document-sequence.util';
+import { nameKeyOf } from '../src/common/utils/name-key.util';
 
 const prisma = new PrismaClient();
+
+// Inventory's fixed ids of the levels every company starts with (its base-levels.ts)
+const baseLevelId = (companyId: string, code: string) => `lvl-${companyId}-${code}`.toLowerCase().replace(/_/g, '-');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const DEMO_OFFICE_CASH = 10000;
 const daysFromNow = (days: number) => new Date(Date.now() + days * DAY_MS);
+// A bill's due date is a DATE: the business date `days` from today in the business zone, whatever the machine's clock or zone
+const dueOn = (days: number) => toDbDate(addDays(businessToday(), days));
 
 // Tally Sundry Debtors sub-groups per company. One table holds both books, so FS ids carry the company.
 const owners = [
@@ -24,7 +31,7 @@ async function main() {
 
   // 1. Collection owners of both books
   for (const o of owners) {
-    await prisma.collectionOwner.upsert({ where: { id: o.id }, update: {}, create: o });
+    await prisma.collectionOwner.upsert({ where: { id: o.id }, update: {}, create: { ...o, nameKey: nameKeyOf(o.name) } });
   }
   console.log(`Seeded ${owners.length} collection owners`);
 
@@ -47,7 +54,7 @@ async function main() {
       stateCode: '32',
       creditLimit: 300000,
       creditDays: 21,
-      defaultPriceLevel: PriceLevel.INSTITUTIONAL,
+      level: 'INSTITUTIONAL',
       email: 'accounts@royalsuites.in',
     },
     {
@@ -67,7 +74,7 @@ async function main() {
       stateCode: '32',
       creditLimit: 500000,
       creditDays: 30,
-      defaultPriceLevel: PriceLevel.CASH_AND_CARRY,
+      level: 'CASH_AND_CARRY',
       email: 'accounts@abcfoods.com',
     },
     {
@@ -87,7 +94,7 @@ async function main() {
       stateCode: '32',
       creditLimit: 400000,
       creditDays: 15,
-      defaultPriceLevel: PriceLevel.RETAIL,
+      level: 'RETAIL',
       email: null,
     },
     {
@@ -107,7 +114,7 @@ async function main() {
       stateCode: '32',
       creditLimit: 75000,
       creditDays: 7,
-      defaultPriceLevel: PriceLevel.RETAIL,
+      level: 'RETAIL',
       email: null,
     },
     {
@@ -127,7 +134,7 @@ async function main() {
       stateCode: '32',
       creditLimit: 150000,
       creditDays: 15,
-      defaultPriceLevel: PriceLevel.INSTITUTIONAL,
+      level: 'INSTITUTIONAL',
       // A made-up address: staging's mail allow-list lets gmail.com through, and a real inbox was mailed on 18 Nov 2026
       email: 'accounts@malabarcaterers.example.com',
     },
@@ -148,7 +155,7 @@ async function main() {
       stateCode: '32',
       creditLimit: 0,
       creditDays: 0,
-      defaultPriceLevel: PriceLevel.MRP,
+      level: 'MRP',
       email: null,
     },
     {
@@ -168,7 +175,7 @@ async function main() {
       stateCode: '32',
       creditLimit: 800000,
       creditDays: 30,
-      defaultPriceLevel: PriceLevel.INSTITUTIONAL,
+      level: 'INSTITUTIONAL',
       email: 'accounts@luluhypermarket.demo',
     },
     // The sister company as a ledger in this book: not a Sundry Debtor, so it has no collection owner
@@ -190,7 +197,7 @@ async function main() {
       stateCode: '32',
       creditLimit: 1000000,
       creditDays: 30,
-      defaultPriceLevel: PriceLevel.CASH_AND_CARRY,
+      level: 'CASH_AND_CARRY',
       email: null,
     },
     // Food Solutions book
@@ -211,7 +218,7 @@ async function main() {
       stateCode: '32',
       creditLimit: 250000,
       creditDays: 21,
-      defaultPriceLevel: PriceLevel.CASH_AND_CARRY,
+      level: 'CASH_AND_CARRY',
       email: 'stores@kovalamsands.demo',
     },
     {
@@ -231,7 +238,7 @@ async function main() {
       stateCode: '32',
       creditLimit: 150000,
       creditDays: 15,
-      defaultPriceLevel: PriceLevel.CASH_AND_CARRY,
+      level: 'CASH_AND_CARRY',
       email: 'orders@pettahbakehouse.demo',
     },
     {
@@ -251,7 +258,7 @@ async function main() {
       stateCode: '32',
       creditLimit: 30000,
       creditDays: 7,
-      defaultPriceLevel: PriceLevel.CASH_AND_CARRY,
+      level: 'CASH_AND_CARRY',
       email: null,
     },
     {
@@ -271,7 +278,7 @@ async function main() {
       stateCode: '32',
       creditLimit: 0,
       creditDays: 0,
-      defaultPriceLevel: PriceLevel.CASH_AND_CARRY,
+      level: 'CASH_AND_CARRY',
       email: null,
     },
     {
@@ -291,7 +298,7 @@ async function main() {
       stateCode: '32',
       creditLimit: 400000,
       creditDays: 30,
-      defaultPriceLevel: PriceLevel.CASH_AND_CARRY,
+      level: 'CASH_AND_CARRY',
       email: 'accounts@technocityfoodcourt.demo',
     },
     {
@@ -312,12 +319,12 @@ async function main() {
       stateCode: '32',
       creditLimit: 1000000,
       creditDays: 30,
-      defaultPriceLevel: PriceLevel.CASH_AND_CARRY,
+      level: 'CASH_AND_CARRY',
       email: null,
     },
   ];
 
-  for (const c of customers) {
+  for (const { level, ...c } of customers) {
     const sisterCompany = 'sisterCompany' in c ? (c.sisterCompany as string) : null;
     const owner = owners.find((o) => o.id === c.ownerId);
     const a2Fields = {
@@ -328,6 +335,8 @@ async function main() {
       ownerId: c.ownerId,
       sisterCompany,
       tallyGroup: sisterCompany ? null : owner?.tallyGroup ?? UNASSIGNED_GROUP,
+      // The level of an institutional customer is its own; the other channels price at their channel's, so theirs is none (P6e)
+      ...(c.channel === CustomerChannel.INSTITUTIONAL && level !== 'INSTITUTIONAL' ? { priceLevelId: baseLevelId(c.companyId, level), priceLevelCode: level } : { priceLevelId: null, priceLevelCode: null }),
     };
     await prisma.customer.upsert({
       where: { id: c.id },
@@ -340,23 +349,23 @@ async function main() {
   // 3. Open bill-wise ledger items
   const bills = [
     // ABC Food Services: WARN (98% utilised, oldest bill 8 days overdue — within grace)
-    { id: 'bill-0101', customerId: 'cust-002', ref: 'CW-05388/26-27', billDate: daysFromNow(-38), dueDate: daysFromNow(-8), amount: 140000, orderId: 'ord-hist-089' },
-    { id: 'bill-0102', customerId: 'cust-002', ref: 'CW-05510/26-27', billDate: daysFromNow(-20), dueDate: daysFromNow(10), amount: 210000, orderId: 'ord-hist-114' },
-    { id: 'bill-0103', customerId: 'cust-002', ref: 'CW-05620/26-27', billDate: daysFromNow(-1), dueDate: daysFromNow(29), amount: 142000, orderId: 'ord-hist-140' },
+    { id: 'bill-0101', customerId: 'cust-002', ref: 'CW-05388/26-27', at: daysFromNow(-38), dueDate: dueOn(-8), amount: 140000, orderId: 'ord-hist-089' },
+    { id: 'bill-0102', customerId: 'cust-002', ref: 'CW-05510/26-27', at: daysFromNow(-20), dueDate: dueOn(10), amount: 210000, orderId: 'ord-hist-114' },
+    { id: 'bill-0103', customerId: 'cust-002', ref: 'CW-05620/26-27', at: daysFromNow(-1), dueDate: dueOn(29), amount: 142000, orderId: 'ord-hist-140' },
     // Hotel Royal Suites: GOOD
-    { id: 'bill-0104', customerId: 'cust-001', ref: 'CW-05601/26-27', billDate: daysFromNow(-5), dueDate: daysFromNow(16), amount: 48500, orderId: 'ord-hist-131' },
+    { id: 'bill-0104', customerId: 'cust-001', ref: 'CW-05601/26-27', at: daysFromNow(-5), dueDate: dueOn(16), amount: 48500, orderId: 'ord-hist-131' },
     // Malabar Caterers: BLOCK (bill 22 days overdue — past 10-day grace)
-    { id: 'bill-0105', customerId: 'cust-005', ref: 'CW-05250/26-27', billDate: daysFromNow(-37), dueDate: daysFromNow(-22), amount: 62000, orderId: 'ord-hist-051' },
-    { id: 'bill-0106', customerId: 'cust-005', ref: 'CW-05580/26-27', billDate: daysFromNow(-9), dueDate: daysFromNow(6), amount: 31000, orderId: 'ord-hist-126' },
+    { id: 'bill-0105', customerId: 'cust-005', ref: 'CW-05250/26-27', at: daysFromNow(-37), dueDate: dueOn(-22), amount: 62000, orderId: 'ord-hist-051' },
+    { id: 'bill-0106', customerId: 'cust-005', ref: 'CW-05580/26-27', at: daysFromNow(-9), dueDate: dueOn(6), amount: 31000, orderId: 'ord-hist-126' },
     // Fresh Mart: GOOD
-    { id: 'bill-0107', customerId: 'cust-003', ref: 'CW-05633/26-27', billDate: daysFromNow(-3), dueDate: daysFromNow(12), amount: 96400, orderId: 'ord-hist-145' },
+    { id: 'bill-0107', customerId: 'cust-003', ref: 'CW-05633/26-27', at: daysFromNow(-3), dueDate: dueOn(12), amount: 96400, orderId: 'ord-hist-145' },
     // Food Solutions on CTL's book: the sister invoice seeded in order-sales-service
-    { id: 'bill-0108', customerId: 'cust-sister-fs', ref: 'CW-05696/26-27', billDate: daysFromNow(-4), dueDate: daysFromNow(26), amount: 3255, orderId: 'ord-2026-0007' },
+    { id: 'bill-0108', customerId: 'cust-sister-fs', ref: 'CW-05696/26-27', at: daysFromNow(-4), dueDate: dueOn(26), amount: 3255, orderId: 'ord-2026-0007' },
     // Food Solutions book
-    { id: 'bill-0201', customerId: 'cust-101', ref: 'FW-01188/26-27', billDate: daysFromNow(-6), dueDate: daysFromNow(15), amount: 28500, orderId: null },
-    { id: 'bill-0202', customerId: 'cust-101', ref: 'FW-01154/26-27', billDate: daysFromNow(-19), dueDate: daysFromNow(2), amount: 36000, orderId: null },
-    { id: 'bill-0203', customerId: 'cust-102', ref: 'FW-01192/26-27', billDate: daysFromNow(-4), dueDate: daysFromNow(11), amount: 38200, orderId: null },
-    { id: 'bill-0204', customerId: 'cust-103', ref: 'FR-00796/26-27', billDate: daysFromNow(-3), dueDate: daysFromNow(4), amount: 4120, orderId: null },
+    { id: 'bill-0201', customerId: 'cust-101', ref: 'FW-01188/26-27', at: daysFromNow(-6), dueDate: dueOn(15), amount: 28500, orderId: null },
+    { id: 'bill-0202', customerId: 'cust-101', ref: 'FW-01154/26-27', at: daysFromNow(-19), dueDate: dueOn(2), amount: 36000, orderId: null },
+    { id: 'bill-0203', customerId: 'cust-102', ref: 'FW-01192/26-27', at: daysFromNow(-4), dueDate: dueOn(11), amount: 38200, orderId: null },
+    { id: 'bill-0204', customerId: 'cust-103', ref: 'FR-00796/26-27', at: daysFromNow(-3), dueDate: dueOn(4), amount: 4120, orderId: null },
   ];
 
   for (const b of bills) {
@@ -368,10 +377,15 @@ async function main() {
       continue;
     }
 
+    const { at, ...bill } = b;
     const amount = new Prisma.Decimal(b.amount);
+    const opening = b.orderId === null;
     await prisma.$transaction([
-      // A bill with no order was carried from Tally: an opening entry, which a re-import replaces
-      prisma.customerBill.create({ data: { ...b, companyId, amount, pending: amount, opening: b.orderId === null } }),
+      // A bill with no order was carried from Tally: an opening entry, which a re-import replaces. Its date is the file's, and
+      // it has no moment; a sale's bill is dated the business day it was raised, and keeps that moment as billedAt
+      prisma.customerBill.create({
+        data: { ...bill, companyId, amount, pending: amount, opening, billDate: toDbDate(businessDateOf(at)), billedAt: opening ? null : at },
+      }),
       prisma.customer.update({
         where: { id: b.customerId },
         data: { currentOutstanding: { increment: amount } },
@@ -381,7 +395,7 @@ async function main() {
   console.log(`Seeded ${bills.length} open customer bills`);
 
   // The credit note series continues from Tally: next CTL/CN-281, FS/CN-41. A re-seed never moves a counter.
-  const fy = financialYearLabel();
+  const fy = documentNumberYear();
   for (const [companyId, last] of [['CTL', 280], ['FS', 40]] as const) {
     await prisma.documentSequence.upsert({
       where: { key: `CN:${companyId}:${fy}` },
@@ -445,6 +459,7 @@ async function main() {
         customerId,
         itemId,
         unitPrice: new Prisma.Decimal(unitPrice),
+        effectiveFrom: toDbDate(addDays(businessToday(), -30)),
         source: CustomerPriceSource.SEED,
         updatedAt: daysFromNow(-30),
       },
@@ -478,7 +493,7 @@ async function main() {
           id: `ofc-opening-${scope}`,
           companyId,
           at: opened,
-          date: new Date(`${opened.toISOString().slice(0, 10)}T00:00:00.000Z`),
+          date: toDbDate(businessDateOf(opened)),
           kind: OfficeCashKind.OPENING,
           ref: 'OPENING',
           cashIn: new Prisma.Decimal(DEMO_OFFICE_CASH),

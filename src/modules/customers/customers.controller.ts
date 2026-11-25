@@ -1,9 +1,8 @@
-import { Controller, Get, Post, Put, Patch, Delete, Body, Param, Query, Res, UseGuards, HttpCode, HttpStatus } from '@nestjs/common';
+import { Controller, Get, Post, Put, Patch, Body, Param, Query, Res, UseGuards, HttpCode, HttpStatus } from '@nestjs/common';
 import { FastifyReply } from 'fastify';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { CustomersService } from './customers.service';
 import { CreditStandingService } from './credit-standing.service';
-import { CustomerPricesService } from './customer-prices.service';
 import { CustomerImportService } from './customer-import.service';
 import { PaginationQueryDto } from '../../common/dto/pagination.dto';
 import {
@@ -15,10 +14,12 @@ import {
   UpdateCustomerChannelDto,
   AssignCustomerOwnerDto,
   CustomerLedgerQueryDto,
-  ListCustomerPricesQueryDto,
-  RemoveCustomerPriceDto,
-  SetCustomerPriceDto,
+
   PreviewCustomerImportDto,
+  UpdateCreditTermsDto,
+  UpdateShelfLifeDto,
+  CustomerStatusDto,
+  SisterCompanyDto,
 } from './dto/customer.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../../common/guards/permissions.guard';
@@ -41,11 +42,11 @@ export class CustomersController {
   constructor(
     private readonly customersService: CustomersService,
     private readonly creditStanding: CreditStandingService,
-    private readonly customerPrices: CustomerPricesService,
+
     private readonly customerImport: CustomerImportService,
   ) {}
 
-  // Search customer directory with real-time credit standing (paginated)
+  // Search customer directory with real-time credit standing (paginated). Deactivated customers only with includeInactive=true
   @Get()
   @RequirePermissions(PERMISSIONS.CUSTOMER_READ)
   async searchCustomers(@CompanyId() companyId: string, @Query() query: SearchCustomersQueryDto) {
@@ -86,12 +87,17 @@ export class CustomersController {
     sendCsv(reply, file.fileName, file.csv);
   }
 
-  // Every row checked; nothing is saved
+  // Every row checked; nothing is saved. A row changing credit terms is refused without customer:credit_terms_manage
   @Post('import/preview')
   @HttpCode(HttpStatus.OK)
   @RequirePermissions(PERMISSIONS.CUSTOMER_MANAGE)
-  async previewCustomerImport(@CompanyId() companyId: string, @Query() query: PaginationQueryDto, @Body() dto: PreviewCustomerImportDto) {
-    return this.customerImport.previewImport(companyId, dto.csv, query);
+  async previewCustomerImport(
+    @CurrentUser() user: RequestUser,
+    @CompanyId() companyId: string,
+    @Query() query: PaginationQueryDto,
+    @Body() dto: PreviewCustomerImportDto,
+  ) {
+    return this.customerImport.previewImport(user, companyId, dto.csv, query);
   }
 
   // Applies a file with no refused rows, all or nothing
@@ -102,17 +108,64 @@ export class CustomersController {
     return this.customerImport.importCsv(user, companyId, dto.csv);
   }
 
+  // One customer, deactivated or not (history)
   @Get(':id')
   @RequirePermissions(PERMISSIONS.CUSTOMER_READ)
   async getCustomer(@CompanyId() companyId: string, @Param('id', SafeIdPipe) id: string) {
     return this.customersService.getCustomer(companyId, id);
   }
 
-  // Edit customer master & credit terms
+  // Edit the customer master. Credit days, cycle and limit change only with customer:credit_terms_manage as well (D-C2)
   @Patch(':id')
   @RequirePermissions(PERMISSIONS.CUSTOMER_MANAGE)
   async updateCustomer(@CurrentUser() user: RequestUser, @CompanyId() companyId: string, @Param('id', SafeIdPipe) id: string, @Body() dto: UpdateCustomerDto) {
     return this.customersService.updateCustomer(user, companyId, id, dto);
+  }
+
+  // Credit days, credit cycle (null: back to Days) and credit limit, with a reason (audited). Open bills keep their due dates
+  @Put(':id/credit-terms')
+  @RequirePermissions(PERMISSIONS.CUSTOMER_CREDIT_TERMS_MANAGE)
+  async updateCreditTerms(
+    @CurrentUser() user: RequestUser,
+    @CompanyId() companyId: string,
+    @Param('id', SafeIdPipe) id: string,
+    @Body() dto: UpdateCreditTermsDto,
+  ) {
+    return this.customersService.updateCreditTerms(user, companyId, id, dto);
+  }
+
+  // The fewest days of shelf life a batch must have left for this customer (0: none), with a reason (audited). A7, D-B7
+  @Put(':id/shelf-life')
+  @RequirePermissions(PERMISSIONS.CUSTOMER_SHELF_LIFE_MANAGE)
+  async updateShelfLife(
+    @CurrentUser() user: RequestUser,
+    @CompanyId() companyId: string,
+    @Param('id', SafeIdPipe) id: string,
+    @Body() dto: UpdateShelfLifeDto,
+  ) {
+    return this.customersService.updateShelfLife(user, companyId, id, dto);
+  }
+
+  // The sister company this ledger stands for (one customer per sister company in a book), or null to take the mark off (P6 M3)
+  @Put(':id/sister-company')
+  @RequirePermissions(PERMISSIONS.SETTINGS_MANAGE)
+  async setSisterCompany(@CurrentUser() user: RequestUser, @CompanyId() companyId: string, @Param('id', SafeIdPipe) id: string, @Body() dto: SisterCompanyDto) {
+    return this.customersService.setSisterCompany(user, companyId, id, dto);
+  }
+
+  // M3: left out of lists, pickers and new orders, kept for history (audited, with a reason)
+  @Post(':id/deactivate')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(PERMISSIONS.CUSTOMER_MANAGE)
+  async deactivateCustomer(@CurrentUser() user: RequestUser, @CompanyId() companyId: string, @Param('id', SafeIdPipe) id: string, @Body() dto: CustomerStatusDto) {
+    return this.customersService.setActive(user, companyId, id, false, dto);
+  }
+
+  @Post(':id/reactivate')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(PERMISSIONS.CUSTOMER_MANAGE)
+  async reactivateCustomer(@CurrentUser() user: RequestUser, @CompanyId() companyId: string, @Param('id', SafeIdPipe) id: string, @Body() dto: CustomerStatusDto) {
+    return this.customersService.setActive(user, companyId, id, true, dto);
   }
 
   // Credit standing for an order about to be submitted (used by order-sales-service)
@@ -129,42 +182,6 @@ export class CustomersController {
     return this.customersService.getLedger(companyId, id, query);
   }
 
-  // The customer's own prices beside the level price (paginated)
-  @Get(':id/prices')
-  @RequirePermissions(PERMISSIONS.PRICING_VIEW)
-  async listPrices(
-    @CompanyId() companyId: string,
-    @Param('id', SafeIdPipe) id: string,
-    @Query() query: ListCustomerPricesQueryDto,
-  ) {
-    return this.customerPrices.list(companyId, id, query);
-  }
-
-  // Sets the customer's own price for an item, overriding the level (audited)
-  @Put(':id/prices/:itemId')
-  @RequirePermissions(PERMISSIONS.CUSTOMER_PRICING_MANAGE)
-  async setPrice(
-    @CurrentUser() user: RequestUser,
-    @CompanyId() companyId: string,
-    @Param('id', SafeIdPipe) id: string,
-    @Param('itemId', SafeIdPipe) itemId: string,
-    @Body() dto: SetCustomerPriceDto,
-  ) {
-    return this.customerPrices.set(user, companyId, id, itemId, dto);
-  }
-
-  // Removes the customer's own price, so the level applies again (audited)
-  @Delete(':id/prices/:itemId')
-  @RequirePermissions(PERMISSIONS.CUSTOMER_PRICING_MANAGE)
-  async removePrice(
-    @CurrentUser() user: RequestUser,
-    @CompanyId() companyId: string,
-    @Param('id', SafeIdPipe) id: string,
-    @Param('itemId', SafeIdPipe) itemId: string,
-    @Body() dto: RemoveCustomerPriceDto,
-  ) {
-    return this.customerPrices.remove(user, companyId, id, itemId, dto);
-  }
 
   @Put(':id/email')
   @RequirePermissions(PERMISSIONS.CUSTOMER_MANAGE)

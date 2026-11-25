@@ -18,10 +18,10 @@ import { ConflictException, ForbiddenException, Logger, ValidationPipe } from '@
 import { Reflector } from '@nestjs/core';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { dec, ZERO } from '../src/common/utils/money.util';
-import { addDays, businessDate, businessDayRange, financialYearLabel } from '../src/common/utils/date.util';
+import { addDays, BUSINESS_ZONE, businessDateOf, businessToday, fromDbDate, toDbDate, wallClock } from '../src/common/utils/date.util';
 import { maskBankName } from '../src/common/utils/mask.util';
 import { lineAmounts, orderTotals } from '../src/common/utils/gst-calc.util';
-import { nextCreditNoteNo } from '../src/common/utils/document-sequence.util';
+import { documentNumberYear, nextCreditNoteNo } from '../src/common/utils/document-sequence.util';
 import { PERMISSIONS } from '../src/common/constants/permissions.constant';
 import { PERMISSIONS_KEY } from '../src/common/decorators/permissions.decorator';
 import { RequestUser } from '../src/common/decorators/current-user.decorator';
@@ -71,7 +71,7 @@ const results: { name: string; ok: boolean; error?: string }[] = [];
 const person = (id: string, permissions: string[], roleCode = 'BILLING'): RequestUser => ({ id, code: id, name: id, email: `${id}@x`, roleId: 'R', roleCode, roleName: roleCode, permissions, sessionId: 's', companies: [] });
 const ANJALI = person('usr-anjali', [PERMISSIONS.CREDIT_NOTE_RAISE, PERMISSIONS.CREDIT_NOTE_VIEW, PERMISSIONS.CREDIT_NOTE_SET_OFF]);
 const ARUN = person('usr-arun', ['*'], 'ADMIN');
-const FY = financialYearLabel();
+const FY = documentNumberYear();
 const pipe = new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true });
 const validate = (dto: new () => object, value: unknown) => pipe.transform(value, { type: 'body', metatype: dto as any });
 
@@ -172,7 +172,7 @@ async function main() {
   const office = new OfficeCashService(prisma as any, book, settings, staff, outbox);
   const tallyReceipts = new TallyReceiptService(prisma as any, new ReceiptLedgerService(outbox), book);
   const standing = new CreditStandingService(prisma as any, outbox, settings);
-  const customers = new CustomersService(prisma as any, standing, orders);
+  const customers = new CustomersService(prisma as any, standing, orders, {} as any);
   const receivables = new ReceivablesService(prisma as any, new ReceiptLedgerService(outbox), standing, customers, orders, staff);
 
   let keys = 0;
@@ -208,7 +208,7 @@ async function main() {
     reversedReturns.length = 0;
     const customer = (id: string, name: string, over: Partial<Prisma.CustomerUncheckedCreateInput> = {}) =>
       prisma.customer.create({
-        data: { id, companyId: 'CTL', code: id, name, customerType: 'HORECA', channel: 'INSTITUTIONAL', gstin: '32AAJFO9812K1ZZ', address: 'A', area: 'B', pincode: '695001', distanceKm: 1, phone: '1', stateCode: '32', creditLimit: 500000, currentOutstanding: 0, creditDays: 15, defaultPriceLevel: 'INSTITUTIONAL', ...over },
+        data: { id, companyId: 'CTL', code: id, name, customerType: 'HORECA', channel: 'INSTITUTIONAL', gstin: '32AAJFO9812K1ZZ', address: 'A', area: 'B', pincode: '695001', distanceKm: 1, phone: '1', stateCode: '32', creditLimit: 500000, currentOutstanding: 0, creditDays: 15, ...over },
       });
     await customer('cust-005', 'Malabar Caterers');
     await customer('cust-006', 'Walk-in', { gstin: null, customerType: 'WALKIN', creditLimit: 0 });
@@ -263,7 +263,7 @@ async function main() {
   /** A sale wholly on account: a bill-wise entry, as choice.order.charged_to_account makes. */
   const creditSale = async (customerId: string, items: Parameters<typeof sale>[1], opts: Parameters<typeof sale>[2] = {}) => {
     const invoice = sale(customerId, items, opts);
-    await prisma.customerBill.create({ data: { companyId: invoice.companyId, customerId, ref: invoice.invoiceNo, billDate: new Date(), dueDate: new Date(Date.now() + 86400000), amount: invoice.grandTotal, pending: invoice.grandTotal, orderId: invoice.orderId } });
+    await prisma.customerBill.create({ data: { companyId: invoice.companyId, customerId, ref: invoice.invoiceNo, billDate: toDbDate(businessToday()), billedAt: new Date(), dueDate: toDbDate(addDays(businessToday(), 1)), amount: invoice.grandTotal, pending: invoice.grandTotal, orderId: invoice.orderId } });
     await prisma.customer.update({ where: { id: customerId }, data: { currentOutstanding: { increment: invoice.grandTotal } } });
     return invoice;
   };
@@ -358,6 +358,24 @@ async function main() {
     assert.strictEqual((await events('choice.customer.credit_note_issued')).length, issuedBefore);
     // Billing still raises and, under the limit, issues alone; approval stays the supervisor's and never one's own (Limit check)
     assert.strictEqual((await goods(o, [1])).status, 'ISSUED');
+  });
+  await check('Goods: a 4-decimal rate is kept; part returns add up to the invoice line to the paisa, the last takes the rest; on account it is typed', async () => {
+    const o = await creditSale('cust-005', [{ qty: 10, rate: 10.5263 }]);
+    assert.strictEqual(o.lines[0].taxableAmount.toFixed(2), '105.26');
+    const parts = [await goods(o, [3]), await goods(o, [3]), await goods(o, [4])];
+    assert.deepStrictEqual(parts.map((p) => p.lines[0].taxableAmount), [31.58, 31.58, 42.1], '4 x 10.5263 alone is 42.11');
+    assert.strictEqual(parts[0].lines[0].rate, 10.5263);
+    const whole = await creditSale('cust-005', [{ qty: 10, rate: 10.5263 }]);
+    assert.deepStrictEqual([(await goods(whole, [10])).lines[0].taxableAmount, Number((await billOf(whole)).pending)], [105.26, 0]);
+    // A price correction between two returns is no goods: the rest is the goods' rest
+    const mixed = await creditSale('cust-005', [{ qty: 10, rate: 10.5263 }]);
+    await goods(mixed, [3]);
+    await value(mixed, 1);
+    assert.strictEqual((await goods(mixed, [7])).lines[0].taxableAmount, 73.68);
+    const typed: any = await notes.raise(ANJALI, 'CTL', { kind: 'ON_ACCOUNT', customerId: 'cust-005', reason: 'SCHEME', sourceRequestId: key(), lines: [{ itemId: 'item-milk', qty: 1000, rate: 1.0526 }] } as any);
+    assert.deepStrictEqual([typed.lines[0].rate, typed.lines[0].taxableAmount], [1.0526, 1052.6]);
+    await validate(RaiseCreditNoteDto, { kind: 'ON_ACCOUNT', customerId: 'c', reason: 'SCHEME', sourceRequestId: 'k-decimals', lines: [{ itemId: 'i', qty: 1, rate: 1.0526 }] });
+    await assert.rejects(validate(RaiseCreditNoteDto, { kind: 'ON_ACCOUNT', customerId: 'c', reason: 'SCHEME', sourceRequestId: 'k-decimals', lines: [{ itemId: 'i', qty: 1, rate: 1.05263 }] }));
   });
   await check('Goods: gives back only the share of an after-tax discount, so a full return nets to the invoice', async () => {
     const o = await creditSale('cust-005', [{ qty: 10, rate: 259.2 }], { discount: 50 });
@@ -498,7 +516,7 @@ async function main() {
     assert.deepStrictEqual([m.allocations[0].amount, m.onAccount], [100, 444]);
   });
   await check('Tally-era bill with no order line: an on-account note, and it can be set against that bill', async () => {
-    await prisma.customerBill.create({ data: { companyId: 'CTL', customerId: 'cust-005', ref: 'CW-OLD/25-26', opening: true, billDate: new Date('2026-01-01T00:00:00Z'), dueDate: new Date('2026-01-31T00:00:00Z'), amount: 2000, pending: 2000 } });
+    await prisma.customerBill.create({ data: { companyId: 'CTL', customerId: 'cust-005', ref: 'CW-OLD/25-26', opening: true, billDate: toDbDate('2026-01-01'), dueDate: toDbDate('2026-01-31'), amount: 2000, pending: 2000 } });
     await prisma.customer.update({ where: { id: 'cust-005' }, data: { currentOutstanding: { increment: 2000 } } });
     const n = await onAccount(1000);
     const set = await notes.setOff(ANJALI, 'CTL', n.id, { sourceRequestId: key() });
@@ -763,7 +781,7 @@ async function main() {
     const left = await prisma.creditNote.aggregate({ where: { customerId: 'cust-005', status: 'ISSUED' }, _sum: { onAccount: true } });
     assert.ok(c.currentOutstanding.equals(dec(open._sum.pending).minus(dec(left._sum.onAccount))), 'outstanding = open bills - credit on account');
     // loadOpenBills is raw SQL with the literal pending > 0 (the partial index's predicate): the same bills Prisma finds, as Decimals
-    const raw = (await standing.loadOpenBills(['cust-005'])).get('cust-005') ?? [];
+    const raw = (await standing.loadOpenBills(['cust-005'])).get('cust-005')?.bills ?? [];
     const viaPrisma = await prisma.customerBill.findMany({ where: { customerId: 'cust-005', pending: { gt: 0 } }, select: { id: true, pending: true } });
     assert.deepStrictEqual(raw.map((b) => b.id).sort(), viaPrisma.map((b) => b.id).sort());
     assert.ok(raw.every((b) => b.pending instanceof Prisma.Decimal && b.pending.gt(0) && b.dueDate instanceof Date), 'Decimal pending above zero, a Date due date');
@@ -935,7 +953,7 @@ async function main() {
     const opened = await page({ flag: 'OPEN' });
     assert.deepStrictEqual(idsOf(opened), [open.id]);
     assert.deepStrictEqual([opened.items[0].goodsStage, opened.items[0].flagAckAt, opened.pagination.totalItems], ['NOT_RECEIVED', null, 1]);
-    assert.deepStrictEqual(opened.summary, { count: 1, total: open.total });
+    assert.deepStrictEqual(opened.summary, { count: 1, total: open.total, capped: false });
     // Left out, each for its reason: still with the godown, all back, acknowledged, reversed, no goods
     const stages = new Map((await page({})).items.map((n: any) => [n.id, n.goodsStage]));
     assert.deepStrictEqual([withGodown, back, acked, undone, plain].map((n) => stages.get(n.id)), ['WITH_GODOWN', 'BACK', 'NOT_RECEIVED', 'REVERSED', 'NONE']);
@@ -961,11 +979,14 @@ async function main() {
     assert.strictEqual(waiting.status, 'AWAITING_APPROVAL');
     const all: any = await notes.list('CTL', { page: 1, limit: 2, skip: 0 } as any);
     assert.strictEqual(all.items.length, 2, 'the page is 2 notes');
-    assert.deepStrictEqual(all.summary, { count: 4, total: sumOf([a, b, c, waiting]) }, 'the summary is every match, not the page');
-    assert.deepStrictEqual((await notes.list('CTL', { page: 1, limit: 25, skip: 0, status: ['ISSUED'] } as any)).summary, { count: 3, total: sumOf([a, b, c]) });
-    assert.deepStrictEqual((await notes.list('CTL', { page: 1, limit: 25, skip: 0, customerId: 'cust-008' } as any)).summary, { count: 1, total: c.total });
-    assert.deepStrictEqual((await notes.list('CTL', { page: 1, limit: 25, skip: 0, status: ['REJECTED'] } as any)).summary, { count: 0, total: 0 });
-    assert.deepStrictEqual((await notes.list('FS', { page: 1, limit: 25, skip: 0 } as any)).summary, { count: 0, total: 0 });
+    assert.deepStrictEqual(all.summary, { count: 4, total: sumOf([a, b, c, waiting]), capped: false }, 'the summary is every match, not the page');
+    const summaryOf = async (company: string, extra: object) => (await notes.list(company, { page: 1, limit: 25, skip: 0, ...extra } as any)).summary;
+    assert.deepStrictEqual(await summaryOf('CTL', { status: ['ISSUED'] }), { count: 3, total: sumOf([a, b, c]), capped: false });
+    assert.deepStrictEqual(await summaryOf('CTL', { status: ['ISSUED', 'AWAITING_APPROVAL'], limit: 1 }), { count: 4, total: sumOf([a, b, c, waiting]), capped: false }, 'a status at a time, summed');
+    assert.deepStrictEqual(await summaryOf('CTL', { customerId: 'cust-008' }), { count: 1, total: c.total, capped: false });
+    assert.deepStrictEqual(await summaryOf('CTL', { status: ['REJECTED'] }), { count: 0, total: 0, capped: false });
+    assert.deepStrictEqual(await summaryOf('FS', {}), { count: 0, total: 0, capped: false });
+    assert.strictEqual(await summaryOf('CTL', { limit: 2, page: 2, skip: 2 }), null, 'a later page has none');
     const next: any = await notes.list('CTL', { page: 1, limit: 2, skip: 0, cursor: all.nextCursor } as any);
     assert.deepStrictEqual([next.items.length, next.summary], [2, null]);
   });
@@ -993,8 +1014,8 @@ async function main() {
   });
 
   await check('Ledger newest first (B7): entriesOrder=desc pages the same rows backwards, each row with the balance after it', async () => {
-    const threeDaysAgo = addDays(new Date(), -3);
-    await prisma.customerBill.create({ data: { companyId: 'CTL', customerId: 'cust-005', ref: 'OB-1', opening: true, billDate: threeDaysAgo, dueDate: threeDaysAgo, amount: 700, pending: 700 } });
+    const threeDaysAgo = addDays(businessToday(), -3);
+    await prisma.customerBill.create({ data: { companyId: 'CTL', customerId: 'cust-005', ref: 'OB-1', opening: true, billDate: toDbDate(threeDaysAgo), dueDate: toDbDate(threeDaysAgo), amount: 700, pending: 700 } });
     const o1 = await creditSale('cust-005', [{ qty: 5, rate: 100 }]);
     await cashSale('cust-005', [{ qty: 1, rate: 100 }]);
     await goods(o1, [2]);
@@ -1020,12 +1041,12 @@ async function main() {
     assert.deepStrictEqual(walked, rows(newest));
     assert.strictEqual(page.openingBalance, 0, 'the last page starts from nothing');
     // A window: from today leaves out the opening bill; its 700 is the balance before the oldest row, in either order
-    const today = businessDate();
+    const today = businessToday();
     const ascToday = await q({ from: today });
     const descToday = await q({ from: today, entriesOrder: 'desc' });
     assert.deepStrictEqual([ascToday.openingBalance, descToday.openingBalance], [700, 700]);
     assert.deepStrictEqual(rows(descToday), [...rows(ascToday)].reverse());
-    const upToYesterday = await q({ to: businessDate(addDays(new Date(), -1)), entriesOrder: 'desc' });
+    const upToYesterday = await q({ to: addDays(businessToday(), -1), entriesOrder: 'desc' });
     assert.deepStrictEqual(upToYesterday.entries.map((e: any) => [e.kind, e.balance]), [['OPENING_BILL', 700]]);
     assert.strictEqual(upToYesterday.openingBalance, 0);
     // A cursor works only in the order it was made in
@@ -1036,14 +1057,14 @@ async function main() {
   });
 
   await check('Customers overview (B6): age bucket and overdue filtered in the database with the paging; a summary for the filters in force', async () => {
-    const now = new Date();
-    const due = (daysAgo: number, hours = 0) => new Date(businessDayRange(businessDate(addDays(now, -daysAgo))).start.getTime() + hours * 3600000);
+    // 0.1.0: "dueDate" is a DATE, written as the business date's UTC midnight
+    const due = (daysAgo: number) => toDbDate(addDays(businessToday(), -daysAgo));
     const bill = (customerId: string, ref: string, dueDate: Date, pending: number, companyId = 'CTL') =>
-      prisma.customerBill.create({ data: { companyId, customerId, ref, opening: true, billDate: addDays(dueDate, -15), dueDate, amount: Math.max(pending, 100), pending } });
+      prisma.customerBill.create({ data: { companyId, customerId, ref, opening: true, billDate: toDbDate(addDays(fromDbDate(dueDate), -15)), dueDate, amount: Math.max(pending, 100), pending } });
     await bill('cust-005', 'OB-OLD', due(40), 1000);
     await bill('cust-005', 'OB-NEXT', due(-1), 500);
     await bill('cust-008', 'OB-RECENT', due(3), 200);
-    await bill('cust-008', 'OB-MIDDAY', due(8, 10), 150);
+    await bill('cust-008', 'OB-WEEK', due(8), 150);
     await bill('cust-006', 'OB-PAID', due(10), 0);
     await bill('cust-fs', 'OB-FS', due(40), 900, 'FS');
     for (const [id, owed] of [['cust-005', 1500], ['cust-008', 350], ['cust-fs', 900]] as const) await prisma.customer.update({ where: { id }, data: { currentOutstanding: owed } });
@@ -1051,7 +1072,8 @@ async function main() {
     const ids = (r: any) => r.items.map((i: any) => i.customerId);
 
     const everyone = await overview({});
-    assert.deepStrictEqual(ids(everyone), ['cust-005', 'cust-008', 'cust-006', 'cust-sister-fs']);
+    // Those who owe the same are in the order of their ids, in the sort's direction
+    assert.deepStrictEqual(ids(everyone), ['cust-005', 'cust-008', 'cust-sister-fs', 'cust-006']);
     // The server's bucket filter keeps exactly the customers whose own row shows money in that bucket
     for (const { key } of AGE_BUCKETS) {
       const expected = everyone.items.filter((r: any) => r.buckets.find((b: any) => b.key === key).amount > 0).map((r: any) => r.customerId);
@@ -1063,7 +1085,7 @@ async function main() {
     assert.deepStrictEqual(ids(await overview({ bucket: ['D0_7', 'D8_15'] })), ['cust-008']);
     assert.deepStrictEqual(ids(await overview({ overdue: true })), everyone.items.filter((r: any) => r.overdueAmount > 0).map((r: any) => r.customerId));
     assert.deepStrictEqual(ids(await overview({ overdue: true })), ['cust-005', 'cust-008']);
-    assert.deepStrictEqual(ids(await overview({ overdue: false })), ['cust-006', 'cust-sister-fs']);
+    assert.deepStrictEqual(ids(await overview({ overdue: false })), ['cust-sister-fs', 'cust-006']);
     assert.deepStrictEqual(ids(await overview({ overdue: true, search: 'malabar' })), ['cust-005']);
     assert.deepStrictEqual(ids(await overview({ overdue: true, bucket: ['CURRENT'] })), ['cust-005']);
     assert.deepStrictEqual(ids(await overview({ search: '%' })), [], 'a wildcard is searched for as text');
@@ -1099,8 +1121,160 @@ async function main() {
     await assert.rejects(validate(ReceivablesOverviewQueryDto, { overdue: 'yes' }));
   });
 
+  // ---------------------------------------------------------------- Release 0.1.0, S2 and M3 (S2-BUILD-CONTRACT.md section 2)
+  await check('0.1.0: due dates are DATEs; due today is not overdue, yesterday is, in the views and the code alike', async () => {
+    const today = businessToday();
+    const bill = (customerId: string, ref: string, due: string, pending: number) =>
+      prisma.customerBill.create({ data: { companyId: 'CTL', customerId, ref, opening: true, billDate: toDbDate(addDays(due, -15)), dueDate: toDbDate(due), amount: pending, pending } });
+    await bill('cust-005', 'DUE-TODAY', today, 100);
+    await bill('cust-005', 'DUE-YESTERDAY', addDays(today, -1), 200);
+    await bill('cust-005', 'DUE-TOMORROW', addDays(today, 1), 400);
+    await prisma.customer.update({ where: { id: 'cust-005' }, data: { currentOutstanding: 700 } });
+    // A bill from order-sales' event keeps the date it carries, whatever this process's time zone
+    await receivables.handleChargedToAccount({ orderId: 'ord-due', companyId: 'CTL', customerId: 'cust-008', invoiceNo: `CW-09999/${FY}`, amount: 300, billedAt: new Date().toISOString(), dueDate: addDays(today, 30) });
+    const stored = await prisma.$queryRaw<{ ref: string; due: string; type: string }[]>`SELECT ref, "dueDate"::text AS due, pg_typeof("dueDate")::text AS type FROM customer_bills ORDER BY ref`;
+    assert.deepStrictEqual(stored.map((b) => [b.ref, b.due, b.type]), [
+      [`CW-09999/${FY}`, addDays(today, 30), 'date'],
+      ['DUE-TODAY', today, 'date'],
+      ['DUE-TOMORROW', addDays(today, 1), 'date'],
+      ['DUE-YESTERDAY', addDays(today, -1), 'date'],
+    ]);
+    const [snap] = await prisma.$queryRaw<any[]>`SELECT overdue_amount::float8 AS overdue, oldest_overdue_due_date::text AS oldest, pg_typeof(oldest_overdue_due_date)::text AS type, oldest_overdue_ref, credit_cycle, active FROM v_customer_credit_snapshot WHERE customer_id = 'cust-005'`;
+    assert.deepStrictEqual([snap.overdue, snap.oldest, snap.type, snap.oldest_overdue_ref, snap.credit_cycle, snap.active], [200, addDays(today, -1), 'date', 'DUE-YESTERDAY', null, true]);
+    const days = await prisma.$queryRaw<{ bill_id: string; overdue_days: number }[]>`SELECT b.ref AS bill_id, v.overdue_days FROM v_analytics_open_bills v JOIN customer_bills b ON b.id = v.bill_id WHERE v.customer_id = 'cust-005' ORDER BY b.ref`;
+    assert.deepStrictEqual(days.map((d) => [d.bill_id, Number(d.overdue_days)]), [['DUE-TODAY', 0], ['DUE-TOMORROW', 0], ['DUE-YESTERDAY', 1]]);
+    const [aged] = await prisma.$queryRaw<any[]>`SELECT not_due::float8 AS not_due, d0_7::float8 AS d0_7, overdue::float8 AS overdue, oldest_days, credit_cycle FROM v_analytics_customers WHERE customer_id = 'cust-005'`;
+    assert.deepStrictEqual([aged.not_due, aged.d0_7, aged.overdue, aged.oldest_days, aged.credit_cycle], [500, 200, 200, 1, null]);
+    // The code reads the same DATE the same way: the ledger's overdue filter, ageing and the credit check
+    const ledger = (overdue?: boolean): Promise<any> => customers.getLedger('CTL', 'cust-005', { page: 1, limit: 25, skip: 0, overdue } as any);
+    assert.deepStrictEqual((await ledger(true)).items.map((b: any) => [b.ref, b.dueDate, b.daysOverdue, b.bucket]), [['DUE-YESTERDAY', addDays(today, -1), 1, 'D0_7']]);
+    assert.deepStrictEqual((await ledger(false)).items.map((b: any) => [b.ref, b.dueDate, b.daysOverdue]), [['DUE-TODAY', today, 0], ['DUE-TOMORROW', addDays(today, 1), 0]]);
+    const credit: any = await standing.checkCredit('CTL', 'cust-005', 0);
+    assert.deepStrictEqual([credit.standing.overdueAmount, credit.standing.oldestOverdueDays, credit.customer.creditCycle, credit.customer.active], [200, 1, null, true]);
+    const overview = (extra: object): Promise<any> => receivables.getOverview('CTL', { page: 1, limit: 25, skip: 0, ...extra } as any);
+    const row = (await overview({ overdue: true })).items.find((r: any) => r.customerId === 'cust-005');
+    assert.deepStrictEqual(row.buckets.map((b: any) => [b.key, b.amount]), [['CURRENT', 500], ['D0_7', 200], ['D8_15', 0], ['D16_30', 0], ['D30_PLUS', 0]]);
+    assert.deepStrictEqual((await overview({ bucket: ['D0_7'] })).items.map((r: any) => r.customerId), ['cust-005']);
+  });
+
+  await check('P9: a bill stores its business date and the moment beside it, a cheque date is a date, every instant is timestamptz, and the views take the zone from business_time_zone()', async () => {
+    // The event's invoice date is kept; without one, the bill takes billedAt's business date in the business zone (IST midnight)
+    await receivables.handleChargedToAccount({ orderId: 'ord-p9-a', companyId: 'CTL', customerId: 'cust-008', invoiceNo: 'CW-09991/26-27', amount: 100, billedAt: '2026-11-21T19:00:00.000Z', invoiceDate: '2026-11-22', dueDate: '2026-12-22' });
+    await receivables.handleChargedToAccount({ orderId: 'ord-p9-b', companyId: 'CTL', customerId: 'cust-008', invoiceNo: 'CW-09992/26-27', amount: 100, billedAt: '2026-11-21T18:29:59.999Z', dueDate: '2026-12-21' });
+    const bills = await prisma.$queryRaw<any[]>`
+      SELECT id, ref, "billDate"::text AS bill_date, pg_typeof("billDate")::text AS bill_type, "billedAt", pg_typeof("billedAt")::text AS at_type
+        FROM customer_bills WHERE ref IN ('CW-09991/26-27', 'CW-09992/26-27') ORDER BY ref`;
+    assert.deepStrictEqual(bills.map((b) => [b.ref, b.bill_date, b.bill_type, b.billedAt.toISOString(), b.at_type]), [
+      ['CW-09991/26-27', '2026-11-22', 'date', '2026-11-21T19:00:00.000Z', 'timestamp with time zone'],
+      ['CW-09992/26-27', '2026-11-21', 'date', '2026-11-21T18:29:59.999Z', 'timestamp with time zone'],
+    ]);
+    const [viewed] = await prisma.$queryRaw<any[]>`SELECT bill_date::text AS bill_date, pg_typeof(bill_date)::text AS type FROM v_customer_bills WHERE bill_ref = 'CW-09991/26-27'`;
+    assert.deepStrictEqual([viewed.bill_date, viewed.type], ['2026-11-22', 'date']);
+    const [open] = await prisma.$queryRaw<any[]>`SELECT bill_date::text AS bill_date, pg_typeof(bill_date)::text AS type FROM v_customer_open_bills WHERE bill_ref = 'CW-09991/26-27'`;
+    assert.deepStrictEqual([open.bill_date, open.type], ['2026-11-22', 'date']);
+    // The ledger moves keep an instant: a sale's bill when it was raised, an opening bill the start of its day in the business zone
+    await prisma.customerBill.create({ data: { companyId: 'CTL', customerId: 'cust-008', ref: 'OB-P9', opening: true, billDate: toDbDate('2026-11-01'), dueDate: toDbDate('2026-11-30'), amount: 50, pending: 50 } });
+    const moves = await prisma.$queryRaw<any[]>`SELECT ref, at, pg_typeof(at)::text AS type FROM v_customer_ledger_moves WHERE ref IN ('CW-09991/26-27', 'OB-P9') ORDER BY ref`;
+    assert.deepStrictEqual(moves.map((m) => [m.ref, m.at.toISOString(), m.type]), [
+      ['CW-09991/26-27', '2026-11-21T19:00:00.000Z', 'timestamp with time zone'],
+      ['OB-P9', '2026-10-31T18:30:00.000Z', 'timestamp with time zone'],
+    ]);
+    // A cheque collected against the bill keeps the date written on it, as a date, in the API answer and the Tally view
+    const paid: any = await receivables.recordCollection(ARUN, 'CTL', {
+      customerId: 'cust-008',
+      allocation: 'SELECTED',
+      billIds: [bills[0].id],
+      components: [{ mode: 'CHEQUE', amount: 100, reference: '004512', bankName: 'Demo Bank', chequeDate: '2026-11-25' }],
+    } as any);
+    assert.strictEqual(paid.receipt.components[0].chequeDate, '2026-11-25');
+    const [tender] = await prisma.$queryRaw<any[]>`SELECT cheque_date::text AS cheque_date, pg_typeof(cheque_date)::text AS type FROM v_tally_receipt_tenders WHERE doc_id = ${paid.receipt.id}`;
+    assert.deepStrictEqual([tender.cheque_date, tender.type], ['2026-11-25', 'date']);
+    // The zone the views use is the deployment's, written by scripts/set-business-zone.js, and "today" there is the module's
+    const [zone] = await prisma.$queryRaw<{ zone: string; today: string }[]>`SELECT business_time_zone() AS zone, (now() AT TIME ZONE business_time_zone())::date::text AS today`;
+    assert.deepStrictEqual([zone.zone, zone.today], [BUSINESS_ZONE, businessToday()]);
+    // No column, in a table or a view, is left as timestamp without time zone
+    const plain = await prisma.$queryRaw<{ col: string }[]>`
+      SELECT table_name || '.' || column_name AS col FROM information_schema.columns
+       WHERE table_schema = current_schema() AND data_type = 'timestamp without time zone' ORDER BY 1`;
+    assert.deepStrictEqual(plain.map((c) => c.col), []);
+  });
+
+  await check('0.1.0: a terms change reaches the contract views and the Tally key; deactivation leaves lists; the owner view names its login', async () => {
+    const today = businessToday();
+    await prisma.customerBill.create({ data: { companyId: 'CTL', customerId: 'cust-005', ref: 'OPEN-1', opening: true, billDate: toDbDate(today), dueDate: toDbDate(addDays(today, 15)), amount: 100, pending: 100 } });
+    await prisma.customer.update({ where: { id: 'cust-005' }, data: { currentOutstanding: 100 } });
+    const key = async () => (await prisma.$queryRaw<{ key: string; credit_cycle: unknown }[]>`SELECT key, credit_cycle FROM v_tally_customers WHERE customer_id = 'cust-005'`)[0];
+    const before = await key();
+    assert.deepStrictEqual(before, { key: '|15|', credit_cycle: null });
+    await customers.updateCreditTerms(ARUN, 'CTL', 'cust-005', { creditCycle: { kind: 'MONTHLY', payDay: 5 }, reason: 'Pays on the 5th' } as any);
+    const after = await key();
+    assert.deepStrictEqual(after, { key: '|15|{"kind": "MONTHLY", "payDay": 5}', credit_cycle: { kind: 'MONTHLY', payDay: 5 } }, 'a new key queues the ledger ALTER');
+    const [snap] = await prisma.$queryRaw<any[]>`SELECT credit_cycle, credit_days FROM v_customer_credit_snapshot WHERE customer_id = 'cust-005'`;
+    assert.deepStrictEqual([snap.credit_cycle, snap.credit_days], [{ kind: 'MONTHLY', payDay: 5 }, 15]);
+    const [analytics] = await prisma.$queryRaw<any[]>`SELECT credit_cycle FROM v_analytics_customers WHERE customer_id = 'cust-005'`;
+    assert.deepStrictEqual(analytics.credit_cycle, { kind: 'MONTHLY', payDay: 5 });
+    const [kept] = await prisma.$queryRaw<{ due: string }[]>`SELECT "dueDate"::text AS due FROM customer_bills WHERE ref = 'OPEN-1'`;
+    assert.strictEqual(kept.due, addDays(today, 15), 'the open bill keeps its due date');
+    const [audit] = await prisma.customerAuditLog.findMany({ where: { customerId: 'cust-005', action: 'CUSTOMER_CREDIT_TERMS_CHANGED' } });
+    assert.deepStrictEqual([audit.reason, audit.detail], ['Pays on the 5th', 'Malabar Caterers (cust-005): Credit cycle Days → Monthly, due 5th (1 open bill keeps its due date): Pays on the 5th']);
+    // Back to Days: a database NULL, so the key ends empty again
+    await customers.updateCreditTerms(ARUN, 'CTL', 'cust-005', { creditCycle: null, creditDays: 21, reason: 'Back to days' } as any);
+    assert.deepStrictEqual(await key(), { key: '|21|', credit_cycle: null });
+    // M3: deactivated, out of the customer list and the snapshot's active; back with includeInactive
+    await customers.setActive(ARUN, 'CTL', 'cust-005', false, { reason: 'Closed' });
+    await customers.setActive(ARUN, 'CTL', 'cust-006', false, { reason: 'Walk-in counter retired' });
+    const [inactive] = await prisma.$queryRaw<any[]>`SELECT active FROM v_customer_credit_snapshot WHERE customer_id = 'cust-005'`;
+    assert.strictEqual(inactive.active, false);
+    const list = async (extra: object) => ((await customers.searchCustomers('CTL', { page: 1, limit: 25, skip: 0, ...extra } as any)) as any).items.map((c: any) => c.id);
+    assert.ok(!(await list({})).includes('cust-005') && !(await list({})).includes('cust-006'));
+    assert.ok((await list({ includeInactive: true })).includes('cust-005'));
+    // The receivables overview never hides a debt: cust-005 owes ₹100.00 on an open bill and stays, marked inactive; cust-006
+    // owes nothing and is left out unless includeInactive
+    const overview = (extra: object): Promise<any> => receivables.getOverview('CTL', { page: 1, limit: 25, skip: 0, ...extra } as any);
+    const shown = await overview({});
+    assert.deepStrictEqual(shown.items.filter((r: any) => !r.active).map((r: any) => [r.customerId, r.currentOutstanding, r.openBills, r.customer.active]), [['cust-005', 100, 1, false]]);
+    assert.ok(!shown.items.some((r: any) => r.customerId === 'cust-006'), 'an inactive customer owing nothing is left out');
+    assert.ok(shown.filtered.totalOutstanding >= 100 && shown.filtered.buckets[0].amount >= 100, 'its debt is in the filtered summary');
+    assert.deepStrictEqual((await overview({ includeInactive: true })).items.filter((r: any) => !r.active).map((r: any) => r.customerId).sort(), ['cust-005', 'cust-006']);
+    assert.strictEqual(((await customers.getCustomer('CTL', 'cust-005')) as any).active, false, 'one customer still reads by id');
+    // The owner's login on the analytics owner view
+    await prisma.collectionOwner.deleteMany({ where: { id: { in: ['own-db-1', 'own-db-2'] } } });
+    await prisma.collectionOwner.create({ data: { id: 'own-db-1', companyId: 'CTL', name: 'Divya', nameKey: 'divya', tallyGroup: 'DB-DIVYA', staffUserId: 'usr-divya' } });
+    await prisma.collectionOwner.create({ data: { id: 'own-db-2', companyId: 'CTL', name: 'Lekha', nameKey: 'lekha', tallyGroup: 'DB-LEKHA' } });
+    const owners = await prisma.$queryRaw<{ owner_id: string; staff_user_id: string | null }[]>`SELECT owner_id, staff_user_id FROM v_analytics_collection_owners WHERE owner_id IN ('own-db-1', 'own-db-2') ORDER BY owner_id`;
+    assert.deepStrictEqual(owners, [{ owner_id: 'own-db-1', staff_user_id: 'usr-divya' }, { owner_id: 'own-db-2', staff_user_id: null }]);
+    await prisma.collectionOwner.deleteMany({ where: { id: { in: ['own-db-1', 'own-db-2'] } } });
+    // The new columns come last, and the reader may read every one of these views
+    const last = async (view: string, n: number) =>
+      (await prisma.$queryRaw<{ column_name: string }[]>`SELECT column_name FROM information_schema.columns WHERE table_name = ${view} ORDER BY ordinal_position`).slice(-n).map((c) => c.column_name);
+    assert.deepStrictEqual(await last('v_customer_credit_snapshot', 5), ['credit_cycle', 'active', 'min_shelf_life_days', 'price_level_id', 'price_level_code']);
+    assert.deepStrictEqual(await last('v_analytics_customers', 2), ['credit_cycle', 'channel_key']);
+    assert.deepStrictEqual(await last('v_analytics_collection_owners', 1), ['staff_user_id']);
+    assert.deepStrictEqual(await last('v_tally_customers', 2), ['credit_cycle', 'price_level_code']);
+    const grants = await prisma.$queryRaw<{ table_name: string }[]>`SELECT DISTINCT table_name FROM information_schema.role_table_grants WHERE grantee = 'choice_customer_reader' AND privilege_type = 'SELECT' AND table_name IN ('v_customer_credit_snapshot', 'v_analytics_customers', 'v_analytics_collection_owners', 'v_tally_customers', 'v_customer_open_bills') ORDER BY table_name`;
+    assert.deepStrictEqual(grants.map((g) => g.table_name), ['v_analytics_collection_owners', 'v_analytics_customers', 'v_customer_credit_snapshot', 'v_customer_open_bills', 'v_tally_customers']);
+  });
+
+  await check('0.1.0 A7: a minimum shelf life is saved under the row lock with its audit line, reaches the snapshot order-sales reads, and the database refuses one past 365', async () => {
+    const snapshot = async () => (await prisma.$queryRaw<{ days: number }[]>`SELECT min_shelf_life_days AS days FROM v_customer_credit_snapshot WHERE customer_id = 'cust-006'`)[0].days;
+    assert.strictEqual(await snapshot(), 0, 'no minimum by default');
+    const view: any = await customers.updateShelfLife(ARUN, 'CTL', 'cust-006', { minShelfLifeDays: 30, reason: 'Takes a month of shelf life' } as any);
+    assert.strictEqual(view.minShelfLifeDays, 30);
+    assert.strictEqual(await snapshot(), 30);
+    const lines = await prisma.customerAuditLog.findMany({ where: { customerId: 'cust-006', action: 'CUSTOMER_SHELF_LIFE_CHANGED' } });
+    assert.deepStrictEqual(lines.map((l) => [l.reason, l.actorId]), [['Takes a month of shelf life', ARUN.id]]);
+    assert.match(lines[0].detail, /: minimum shelf life none → 30 days: Takes a month of shelf life$/);
+    // The same value again writes nothing; the CHECK keeps the column in range whatever writes it
+    await customers.updateShelfLife(ARUN, 'CTL', 'cust-006', { minShelfLifeDays: 30, reason: 'Again' } as any);
+    assert.strictEqual(await prisma.customerAuditLog.count({ where: { customerId: 'cust-006', action: 'CUSTOMER_SHELF_LIFE_CHANGED' } }), 1);
+    await assert.rejects(prisma.$executeRaw`UPDATE customers SET "minShelfLifeDays" = 366 WHERE id = 'cust-006'`, /customers_min_shelf_life_days_range/);
+    await assert.rejects(prisma.$executeRaw`UPDATE customers SET "minShelfLifeDays" = -1 WHERE id = 'cust-006'`, /customers_min_shelf_life_days_range/);
+    await customers.updateShelfLife(ARUN, 'CTL', 'cust-006', { minShelfLifeDays: 0, reason: 'Back to none' } as any);
+    assert.strictEqual(await snapshot(), 0);
+  });
+
   // ---------------------------------------------------------------- Stage 3: bring-in from Tally (tally-bring-in-contract.md, demo a5)
-  const origin = (masterId: number, voucherNo: string | null = null, voucherDate = businessDate()) => ({ masterId, voucherNo, voucherDate });
+  const origin = (masterId: number, voucherNo: string | null = null, voucherDate = businessToday()) => ({ masterId, voucherNo, voucherDate });
   const tallyKey = (step: string) => `tally-bring-in:diff-${++keys}:${step}`;
   /** 409 BRING_IN_REFUSED with the rule's own code in details.reason, and the demo's words. */
   async function bringInRefusedAs(run: Promise<unknown>, reason: string, message?: RegExp) {
@@ -1121,26 +1295,28 @@ async function main() {
   const noteIn = (body: Record<string, unknown>) =>
     notes.bringInFromTally(ARUN, 'CTL', { dryRun: false, sourceRequestId: tallyKey('credit-note'), tallyOrigin: origin(5100, 'CN-300'), ...body } as any) as Promise<any>;
 
-  await check('Tally receipt: Agst Ref bills fall, the outstanding falls, the next RCT number, cash lands in office cash as FROM_TALLY', async () => {
+  await check("Tally receipt: Agst Ref bills fall, the outstanding falls, Tally's number kept, cash lands in office cash as FROM_TALLY", async () => {
     const a = await creditSale('cust-005', [{ qty: 10, rate: 100 }]);
     const b = await creditSale('cust-005', [{ qty: 4, rate: 100 }]);
     const before = await outstanding();
-    const yesterday = businessDate(new Date(Date.now() - 86400000));
+    const yesterday = addDays(businessToday(), -1);
     const k = tallyKey('receipt');
     const body = { dryRun: false, sourceRequestId: k, tallyOrigin: origin(4471, 'R-12', yesterday), customerId: 'cust-005', allocations: [{ billRef: a.invoiceNo, amount: 600 }, { billRef: b.invoiceNo, amount: 420 }], tenders: [{ mode: 'CASH', amount: 300 }, { mode: 'BANK', amount: 720 }] };
     const done: any = await tallyReceipts.bringIn(ARUN, 'CTL', body as any);
-    assert.strictEqual(done.docNo, `RCT-00001/${FY}`);
+    // S1-17: Tally's number, kept as issued (not on the RCT series), and the series untouched
+    assert.strictEqual(done.docNo, 'R-12');
+    assert.strictEqual(await prisma.documentSequence.count({ where: { key: { startsWith: 'RCT:' } } }), 0);
     assert.strictEqual(Number((await billOf(a)).pending), Number(a.grandTotal) - 600);
     assert.strictEqual(Number((await billOf(b)).pending), 0);
     assert.strictEqual(await outstanding(), before - 1020);
     const r = await prisma.receipt.findUniqueOrThrow({ where: { id: done.docId }, include: { components: true, allocations: true } });
     assert.deepStrictEqual([r.context, r.cashCustody, Number(r.cashAmount), Number(r.total), r.tallyMasterId, r.tallyVoucherNo, r.tallyBroughtInBy, r.sourceRequestId], ['COLLECTION', 'OFFICE', 300, 1020, 4471, 'R-12', ARUN.id, k]);
-    assert.strictEqual(r.createdAt.toISOString(), `${yesterday}T06:30:00.000Z`, 'an earlier voucher date is 12:00 IST that day');
+    assert.deepStrictEqual(wallClock(BUSINESS_ZONE, r.createdAt), { date: yesterday, minutes: 12 * 60 }, 'an earlier voucher date is 12:00 that day in the business zone');
     assert.deepStrictEqual(r.components.map((c) => [c.mode, Number(c.amount), c.reference]).sort(), [['BANK', 720, 'Tally 4471'], ['CASH', 300, null]]);
     const line = await prisma.officeCashEntry.findFirstOrThrow({ where: { kind: 'FROM_TALLY' } });
     assert.deepStrictEqual([line.ref, Number(line.cashIn), line.narration, line.voucherId], [done.docNo, 300, 'Receipt from Malabar Caterers entered in Tally', done.docId]);
     // As the demo's postOfficeCash: the book line is dated when it is posted, while the receipt keeps the voucher's date
-    assert.strictEqual(line.date.toISOString().slice(0, 10), businessDate(), 'the office cash line is dated today, not the voucher date');
+    assert.strictEqual(fromDbDate(line.date), businessToday(), 'the office cash line is dated today, not the voucher date');
     assert.strictEqual(await cash(), 10300);
     const minted = (await events('choice.customer.receipt_minted')).find((e) => e.receiptId === done.docId);
     assert.deepStrictEqual([minted.fromTally, minted.tallyMasterId], [true, 4471]);
@@ -1161,7 +1337,25 @@ async function main() {
     assert.deepStrictEqual([await prisma.receipt.count(), await prisma.officeCashEntry.count({ where: { kind: 'FROM_TALLY' } }), await cash(), Number((await billOf(a)).pending)], [0, 0, 10000, Number(a.grandTotal)]);
     assert.strictEqual(await prisma.documentSequence.count({ where: { key: { startsWith: 'RCT:' } } }), 0);
     await bringInRefusedAs(receiptIn({ dryRun: true, customerId: 'cust-005', allocations: [{ billRef: a.invoiceNo, amount: 5000 }], tenders: [{ mode: 'CASH', amount: 5000 }] }), 'OVERPAYMENT', /has only .* open in the app, and Tally received/);
-    assert.strictEqual((await receiptIn({ customerId: 'cust-005', allocations: [{ billRef: a.invoiceNo, amount: 500 }], tenders: [{ mode: 'CASH', amount: 500 }] })).docNo, `RCT-00001/${FY}`);
+    assert.strictEqual((await receiptIn({ customerId: 'cust-005', allocations: [{ billRef: a.invoiceNo, amount: 500 }], tenders: [{ mode: 'CASH', amount: 500 }] })).docNo, 'R-12');
+  });
+
+  await check("Tally receipt keeps Tally's number (S1-17): on the RCT series the series moves past it, a number already used is refused, never renumbered", async () => {
+    const a = await creditSale('cust-005', [{ qty: 10, rate: 100 }]);
+    const take = (voucherNo: string | null, amount: number) =>
+      tallyReceipts.bringIn(ARUN, 'CTL', { dryRun: false, sourceRequestId: tallyKey('receipt'), tallyOrigin: origin(4480 + amount, voucherNo), customerId: 'cust-005', allocations: [{ billRef: a.invoiceNo, amount }], tenders: [{ mode: 'CASH', amount }] } as any) as Promise<any>;
+    // Written as Tally may write it: held in the series' own spelling (Tally's text in tallyVoucherNo), the series moved past 7
+    const kept = await take(`rct-7/${FY}`, 10);
+    assert.strictEqual(kept.docNo, `RCT-00007/${FY}`);
+    assert.strictEqual((await prisma.receipt.findUniqueOrThrow({ where: { id: kept.docId } })).tallyVoucherNo, `rct-7/${FY}`);
+    const seq = await prisma.documentSequence.findUniqueOrThrow({ where: { key: `RCT:CTL:${FY}` } });
+    assert.deepStrictEqual([seq.lastValue, seq.highestIssued], [7, 7]);
+    // The same number spelt or padded otherwise is the same number: refused, nothing written
+    await bringInRefusedAs(take(`RCT-00007/${FY}`, 20), 'NUMBER_USED', new RegExp(`already has receipt RCT-00007/${FY}\\. Two documents cannot share a number`));
+    await bringInRefusedAs(take(`Rct-007/${FY}`, 25), 'NUMBER_USED', new RegExp(`already has receipt Rct-007/${FY} \\(as RCT-00007/${FY}\\)`));
+    assert.strictEqual(await prisma.receipt.count(), 1);
+    // No number in Tally: the series' next, after the kept one
+    assert.strictEqual((await take(null, 30)).docNo, `RCT-00008/${FY}`);
   });
 
   await check('Tally receipt refusals: bill not open for the customer, more than pending, tenders not the bills, unknown customer; nothing written', async () => {
@@ -1225,6 +1419,16 @@ async function main() {
     assert.ok(first.docId);
   });
 
+  await check("Tally credit note on Tally's own prefix: kept as issued, the CN series never moved; a number past 16 characters is refused (S1-17)", async () => {
+    const done = await noteIn({ customerId: 'cust-005', cnNo: 'TCN-900', invoiceNo: null, lines: [{ itemId: 'item-milk', value: 100 }], tallyTotal: 105 });
+    assert.strictEqual(done.docNo, 'TCN-900');
+    assert.strictEqual(await prisma.documentSequence.count({ where: { key: { startsWith: 'CN:' } } }), 0, 'before S1-17 TCN-900 moved the series to 900');
+    assert.strictEqual((await onAccount(100)).cnNo, `CTL/CN-1/${FY}`);
+    await bringInRefusedAs(noteIn({ customerId: 'cust-005', cnNo: `CTL/CN-12345/${FY}`, invoiceNo: null, lines: [{ itemId: 'item-milk', value: 100 }], tallyTotal: 105 }), 'DOC_NO_TOO_LONG', /longer than the 16 characters/);
+    // The series' own spelling of a used number is the same number
+    await bringInRefusedAs(noteIn({ customerId: 'cust-005', cnNo: `ctl/cn-01/${FY}`, invoiceNo: null, lines: [{ itemId: 'item-milk', value: 100 }], tallyTotal: 105 }), 'CREDIT_NOTE_NUMBER_USED');
+  });
+
   await check('Tally credit note on account: a value line and a goods line, credit left on account', async () => {
     const before = await outstanding();
     const done = await noteIn({ customerId: 'cust-005', cnNo: `CTL/CN-12/${FY}`, invoiceNo: null, lines: [{ itemId: 'item-milk', value: 100 }, { itemId: 'item-curd', qty: 2, rate: 50 }], tallyTotal: 210 });
@@ -1233,23 +1437,25 @@ async function main() {
     assert.strictEqual(await outstanding(), before - 210);
   });
 
-  await check("Tally office cash: MD, petty (PAID to 'Entered in Tally', no approval), Contra both ways and bank to bank, the ERP's numbers", async () => {
+  await check("Tally office cash: MD, petty (PAID to 'Entered in Tally', no approval), Contra both ways and bank to bank, Tally's numbers", async () => {
     const bank = await prisma.bankAccount.create({ data: { companyId: 'CTL', name: 'SBI 1234567890', tallyName: 'SBI A/c' } });
     const other = await prisma.bankAccount.create({ data: { companyId: 'CTL', name: 'HDFC', tallyName: 'HDFC A/c' } });
     const head = await prisma.expenseHead.create({ data: { companyId: 'CTL', name: 'Fuel', tallyName: 'FUEL EXPENSES' } });
     const base = (masterId: number) => ({ dryRun: false, sourceRequestId: tallyKey('office'), tallyOrigin: origin(masterId, `P-${masterId}`) });
     const md: any = await office.bringInMd('CTL', ARUN, { ...base(1), amount: 1000 } as any);
-    assert.strictEqual(md.docNo, `CMD-00001/${FY}`);
+    assert.strictEqual(md.docNo, 'P-1', "S1-17: Tally's number, kept as issued");
     const mdRow = await prisma.mdCashVoucher.findUniqueOrThrow({ where: { id: md.docId } });
     assert.deepStrictEqual([mdRow.note, mdRow.debitLedger, mdRow.creditLedger, mdRow.tallyMasterId], ['Brought in from Tally', 'CASH TAKEN BY MD', 'CASH IN HAND - OFFICE', 1]);
     const petty: any = await office.bringInPetty('CTL', ARUN, { ...base(2), headId: head.id, amount: 3000 } as any);
     const pettyRow = await prisma.pettyVoucher.findUniqueOrThrow({ where: { id: petty.docId } });
-    assert.deepStrictEqual([petty.docNo, pettyRow.status, pettyRow.paidTo, pettyRow.note, pettyRow.decidedBy, pettyRow.tallyMasterId], [`PCV-00001/${FY}`, 'PAID', 'Entered in Tally', 'Brought in from Tally', null, 2]);
+    assert.deepStrictEqual([petty.docNo, pettyRow.status, pettyRow.paidTo, pettyRow.note, pettyRow.decidedBy, pettyRow.tallyMasterId], ['P-2', 'PAID', 'Entered in Tally', 'Brought in from Tally', null, 2]);
     assert.ok(pettyRow.paidAt, 'paid at once, above the 2000 limit too');
     const dep: any = await office.bringInContra('CTL', ARUN, { ...base(3), type: 'DEPOSIT', toBankId: bank.id, amount: 2000 } as any);
     const wd: any = await office.bringInContra('CTL', ARUN, { ...base(4), type: 'WITHDRAWAL', fromBankId: other.id, amount: 500 } as any);
     const b2b: any = await office.bringInContra('CTL', ARUN, { ...base(5), type: 'BANK_TO_BANK', fromBankId: bank.id, toBankId: other.id, amount: 700 } as any);
-    assert.deepStrictEqual([dep.docNo, wd.docNo, b2b.docNo], [`CTR-00001/${FY}`, `CTR-00002/${FY}`, `CTR-00003/${FY}`]);
+    assert.deepStrictEqual([dep.docNo, wd.docNo, b2b.docNo], ['P-3', 'P-4', 'P-5']);
+    // A Contra already holding Tally's number: refused, never renumbered; the office cash book untouched
+    await bringInRefusedAs(office.bringInContra('CTL', ARUN, { ...base(3), type: 'DEPOSIT', toBankId: bank.id, amount: 1 } as any), 'NUMBER_USED', /already has Contra voucher P-3, brought in from this same Tally voucher/);
     assert.strictEqual(await cash(), 10000 - 1000 - 3000 - 2000 + 500);
     const lines = await prisma.officeCashEntry.findMany({ where: { kind: { not: 'OPENING' } }, orderBy: { seq: 'asc' } });
     assert.deepStrictEqual(lines.map((l) => [l.kind, Number(l.cashIn), Number(l.cashOut), l.narration]), [

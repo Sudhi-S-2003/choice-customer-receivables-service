@@ -1,9 +1,12 @@
 import { Injectable, Logger, OnModuleDestroy, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+// The pg-reader pattern first: dates as YYYY-MM-DD text, instants as Dates, whatever the process zone
+import './pg-types';
 import { Pool } from 'pg';
 import { Prisma } from '@prisma/client';
 import { ERROR_CODES } from '../../common/constants/business.constants';
-import { businessDayRange } from '../../common/utils/date.util';
+import { addDays, startOfBusinessDay } from '../../common/utils/date.util';
+import { sqlInstant } from './pg-types';
 
 export interface CounterSupplierPayment {
   paymentId: string;
@@ -41,16 +44,17 @@ export class ProcurementReaderService implements OnModuleDestroy {
 
   /** The cash this company paid to suppliers from the counter on one business day. */
   async counterPayments(companyId: string, date: string): Promise<CounterSupplierPayment[]> {
-    // The IST business day as a UTC created_at range, so procurement's partial index on ("createdAt") WHERE "fromCounter"
-    // serves it (a filter on the computed business_date cannot use an index). created_at is timestamp(3) holding UTC.
-    const { start, end } = businessDayRange(date);
+    // The business day as a created_at range in the business zone, so procurement's partial index on ("createdAt") WHERE "fromCounter"
+    // serves it (a filter on the computed business_date cannot use an index).
+    const start = startOfBusinessDay(date);
+    const end = startOfBusinessDay(addDays(date, 1));
     try {
       const { rows } = await this.pool.query(
         `SELECT payment_id, voucher_no, supplier_name, amount
            FROM v_supplier_counter_payments
-          WHERE company_id = $1 AND created_at >= $2::timestamp AND created_at < $3::timestamp
+          WHERE company_id = $1 AND created_at >= $2::timestamptz AND created_at < $3::timestamptz
           ORDER BY created_at, payment_id`,
-        [companyId, start.toISOString(), end.toISOString()],
+        [companyId, sqlInstant(start), sqlInstant(end)],
       );
       return rows.map((r) => ({ paymentId: r.payment_id, voucherNo: r.voucher_no, supplierName: r.supplier_name, amount: new Prisma.Decimal(r.amount) }));
     } catch (err: any) {

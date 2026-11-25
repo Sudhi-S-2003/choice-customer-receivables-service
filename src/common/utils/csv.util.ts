@@ -1,3 +1,5 @@
+import { BUSINESS_ZONE, InstantLike, parseInstant } from './date.util';
+
 // RFC 4180, with the byte-order mark Excel needs to read UTF-8 (₹, Malayalam and Tamil names)
 const BOM = '﻿';
 
@@ -8,6 +10,18 @@ const FORMULA_START = /^\s*[=+\-@]|^[\t\r]/;
 const PLAIN_NUMBER = /^-?\d+(\.\d+)?$/;
 
 export type CsvCell = string | number;
+
+/**
+ * An instant as a CSV cell (P9, plans/DATES-AND-TIME.md section 6): the business zone's wall clock with its offset,
+ * "2026-11-22 15:35:00 +05:30", so it sorts, filters and re-imports cleanly and says which clock it is. Business dates go in as
+ * they are, YYYY-MM-DD. An export with instants names the zone in a header note.
+ */
+export function csvInstant(instant: InstantLike, zone: string = BUSINESS_ZONE): string {
+  const ms = instant instanceof Date ? instant.getTime() : typeof instant === 'string' ? parseInstant(instant).getTime() : instant.epochMilliseconds;
+  const zoned = Temporal.Instant.fromEpochMilliseconds(ms).toZonedDateTimeISO(zone);
+  const two = (n: number) => String(n).padStart(2, '0');
+  return `${zoned.toPlainDate().toString()} ${two(zoned.hour)}:${two(zoned.minute)}:${two(zoned.second)} ${zoned.offset}`;
+}
 
 function csvCell(value: CsvCell): string {
   if (typeof value === 'number') return value.toFixed(2);

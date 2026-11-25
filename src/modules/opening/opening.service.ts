@@ -1,10 +1,12 @@
 import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
 import { CashBankKind, CustomerChannel, CustomerType, Prisma } from '@prisma/client';
 import { CUSTOMER_AUDIT_ACTIONS, ERROR_CODES, seriesPrefixFor } from '../../common/constants/business.constants';
+import { inChunks, MAX_BINDS } from '../../common/dto/bounded-list';
 import { buildPaginatedResponse, PaginationQueryDto } from '../../common/dto/pagination.dto';
 import { RequestUser } from '../../common/decorators/current-user.decorator';
 import { CsvCell, parseCsv, toCsv } from '../../common/utils/csv.util';
-import { addDays, businessDate, financialYearLabel, formatDbDate, isRealDate, toDbDate } from '../../common/utils/date.util';
+import { documentNumberYear } from '../../common/utils/document-sequence.util';
+import { addDays, businessDateOf, businessToday, formatBusinessDate, fromDbDate, isRealDate, toDbDate } from '../../common/utils/date.util';
 import { formatInr, toNumber, ZERO } from '../../common/utils/money.util';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { maskBankName } from '../../common/utils/mask.util';
@@ -12,6 +14,7 @@ import { OfficeCashBookService } from '../office-cash/office-cash-book.service';
 import { TALLY_NAME } from '../office-cash/dto/office-cash.dto';
 import { PostOpeningDto } from './dto/opening.dto';
 import { countOf, plural } from '../../common/utils/plural.util';
+import { cycleOf, dueDateFor } from '../customers/credit-terms.rules';
 
 type Tx = Prisma.TransactionClient;
 type OpeningKind = 'CUSTOMER_BILLS' | 'CASH_BANK';
@@ -156,12 +159,13 @@ export class OpeningService {
       take: 2,
     });
     const now = new Date();
-    const billDate = businessDate(addDays(now, -30));
+    const today = businessDateOf(now);
+    const billDate = addDays(today, -30);
     const series = `${seriesPrefixFor(companyId, CustomerChannel.INSTITUTIONAL)}-`;
-    const fy = financialYearLabel(now);
+    const fy = documentNumberYear(now);
     const candidates: CsvCell[][] = first
       ? [
-          [first.code, `${series}90001/${fy}`, billDate, businessDate(now), 12500],
+          [first.code, `${series}90001/${fy}`, billDate, today, 12500],
           [second.tallyName ?? second.name, `${series}90002/${fy}`, billDate, '', 4800.5],
         ]
       : [];
@@ -204,18 +208,21 @@ export class OpeningService {
           throw new ConflictException({ error: ERROR_CODES.OPENING_BLOCKED, message: 'A credit note was already set against an opening bill, so the opening bills can no longer be replaced.' });
         }
         await tx.customerBill.deleteMany({ where: { companyId, opening: true } });
-        await tx.customerBill.createMany({
-          data: parsed.lines.map((l) => ({
-            companyId,
-            customerId: l.customerId,
-            ref: l.ref,
-            opening: true,
-            billDate: toDbDate(l.billDate),
-            dueDate: toDbDate(l.dueDate),
-            amount: l.amount,
-            pending: l.amount,
-          })),
-        });
+        // A file holds up to 20,000 bills: MAX_BINDS of them a statement
+        await inChunks(parsed.lines, async (lines) => [
+          await tx.customerBill.createMany({
+            data: lines.map((l) => ({
+              companyId,
+              customerId: l.customerId,
+              ref: l.ref,
+              opening: true,
+              billDate: toDbDate(l.billDate),
+              dueDate: toDbDate(l.dueDate),
+              amount: l.amount,
+              pending: l.amount,
+            })),
+          }),
+        ]);
         for (const [id, delta] of deltas) {
           if (!delta.isZero()) await tx.customer.update({ where: { id }, data: { currentOutstanding: { increment: delta } } });
         }
@@ -235,7 +242,8 @@ export class OpeningService {
         const parsed = await this.parseCashBank(tx, companyId, dto.csv);
         this.assertPostable('CASH_BANK', parsed, dto.replace);
 
-        const asOf = toDbDate(businessDate());
+        const today = businessToday();
+        const asOf = toDbDate(today);
         await tx.cashBankOpening.deleteMany({ where: { companyId } });
         const balances = parsed.lines.filter((l): l is CashBankLine & { kind: CashBankKind } => l.kind !== EXPENSE_KIND);
         await tx.cashBankOpening.createMany({
@@ -244,7 +252,7 @@ export class OpeningService {
 
         // The CASH rows open the office cash book; a re-import replaces them, or is refused if too much was paid out since
         const cash = balances.filter((l) => l.kind === CashBankKind.CASH).map((l) => ({ account: l.account, amount: l.amount }));
-        await this.officeCash.replaceOpening(tx, companyId, user.id, businessDate(), cash);
+        await this.officeCash.replaceOpening(tx, companyId, user.id, today, cash);
 
         // BANK rows join the bank list and EXPENSE rows the expense heads, with their Tally names
         const ledgers = await this.registerTallyLedgers(tx, companyId, parsed.lines);
@@ -277,7 +285,7 @@ export class OpeningService {
         CUSTOMER_BILLS: { entries: bills._count._all, total: toNumber(bills._sum.amount) },
         CASH_BANK: { entries: cashBank.length, total: toNumber(cashBank.reduce((acc, c) => acc.plus(c.amount), ZERO)) },
       },
-      cashBank: cashBank.map((c) => ({ account: c.account, kind: c.kind, amount: toNumber(c.amount), asOf: formatDbDate(c.asOf) })),
+      cashBank: cashBank.map((c) => ({ account: c.account, kind: c.kind, amount: toNumber(c.amount), asOf: fromDbDate(c.asOf) })),
       imports: imports.map((i) => ({
         id: i.id,
         kind: i.kind,
@@ -312,7 +320,7 @@ export class OpeningService {
   }
 
   private goLiveMessage(goLiveAt: Date) {
-    return `Go-live was marked on ${businessDate(goLiveAt)}: opening balances can no longer be imported.`;
+    return `Go-live was marked on ${formatBusinessDate(businessDateOf(goLiveAt))}: opening balances can no longer be imported.`;
   }
 
   private assertPostable(kind: OpeningKind, parsed: Parsed<unknown>, replace: boolean | undefined) {
@@ -374,7 +382,7 @@ export class OpeningService {
     const findCustomer = await this.loadCustomers(tx, companyId, refs);
     const named = [...new Set(refs.map((r) => findCustomer(r)?.id).filter((id): id is string => !!id))];
     const invoiced = await this.loadInvoiceRefs(tx, companyId, named, dataRows.map((r) => col(r, 'bill_ref')));
-    const today = businessDate();
+    const today = businessToday();
 
     const rows: OpeningRow[] = [];
     const lines: BillLine[] = [];
@@ -401,7 +409,8 @@ export class OpeningService {
       seen.add(key);
       if (invoiced.has(key)) return fail(`${ref} is already an invoice in this book`);
 
-      const dueDate = dueRaw || businessDate(addDays(toDbDate(billDate), customer.creditDays));
+      // A blank due date follows the customer's terms from the bill date (D-C1): the same dueDateFor as order-sales' invoicing
+      const dueDate = dueRaw || dueDateFor(customer.creditDays, cycleOf(customer.creditCycle), billDate);
       lines.push({ customerId: customer.id, ref, billDate, dueDate, amount });
       rows.push({ line, ok: true, error: null, cells: [customer.name, ref, billDate, dueDate, amount.toFixed(2)], amount: toNumber(amount) });
     });
@@ -541,18 +550,20 @@ export class OpeningService {
   private async loadCustomers(tx: Tx, companyId: string, refs: string[]) {
     const keys = [...new Set(refs.map(norm).filter(Boolean))];
     if (keys.length === 0) return () => null;
+    // Reads the book's customers once, whatever the file names: their codes and names cleaned as the file's are, which no index holds
     const matches = await tx.$queryRaw<{ id: string }[]>`
       SELECT id FROM customers
        WHERE "companyId" = ${companyId}
          AND (lower(trim(regexp_replace(code, '\\s+', ' ', 'g'))) = ANY(${keys}::text[])
            OR lower(trim(regexp_replace(name, '\\s+', ' ', 'g'))) = ANY(${keys}::text[])
-           OR lower(trim(regexp_replace("tallyName", '\\s+', ' ', 'g'))) = ANY(${keys}::text[]))`;
-    const customers = await tx.customer.findMany({
-      where: { id: { in: matches.map((m) => m.id) } },
-      select: { id: true, code: true, name: true, tallyName: true, creditDays: true },
-      orderBy: { code: 'asc' },
-      take: matches.length,
-    });
+           OR lower(trim(regexp_replace("tallyName", '\\s+', ' ', 'g'))) = ANY(${keys}::text[]))
+       ORDER BY code`;
+    const read = await inChunks(matches.map((m) => m.id), (ids) =>
+      tx.customer.findMany({ where: { id: { in: ids } }, select: { id: true, code: true, name: true, tallyName: true, creditDays: true, creditCycle: true }, take: ids.length }),
+    );
+    const byId = new Map(read.map((c) => [c.id, c]));
+    // In code order, as the statement above gives them: the first of two with one name is the one a row means
+    const customers = matches.flatMap((m) => byId.get(m.id) ?? []);
     type Found = (typeof customers)[number];
     const byCode = new Map<string, Found>();
     const byTally = new Map<string, Found>();
@@ -575,13 +586,14 @@ export class OpeningService {
   private async loadInvoiceRefs(tx: Tx, companyId: string, customerIds: string[], refs: string[]) {
     const keys = [...new Set(refs.map(norm).filter(Boolean))];
     if (customerIds.length === 0 || keys.length === 0) return new Set<string>();
-    const rows = await tx.$queryRaw<{ customerId: string; ref: string }[]>`
+    // Reads the bills of the file's customers, before go-live; MAX_BINDS customers a statement
+    const rows = await inChunks(customerIds, (ids) => tx.$queryRaw<{ customerId: string; ref: string }[]>`
       SELECT "customerId", lower(trim(regexp_replace(ref, '\\s+', ' ', 'g'))) AS ref
         FROM customer_bills
        WHERE "companyId" = ${companyId}
          AND NOT opening
-         AND "customerId" = ANY(${customerIds}::text[])
-         AND lower(trim(regexp_replace(ref, '\\s+', ' ', 'g'))) = ANY(${keys}::text[])`;
+         AND "customerId" = ANY(${ids}::text[])
+         AND lower(trim(regexp_replace(ref, '\\s+', ' ', 'g'))) = ANY(${keys}::text[])`, MAX_BINDS);
     return new Set(rows.map((r) => `${r.customerId}|${r.ref}`));
   }
 }

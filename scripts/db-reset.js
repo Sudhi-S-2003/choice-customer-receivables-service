@@ -22,6 +22,8 @@ const prisma = (...args) => execFileSync(process.execPath, ['node_modules/prisma
 prisma('migrate', 'reset', '--force', '--skip-seed');
 if (fs.existsSync(path.join(root, 'prisma/sql/contract-views.sql'))) {
   prisma('db', 'execute', '--file', 'prisma/sql/contract-views.sql', '--schema', 'prisma/schema.prisma');
+  // The views read the business zone from business_time_zone(), a stub that refuses until this writes BUSINESS_TIME_ZONE
+  execFileSync(process.execPath, ['scripts/set-business-zone.js'], { cwd: root, stdio: 'inherit' });
   // The views create the reader role with no password; locally it gets the sample one .env.example uses
   execFileSync(process.execPath, ['scripts/set-reader-password.js', '--local'], { cwd: root, stdio: 'inherit' });
 }

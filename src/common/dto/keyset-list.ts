@@ -1,5 +1,5 @@
 import { buildPaginatedResponse, PaginationMeta } from './pagination.dto';
-import { cursorPage, decodeCursor, keysetWhere, orderByKeyset } from './cursor';
+import { cursorPage, decodeCursor, keysetNulls, keysetWhere, orderByKeyset } from './cursor';
 
 /**
  * A list that offers both paths of AGENT.md §3.3 over one order: `page` (with a total) and `cursor` (without). Both
@@ -62,6 +62,10 @@ export async function pageOrCursor<T extends { id: string }, W>(
     const cast = spec.date ? (v: string | number) => new Date(v) : undefined;
     const after = keysetWhere(sortBy, position, sortOrder, cast, nullable);
     const rows = await find({ where: { AND: [where, after] } as unknown as W, orderBy, take: query.limit + 1 });
+    // The null rows come after the last row with a value, as their own index range: one OR of both would read every row before
+    if (nullable && position.value !== null && rows.length <= query.limit) {
+      rows.push(...(await find({ where: { AND: [where, keysetNulls(sortBy)] } as unknown as W, orderBy, take: query.limit + 1 - rows.length })));
+    }
     const page = cursorPage(rows, query.limit, sortBy, sortOrder, valueOf);
     return { rows: page.items, pagination: page.pagination, nextCursor: page.nextCursor };
   }

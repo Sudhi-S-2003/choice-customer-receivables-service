@@ -1,8 +1,10 @@
 import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+// The pg-reader pattern first: dates as YYYY-MM-DD text, instants as Dates, whatever the process zone
+import './pg-types';
 import { Pool } from 'pg';
 import { Prisma } from '@prisma/client';
-import { CASH_RULES, COUNTER_RULES, CREDIT_RULES, SELLER_STATE_CODE } from '../../common/constants/business.constants';
+import { CASH_RULES, COUNTER_RULES, CREDIT_RULES, RATE_ALERT_PCT, SELLER_STATE_CODE } from '../../common/constants/business.constants';
 
 export interface CreditRules {
   warnPct: number;
@@ -62,6 +64,17 @@ export class ComplianceSettingsReaderService implements OnModuleDestroy {
     await this.pool.end();
   }
 
+  /** The percentage from which a price move is big (rateAlertPct), for the price jobs' note. A failed read uses the constant. */
+  async rateAlertPct(companyId: string): Promise<number> {
+    try {
+      const { rows } = await this.pool.query(`SELECT rate_alert_pct FROM v_system_settings WHERE company_id = $1`, [companyId]);
+      if (rows[0]) return Number(rows[0].rate_alert_pct);
+    } catch (err: any) {
+      this.logger.warn(`v_system_settings read failed for ${companyId}: using RATE_ALERT_PCT (${err.message})`);
+    }
+    return RATE_ALERT_PCT;
+  }
+
   async getSettings(companyId: string): Promise<ReceivablesSettings> {
     try {
       const { rows } = await this.pool.query(
@@ -106,7 +119,7 @@ export class ComplianceSettingsReaderService implements OnModuleDestroy {
     if (creditNoteIds.length === 0) return new Map();
     try {
       const { rows } = await this.pool.query(
-        `SELECT credit_note_id, document_id, status, irn, ack_no, to_char(ack_date, 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS ack_date, signed_qr, is_sandbox, last_error, reversal_flag
+        `SELECT credit_note_id, document_id, status, irn, ack_no, ack_date, signed_qr, is_sandbox, last_error, reversal_flag
            FROM v_credit_note_documents WHERE credit_note_id = ANY($1::text[])`,
         [creditNoteIds],
       );
@@ -119,7 +132,7 @@ export class ComplianceSettingsReaderService implements OnModuleDestroy {
             status: r.status,
             irn: r.irn,
             ackNo: r.ack_no,
-            ackDate: r.ack_date,
+            ackDate: r.ack_date ? (r.ack_date as Date).toISOString() : null,
             signedQr: r.signed_qr,
             isSandbox: r.is_sandbox,
             lastError: r.last_error,

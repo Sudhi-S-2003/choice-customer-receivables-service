@@ -111,7 +111,16 @@ export class CounterSaleReceiptDto {
 export const RECEIPT_SORT_COLUMNS = ['createdAt', 'receiptNo'] as const;
 export const RECEIVABLES_SORT_COLUMNS = ['currentOutstanding', 'name'] as const;
 
+/**
+ * Every filter goes with createdAt (the default). receiptNo sorts the whole list, an order's receipts or a trip's: with a customerId,
+ * a context, a search or dates it is 400 SORT_NOT_SUPPORTED (the numbers follow the time anyway).
+ */
 export class ListReceiptsQueryDto extends PaginationQueryDto {
+  // Over the receipt's number and its customer's name and code. One that matches many customers also needs a customerId, an orderId, a
+  // tripId or `from`: alone it is 400 SEARCH_TOO_BROAD
+  @SearchText()
+  search?: string;
+
   @FilterId()
   customerId?: string;
 
@@ -134,7 +143,7 @@ export class ListReceiptsQueryDto extends PaginationQueryDto {
 
   // Default: createdAt descending
   @SortBy(RECEIPT_SORT_COLUMNS)
-  sortBy?: string;
+  sortBy?: (typeof RECEIPT_SORT_COLUMNS)[number];
 
   @SortOrder()
   sortOrder?: 'asc' | 'desc';
@@ -144,6 +153,10 @@ export class ListReceiptsQueryDto extends PaginationQueryDto {
   cursor?: string;
 }
 
+/**
+ * `cursor` is the way through the customers, `page` the first pages. A customerType, channel or ownerId goes with what is owed (the
+ * default order): by name it is 400 SORT_NOT_SUPPORTED.
+ */
 export class ReceivablesOverviewQueryDto extends PaginationQueryDto {
   @SearchText()
   search?: string; // Matches customer name or code
@@ -172,12 +185,23 @@ export class ReceivablesOverviewQueryDto extends PaginationQueryDto {
   @IsBoolean()
   overdue?: boolean;
 
+  // A deactivated customer (M3) is in the page and the filtered summary while its balance is above zero (row active: false);
+  // one that owes nothing only when this is true. The whole book's summary counts every customer
+  @IsOptional()
+  @Transform(({ obj, key }) => (obj[key] === 'true' ? true : obj[key] === 'false' ? false : obj[key]))
+  @IsBoolean()
+  includeInactive?: boolean;
+
   // Default: currentOutstanding descending
   @SortBy(RECEIVABLES_SORT_COLUMNS)
-  sortBy?: string;
+  sortBy?: (typeof RECEIVABLES_SORT_COLUMNS)[number];
 
   @SortOrder()
   sortOrder?: 'asc' | 'desc';
+
+  // Keyset: the previous page's nextCursor, instead of page. Its answer has no summary and no filtered figures (both null)
+  @Cursor()
+  cursor?: string;
 }
 
 // ---------------------------------------------------------------------------

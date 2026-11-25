@@ -7,7 +7,7 @@ import {
   UnprocessableEntityException,
   Logger,
 } from '@nestjs/common';
-import { CashHandover, OfficeCashKind, Prisma, TenderMode } from '@prisma/client';
+import { CashHandover, OfficeCashKind, PaymentComponent, Prisma, Receipt, TenderMode } from '@prisma/client';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { OutboxService } from '../../infrastructure/messaging/outbox.service';
 import { CrewTrip, LogisticsReaderService } from '../../infrastructure/readers/logistics-reader.service';
@@ -34,10 +34,11 @@ import {
 import { PERMISSIONS } from '../../common/constants/permissions.constant';
 import { RequestUser } from '../../common/decorators/current-user.decorator';
 import { dec, formatInr, sumDenominations, toNumber, ZERO } from '../../common/utils/money.util';
-import { businessDate, businessDayRange, toDbDate } from '../../common/utils/date.util';
+import { addDays, businessToday, fromDbDate, startOfBusinessDay, toDbDate } from '../../common/utils/date.util';
 import { ComplianceSettingsReaderService } from '../../infrastructure/readers/compliance-settings-reader.service';
 import { BOOK_TX_OPTIONS, OfficeCashBookService } from '../office-cash/office-cash-book.service';
 import { countOf } from '../../common/utils/plural.util';
+import { inChunks } from '../../common/dto/bounded-list';
 
 const COUNTER_ID = COUNTER_RULES.DEFAULT_COUNTER_ID;
 const HISTORY_DAYS = 14;
@@ -125,7 +126,11 @@ export interface DriverTripCash {
 /** How far back the run sheet's trips go, and how many it lists at most (newest first). A trip whose cash is still held is listed however old. */
 const MY_TRIP_DAYS = 14;
 const MY_TRIP_MAX = 50;
-const MY_TRIP_RECEIPTS = 2000;
+const MY_TRIP_RECEIPTS = 1000;
+/** A counter day's own lists: its cash receipts, the handovers billing received that day, and the cash collectors still hold. */
+const DAY_ROWS = 1000;
+/** The trips whose driver still holds cash or cheques, in one book: open work. */
+const MAX_HELD_TRIPS = 1000;
 
 const nonZero = (d: DenominationMap) => Object.fromEntries(Object.entries(d).filter(([, n]) => n > 0));
 const shortName = (name: string | undefined, fallback: string) => name?.split(' (')[0] ?? fallback;
@@ -161,10 +166,11 @@ export class CounterService {
   ) {}
 
   async getDay(companyId: string, date?: string) {
-    const day = date ?? businessDate();
+    const day = date ?? businessToday();
     const dbDate = toDbDate(day);
     const key = { companyId_date_counterId: { companyId, date: dbDate, counterId: COUNTER_ID } };
-    const { start, end } = businessDayRange(day);
+    const start = startOfBusinessDay(day);
+    const end = startOfBusinessDay(addDays(day, 1));
 
     const [opening, closing, totals, supplierLines, receipts, handovers, fromCollectors, history, withDrivers, officeCash, pettyToday] = await Promise.all([
       this.prisma.counterOpening.findUnique({ where: key }),
@@ -176,14 +182,17 @@ export class CounterService {
         where: { companyId, context: { not: RECEIPT_CONTEXT.DELIVERY }, cashCustody: { not: CASH_CUSTODY.OFFICE }, cashAmount: { gt: 0 }, createdAt: { gte: start, lt: end } },
         include: { customer: { select: { id: true, name: true } } },
         orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        take: DAY_ROWS,
       }),
       this.prisma.cashHandover.findMany({
         where: { companyId, sourceType: HANDOVER_SOURCE.DRIVER_TRIP, billingAt: { gte: start, lt: end } },
         orderBy: [{ billingAt: 'asc' }, { id: 'asc' }],
+        take: DAY_ROWS,
       }),
       this.prisma.cashHandover.findMany({
         where: { companyId, sourceType: HANDOVER_SOURCE.DRIVER_TRIP, collectorId: { not: null }, billingAt: null },
         orderBy: [{ receivedAt: 'asc' }, { id: 'asc' }],
+        take: DAY_ROWS,
       }),
       this.prisma.counterClosing.findMany({
         where: { companyId },
@@ -262,14 +271,14 @@ export class CounterService {
       // What the office holds now, and the day's petty vouchers that drew on it
       officeCash: toNumber(officeCash),
       pettyToday: pettyToday.map((e) => ({ id: e.id, ref: e.ref, narration: e.narration, amount: toNumber(e.cashOut) })),
-      history: history.map((c) => this.closingView(c, c.date.toISOString().slice(0, 10))),
+      history: history.map((c) => this.closingView(c, fromDbDate(c.date))),
     };
   }
 
   /** Billing counts the change float by denomination; it must total the float exactly. */
   async openCounter(companyId: string, user: RequestUser, dto: OpenCounterDto) {
     this.assertBilling(user, 'Only billing opens the counter.');
-    const today = businessDate();
+    const today = businessToday();
     const day = dto.date ?? today;
     if (day > today) {
       throw new BadRequestException({ error: ERROR_CODES.FUTURE_DATE, message: 'Cannot open a day that has not happened yet.' });
@@ -488,10 +497,14 @@ export class CounterService {
     const amount = dec(dto.amount);
     const note = dto.note?.trim() || null;
     return this.prisma.$transaction(async (tx) => {
-      const receipts = await tx.receipt.findMany({
-        where: { id: { in: receiptIds }, companyId, createdBy: collectorId, cashCustody: CASH_CUSTODY.HELD },
-        select: { id: true, cashAmount: true },
-      });
+      // Up to 5,000 receipts (CollectorHandoverDto): MAX_BINDS of them a statement
+      const receipts = await inChunks(receiptIds, (ids) =>
+        tx.receipt.findMany({
+          where: { id: { in: ids }, companyId, createdBy: collectorId, cashCustody: CASH_CUSTODY.HELD },
+          select: { id: true, cashAmount: true },
+          take: ids.length,
+        }),
+      );
       if (receipts.length !== receiptIds.length) {
         const valid = new Set(receipts.map((r) => r.id));
         throw new UnprocessableEntityException({
@@ -521,11 +534,13 @@ export class CounterService {
       });
 
       // Guarded on custody so a concurrent handover of the same receipts cannot double-count
-      const updated = await tx.receipt.updateMany({
-        where: { id: { in: receiptIds }, cashCustody: CASH_CUSTODY.HELD },
-        data: { cashCustody: CASH_CUSTODY.HANDED_OVER, handoverId: handover.id },
-      });
-      if (updated.count !== receiptIds.length) {
+      const updated = await inChunks(receiptIds, async (ids) => [
+        await tx.receipt.updateMany({
+          where: { id: { in: ids }, cashCustody: CASH_CUSTODY.HELD },
+          data: { cashCustody: CASH_CUSTODY.HANDED_OVER, handoverId: handover.id },
+        }),
+      ]);
+      if (updated.reduce((n, u) => n + u.count, 0) !== receiptIds.length) {
         throw new ConflictException({
           error: ERROR_CODES.INVALID_HANDOVER_RECEIPTS,
           message: 'Receipts were handed over concurrently; retry the handover',
@@ -558,6 +573,7 @@ export class CounterService {
       this.prisma.cashHandover.findMany({
         where: { companyId, sourceType: HANDOVER_SOURCE.DRIVER_TRIP, collectorId: userId, billingAt: null },
         orderBy: [{ receivedAt: 'asc' }, { id: 'asc' }],
+        take: DAY_ROWS,
       }),
       this.tripsWithDriverCash(companyId),
       this.logistics.countCollectorTrips(companyId, userId),
@@ -588,18 +604,17 @@ export class CounterService {
    */
   private async driverTrips(companyId: string, userId: string): Promise<DriverTripCash[]> {
     const since = new Date(Date.now() - MY_TRIP_DAYS * 24 * 60 * 60 * 1000);
-    const taken = await this.prisma.receipt.findMany({
-      where: {
-        companyId,
-        createdBy: userId,
-        context: RECEIPT_CONTEXT.DELIVERY,
-        tripId: { not: null },
-        OR: [{ cashCustody: CASH_CUSTODY.HELD }, { createdAt: { gte: since } }],
-      },
-      select: { tripId: true, cashAmount: true, cashCustody: true, components: { where: { mode: TenderMode.CHEQUE }, select: { amount: true } } },
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      take: MY_TRIP_RECEIPTS,
-    });
+    // Two reads, each a range of its own index: the last days' on (createdBy, createdAt), and what is still held from before them on
+    // (createdBy, cashCustody). An OR of the two could be read as everything the driver ever took
+    const readTaken = (where: Prisma.ReceiptWhereInput) =>
+      this.prisma.receipt.findMany({
+        where: { companyId, createdBy: userId, context: RECEIPT_CONTEXT.DELIVERY, tripId: { not: null }, ...where },
+        select: { tripId: true, cashAmount: true, cashCustody: true, components: { where: { mode: TenderMode.CHEQUE }, select: { amount: true } } },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take: MY_TRIP_RECEIPTS,
+      });
+    const [recent, heldBefore] = await Promise.all([readTaken({ createdAt: { gte: since } }), readTaken({ cashCustody: CASH_CUSTODY.HELD, createdAt: { lt: since } })]);
+    const taken = [...recent, ...heldBefore];
 
     // Newest trip first: the order its newest receipt came in
     const byTrip = new Map<string, { cash: Prisma.Decimal; held: Prisma.Decimal; cheques: number; chequeTotal: Prisma.Decimal }>();
@@ -621,7 +636,7 @@ export class CounterService {
 
     const [found, handovers] = await Promise.all([
       this.logistics.tripsOf(companyId, tripIds),
-      this.prisma.cashHandover.findMany({ where: { companyId, tripId: { in: tripIds } } }),
+      this.prisma.cashHandover.findMany({ where: { companyId, tripId: { in: tripIds } }, take: MY_TRIP_MAX }),
     ]);
     const handoverOf = new Map(handovers.map((h) => [h.tripId as string, h]));
     const names = await this.staff.namesOf(handovers.flatMap((h) => [h.receivedBy, h.billingReceivedBy ?? '']));
@@ -663,7 +678,7 @@ export class CounterService {
    */
   async closeCounter(companyId: string, user: RequestUser, dto: CloseCounterDto) {
     this.assertBilling(user, 'Only billing closes the counter.');
-    const today = businessDate();
+    const today = businessToday();
     const day = dto.date ?? today;
     if (day > today) {
       throw new BadRequestException({ error: ERROR_CODES.FUTURE_DATE, message: 'Cannot close a day that has not happened yet.' });
@@ -862,7 +877,7 @@ export class CounterService {
 
   private async assertNotClosedToday(companyId: string) {
     const closed = await this.prisma.counterClosing.findUnique({
-      where: { companyId_date_counterId: { companyId, date: toDbDate(businessDate()), counterId: COUNTER_ID } },
+      where: { companyId_date_counterId: { companyId, date: toDbDate(businessToday()), counterId: COUNTER_ID } },
       select: { id: true },
     });
     if (closed) {
@@ -881,43 +896,52 @@ export class CounterService {
 
   /** Cash and cheques on one trip's delivery receipts. */
   private async tripTakings(companyId: string, tripId: string) {
-    const receipts = await this.prisma.receipt.findMany({
-      where: { companyId, tripId, context: RECEIPT_CONTEXT.DELIVERY },
-      include: { components: true },
-      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-    });
-    const cash = receipts.reduce((acc, r) => acc.plus(r.cashAmount), ZERO);
-    const cheques: TripCheque[] = receipts.flatMap((r) =>
-      r.components
-        .filter((c) => c.mode === TenderMode.CHEQUE)
-        .map((c) => ({
-          receiptId: r.id,
-          receiptNo: r.receiptNo,
-          orderId: r.orderId,
-          number: c.reference ?? '',
-          bankName: c.bankName ?? '',
-          chequeDate: c.chequeDate ? c.chequeDate.toISOString().slice(0, 10) : '',
-          amount: toNumber(c.amount),
-          photoUrl: c.photoUrl ?? '',
-        })),
-    );
-    return { cash, cheques };
+    return (await this.takingsOf(companyId, [tripId])).get(tripId)!;
   }
 
-  /** Closed or on-the-road trips whose driver still has cash or cheques no one has received yet. */
+  /** The same for each of these trips (open work), read together: their receipts by the tripId index, and of those the cheques alone. */
+  private async takingsOf(companyId: string, tripIds: string[]): Promise<Map<string, { cash: Prisma.Decimal; cheques: TripCheque[] }>> {
+    const ids = [...new Set(tripIds)];
+    const takings = new Map<string, { cash: Prisma.Decimal; cheques: TripCheque[] }>(ids.map((id) => [id, { cash: ZERO, cheques: [] }]));
+    const [cash, cheques] = await Promise.all([
+      inChunks(ids, (some) => this.prisma.$queryRaw<{ tripId: string; cash: Prisma.Decimal }[]>`
+        SELECT r."tripId", SUM(r."cashAmount") AS cash FROM receipts r
+         WHERE r."tripId" = ANY(${some}::text[]) AND r."companyId" = ${companyId} AND r.context = 'DELIVERY'
+         GROUP BY r."tripId"`),
+      inChunks(ids, (some) => this.prisma.$queryRaw<(Pick<Receipt, 'receiptNo' | 'orderId'> & Pick<PaymentComponent, 'reference' | 'bankName' | 'chequeDate' | 'amount' | 'photoUrl'> & { tripId: string; receiptId: string })[]>`
+        SELECT r."tripId", r.id AS "receiptId", r."receiptNo", r."orderId", p.reference, p."bankName", p."chequeDate", p.amount, p."photoUrl"
+          FROM receipts r JOIN payment_components p ON p."receiptId" = r.id AND p.mode = 'CHEQUE'
+         WHERE r."tripId" = ANY(${some}::text[]) AND r."companyId" = ${companyId} AND r.context = 'DELIVERY'
+         ORDER BY r."createdAt", r.id, p.id`),
+    ]);
+    for (const t of cash) takings.get(t.tripId)!.cash = t.cash;
+    for (const c of cheques) {
+      takings.get(c.tripId)!.cheques.push({
+        receiptId: c.receiptId,
+        receiptNo: c.receiptNo,
+        orderId: c.orderId,
+        number: c.reference ?? '',
+        bankName: c.bankName ?? '',
+        chequeDate: c.chequeDate ? fromDbDate(c.chequeDate) : '',
+        amount: toNumber(c.amount),
+        photoUrl: c.photoUrl ?? '',
+      });
+    }
+    return takings;
+  }
+
+  /**
+   * Closed or on-the-road trips whose driver still has cash or cheques no one has received yet. Only open work is HELD, and only it is
+   * in the partial index ("companyId", "tripId"), whose condition is written out. DISTINCT is PostgreSQL's, over that index: Prisma's
+   * own reads every row and drops the repeats in memory.
+   */
   private async tripsWithDriverCash(companyId: string): Promise<CrewTrip[]> {
-    const held = await this.prisma.receipt.findMany({
-      where: {
-        companyId,
-        context: RECEIPT_CONTEXT.DELIVERY,
-        cashCustody: CASH_CUSTODY.HELD,
-        tripId: { not: null },
-        OR: [{ cashAmount: { gt: 0 } }, { components: { some: { mode: TenderMode.CHEQUE } } }],
-      },
-      select: { tripId: true },
-      distinct: ['tripId'],
-    });
-    const trips = await this.logistics.tripsOf(companyId, held.map((r) => r.tripId!));
+    const held = await this.prisma.$queryRaw<{ tripId: string }[]>`
+      SELECT DISTINCT r."tripId" FROM receipts r
+       WHERE r."companyId" = ${companyId} AND r.context = 'DELIVERY' AND r."cashCustody" = 'HELD' AND r."tripId" IS NOT NULL
+         AND (r."cashAmount" > 0 OR EXISTS (SELECT 1 FROM payment_components p WHERE p."receiptId" = r.id AND p.mode = 'CHEQUE'))
+       ORDER BY r."tripId" LIMIT ${MAX_HELD_TRIPS}`;
+    const trips = await this.logistics.tripsOf(companyId, held.map((r) => r.tripId));
     return [...trips.values()].filter((t) => t.status === OUT_FOR_DELIVERY || t.status === TRIP_CLOSED);
   }
 
@@ -927,10 +951,13 @@ export class CounterService {
    */
   private async tripViews(companyId: string, trips: CrewTrip[]): Promise<Map<string, CounterTripView>> {
     const unique = [...new Map(trips.map((t) => [t.id, t])).values()];
-    const names = await this.staff.namesOf(unique.flatMap((t) => [t.driverId, t.collectorId ?? '']));
-    const views = await Promise.all(
-      unique.map(async (t): Promise<[string, CounterTripView]> => {
-        const { cash, cheques } = await this.tripTakings(companyId, t.id);
+    const [names, takings] = await Promise.all([
+      this.staff.namesOf(unique.flatMap((t) => [t.driverId, t.collectorId ?? ''])),
+      this.takingsOf(companyId, unique.map((t) => t.id)),
+    ]);
+    return new Map(
+      unique.map((t): [string, CounterTripView] => {
+        const { cash, cheques } = takings.get(t.id)!;
         return [
           t.id,
           {
@@ -951,7 +978,6 @@ export class CounterService {
         ];
       }),
     );
-    return new Map(views);
   }
 
   /**
@@ -991,7 +1017,8 @@ export class CounterService {
    * or collector still holds. Receipts carry the cash kept, change already out of it.
    */
   private async computeDayTotals(companyId: string, day: string): Promise<DayTotals> {
-    const { start, end } = businessDayRange(day);
+    const start = startOfBusinessDay(day);
+    const end = startOfBusinessDay(addDays(day, 1));
     const createdAt = { gte: start, lt: end };
 
     const [sales, deskCollections, collectorHandovers, driverHandovers] = await Promise.all([

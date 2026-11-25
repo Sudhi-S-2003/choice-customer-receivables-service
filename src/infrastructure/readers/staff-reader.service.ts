@@ -1,5 +1,7 @@
 import { Injectable, Logger, OnModuleDestroy, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+// The pg-reader pattern first: dates as YYYY-MM-DD text, instants as Dates, whatever the process zone
+import './pg-types';
 import { Pool } from 'pg';
 import { ERROR_CODES } from '../../common/constants/business.constants';
 

@@ -1,15 +1,15 @@
 import { ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, BadRequestException } from '@nestjs/common';
 import { CreditAllocationSource, CreditNote, CreditNoteKind, CreditNoteLine, CreditNoteReason, CreditNoteStatus, Customer, OfficeCashKind, Prisma, TenderMode } from '@prisma/client';
-import { CUSTOMER_AUDIT_ACTIONS, DOCUMENT_SERIES, ERROR_CODES, KAFKA_EVENTS, KAFKA_TOPICS, TALLY_BRING_IN } from '../../common/constants/business.constants';
+import { CUSTOMER_AUDIT_ACTIONS, DOC_NO_MAX_LENGTH, DOCUMENT_SERIES, ERROR_CODES, KAFKA_EVENTS, KAFKA_TOPICS, TALLY_BRING_IN } from '../../common/constants/business.constants';
 import { PERMISSIONS } from '../../common/constants/permissions.constant';
 import { RequestUser } from '../../common/decorators/current-user.decorator';
 import { dateRange, escapeLike, searchAcross } from '../../common/dto/list-query';
-import { buildPaginatedResponse } from '../../common/dto/pagination.dto';
-import { pageOrCursor } from '../../common/dto/keyset-list';
-import { nextCreditNoteNo } from '../../common/utils/document-sequence.util';
+import { Branches, boundedList, boundedMeta, COUNT_CAP, CountArgs, ListSpec } from '../../common/dto/bounded-list';
+import { assertCursorValue, assertSortServed, RawList, rawPage, rawSum } from '../../common/dto/list-plan';
+import { creditNoteNoText, documentNumberYear, nextCreditNoteNo, onCreditNoteSeries } from '../../common/utils/document-sequence.util';
+import { priceNumber } from '../../common/utils/customer-price.util';
 import { dec, formatInr, toNumber, ZERO } from '../../common/utils/money.util';
-import { financialYearLabel } from '../../common/utils/date.util';
-import { assertSameBringIn, bringInRefused, BringInResult, originColumns, runBringIn, tallyVoucherText, voucherAt } from '../../common/utils/tally-bring-in.util';
+import { assertSameBringIn, bringInRefused, BringInResult, originColumns, runBringIn, tallyVoucherText, voucherInstant } from '../../common/utils/tally-bring-in.util';
 import { InventoryClient } from '../../infrastructure/clients/inventory.client';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { OutboxService } from '../../infrastructure/messaging/outbox.service';
@@ -25,6 +25,7 @@ import {
   CREDIT_NOTE_KIND_LABEL,
   CREDIT_NOTE_REASON_LABEL,
   EarlierCredit,
+  NOTHING_TAKEN,
   refundableCash,
   sameRaiseRequest,
 } from './credit-note.rules';
@@ -136,36 +137,142 @@ export class CreditNotesService {
   }
 
   /**
-   * GET /receivables/credit-notes. summary: how many notes match the filters and what they come to, from the database. It
-   * comes with the page path, in the statement that counts the matches; the cursor path counts nothing, so it is null there
-   * (AGENT.md §3.3), and the first page already carried it.
+   * GET /receivables/credit-notes. summary: how many notes match the filters and what they come to, with the first page and up to
+   * COUNT_CAP of them: past it, capped is true and count and total are of the first COUNT_CAP in the list's order (the newest, by
+   * default). Null on a later page and on the cursor path, which count nothing (AGENT.md §3.3).
    */
   async list(companyId: string, query: ListCreditNotesQueryDto) {
-    const where: Prisma.CreditNoteWhereInput = { companyId };
-    if (query.status?.length) where.status = { in: query.status };
-    if (query.kind?.length) where.kind = { in: query.kind };
-    if (query.customerId) where.customerId = query.customerId;
-    if (query.orderId) where.orderId = query.orderId;
-    if (query.flag) where.AND = [flagWhere(query.flag)];
-    const createdAt = dateRange(query.from, query.to);
-    if (createdAt) where.createdAt = createdAt;
-    const or = searchAcross(query.search, ['cnNo', 'invoiceNo']);
-    if (or) where.OR = or;
+    const issued = !!(query.issuedFrom || query.issuedTo);
+    const sortBy = query.sortBy ?? (issued && !query.flag ? 'issuedAt' : 'createdAt');
+    const sortOrder = query.sortOrder ?? 'desc';
+    const statuses = [...new Set(query.status ?? [])];
+    const kinds = [...new Set(query.kind ?? [])];
+    // Every filter goes with createdAt, and an order's notes are few. issuedAt and total go with no other filter than a search, but
+    // inside issue dates issuedAt goes with all of them, checked on each note of those days
+    const inDates = { set: true, sorts: issued ? ['createdAt', 'issuedAt'] : ['createdAt'] };
+    const dated = !!(query.from || query.to);
+    assertSortServed(sortBy, {
+      status: { ...inDates, set: statuses.length > 0 },
+      kind: { ...inDates, set: kinds.length > 0 },
+      customerId: { ...inDates, set: !!query.customerId },
+      flag: { set: !!query.flag, sorts: ['createdAt'] },
+      'from and to': { ...inDates, set: dated },
+      'issuedFrom and issuedTo': { set: issued, sorts: dated && !query.flag ? ['issuedAt', 'createdAt'] : ['issuedAt'] },
+    });
+    if (sortBy === 'total') assertCursorValue(query, sortBy, sortOrder, 'number');
     // page or cursor on (sortBy, id); issuedAt is null until issued, so those rows come last (AGENT.md §3.3)
-    const sortBy = query.sortBy ?? 'createdAt';
-    const totals: { summary: { count: number; total: number } | null } = { summary: null };
-    const { rows, pagination, nextCursor } = await pageOrCursor(
+    const spec: ListSpec = { sortBy, sortOrder, nullable: sortBy === 'issuedAt' && !issued, date: sortBy !== 'total' };
+    const { rows, pagination, nextCursor, summary } =
+      query.flag ? await this.flagsPage(companyId, query, query.flag, sortOrder, statuses, kinds) : await this.notesPage(companyId, query, spec, statuses, kinds);
+    return { items: await this.views(companyId, rows), pagination, nextCursor, summary };
+  }
+
+  private async notesPage(companyId: string, query: ListCreditNotesQueryDto, spec: ListSpec, statuses: CreditNoteStatus[], kinds: CreditNoteKind[]) {
+    const createdAt = dateRange(query.from, query.to);
+    const issuedAt = dateRange(query.issuedFrom, query.issuedTo);
+    const or = searchAcross(query.search, ['cnNo', 'invoiceNo']);
+    // Several statuses or kinds are read one at a time, each on its own index range. The notes of one customer or one order, a
+    // search's matches and the notes issued in some days are read once, and those columns checked on each
+    const branched = (statuses.length > 1 || kinds.length > 1) && spec.sortBy === 'createdAt' && !query.customerId && !query.orderId && !or;
+    const where: Prisma.CreditNoteWhereInput = {
+      companyId,
+      ...(statuses.length === 1 ? { status: statuses[0] } : statuses.length && !branched ? { status: { in: statuses } } : {}),
+      ...(kinds.length === 1 ? { kind: kinds[0] } : kinds.length && !branched ? { kind: { in: kinds } } : {}),
+      ...(query.customerId ? { customerId: query.customerId } : {}),
+      ...(query.orderId ? { orderId: query.orderId } : {}),
+      ...(createdAt ? { createdAt } : {}),
+      ...(issuedAt ? { issuedAt } : {}),
+      ...(or ? { OR: or } : {}),
+    };
+    const several = <K extends string, V>(name: K, values: V[]) => (values.length > 1 ? values.map((v) => ({ [name]: v })) : [{}]);
+    const each = branched ? several('status', statuses).flatMap((s) => several('kind', kinds).map((k) => ({ ...s, ...k }) as Prisma.CreditNoteWhereInput)) : null;
+    const branches: Branches<Prisma.CreditNoteWhereInput> | undefined = each
+      ? { each, keys: (args) => this.prisma.creditNote.findMany({ ...args, select: { id: true, createdAt: true } }) }
+      : undefined;
+    const counted: { where: Prisma.CreditNoteWhereInput; orderBy: Record<string, unknown>[]; count: number; total: Prisma.Decimal }[] = [];
+    const page = await boundedList(
       query,
-      { sortBy, sortOrder: query.sortOrder ?? 'desc', nullable: sortBy === 'issuedAt', date: sortBy !== 'total' },
+      spec,
       where,
       (args) => this.prisma.creditNote.findMany({ ...args, include: noteInclude }),
-      async (w) => {
-        const sums = await this.prisma.creditNote.aggregate({ where: w, _count: { _all: true }, _sum: { total: true } });
-        totals.summary = { count: sums._count._all, total: toNumber(sums._sum.total) };
+      async ({ where: w, orderBy, take }: CountArgs<Prisma.CreditNoteWhereInput>) => {
+        const sums = await this.prisma.creditNote.aggregate({ where: w, orderBy, take, _count: { _all: true }, _sum: { total: true } });
+        counted.push({ where: w, orderBy, count: sums._count._all, total: dec(sums._sum.total) });
         return sums._count._all;
       },
+      branches,
     );
-    return { items: await this.views(companyId, rows), pagination, nextCursor, summary: totals.summary };
+    const summary = await this.summaryOf(query, page.rows, counted, async () => {
+      if (counted.length === 1) {
+        const [{ where: w, orderBy }] = counted;
+        const sums = await this.prisma.creditNote.aggregate({ where: w, orderBy, take: COUNT_CAP, _sum: { total: true } });
+        return dec(sums._sum.total);
+      }
+      const first = (
+        await Promise.all(counted.map(({ where: w, orderBy }) => this.prisma.creditNote.findMany({ where: w, orderBy, take: COUNT_CAP, select: { id: true, createdAt: true, total: true } })))
+      ).flat();
+      const way = spec.sortOrder === 'desc' ? -1 : 1;
+      first.sort((a, b) => way * (a.createdAt.getTime() - b.createdAt.getTime() || (a.id < b.id ? -1 : 1)));
+      return first.slice(0, COUNT_CAP).reduce((acc, n) => acc.plus(n.total), ZERO);
+    });
+    return { ...page, summary };
+  }
+
+  /**
+   * The return-flag filter: raw, on the partial index of the open flags alone, or of the acknowledged ones alone, whose condition is
+   * written out, as a value the client sends cannot prove it. The same notes as flagWhere. What is so of every flag is in one COALESCE:
+   * taken one by one, the planner multiplies how rare each is among all notes, and reads and sorts every flag for the few it expects.
+   */
+  private async flagsPage(companyId: string, query: ListCreditNotesQueryDto, flag: CreditNoteFlag, sortOrder: 'asc' | 'desc', statuses: CreditNoteStatus[], kinds: CreditNoteKind[]) {
+    const range = dateRange(query.from, query.to);
+    const parts = [
+      Prisma.sql`n."companyId" = ${companyId}`,
+      flag === 'OPEN'
+        ? Prisma.sql`n.status = 'ISSUED' AND n."flagAckAt" IS NULL AND n."notReceivedQty" > 0 AND COALESCE(n."hasGoods" AND n."inspectedAt" IS NOT NULL, FALSE)`
+        : Prisma.sql`n."flagAckAt" IS NOT NULL AND COALESCE(n."notReceivedQty" > 0 AND n."hasGoods" AND n."inspectedAt" IS NOT NULL, FALSE)`,
+      ...(statuses.length ? [Prisma.sql`n.status::text = ANY(${statuses}::text[])`] : []),
+      ...(kinds.length ? [Prisma.sql`n.kind::text = ANY(${kinds}::text[])`] : []),
+      ...(query.customerId ? [Prisma.sql`n."customerId" = ${query.customerId}`] : []),
+      ...(query.orderId ? [Prisma.sql`n."orderId" = ${query.orderId}`] : []),
+      ...(range?.gte ? [Prisma.sql`n."createdAt" >= ${range.gte.toISOString()}::timestamptz`] : []),
+      ...(range?.lt ? [Prisma.sql`n."createdAt" < ${range.lt.toISOString()}::timestamptz`] : []),
+    ];
+    if (query.search) {
+      const pattern = `%${escapeLike(query.search)}%`;
+      parts.push(Prisma.sql`(n."cnNo" ILIKE ${pattern} OR n."invoiceNo" ILIKE ${pattern})`);
+    }
+    const list: RawList = { from: Prisma.sql`credit_notes n`, where: Prisma.join(parts, ' AND '), sortBy: 'createdAt', column: Prisma.sql`n."createdAt"`, type: 'instant', id: Prisma.sql`n.id`, sortOrder };
+    const total = Prisma.sql`n.total`;
+    const counted: { count: number; total: Prisma.Decimal }[] = [];
+    const page = await rawPage<NoteRow>(
+      this.prisma,
+      query,
+      list,
+      (ids) => this.notesByIds(ids),
+      async (take) => {
+        const sums = await rawSum(this.prisma, list, take, total);
+        counted.push({ count: sums.count, total: dec(sums.total) });
+        return sums.count;
+      },
+    );
+    const summary = await this.summaryOf(query, page.rows, counted, async () => dec((await rawSum(this.prisma, list, COUNT_CAP, total)).total));
+    return { ...page, summary };
+  }
+
+  /** The notes of one page by id, in the order of the ids. */
+  private async notesByIds(ids: string[]): Promise<NoteRow[]> {
+    if (ids.length === 0) return [];
+    const found = new Map((await this.prisma.creditNote.findMany({ where: { id: { in: ids } }, include: noteInclude, take: ids.length })).map((n) => [n.id, n]));
+    return ids.flatMap((id) => found.get(id) ?? []);
+  }
+
+  /** The first page's summary: the page itself when it shows every match, what its count summed, or the first COUNT_CAP's sum past the cap. */
+  private async summaryOf(query: ListCreditNotesQueryDto, rows: NoteRow[], counted: { count: number; total: Prisma.Decimal }[], firstSum: () => Promise<Prisma.Decimal>) {
+    if (query.cursor !== undefined || query.skip > 0) return null;
+    if (counted.length === 0) return { count: rows.length, total: toNumber(rows.reduce((acc, n) => acc.plus(n.total), ZERO)), capped: false };
+    const count = counted.reduce((sum, c) => sum + c.count, 0);
+    if (count > COUNT_CAP) return { count: COUNT_CAP, total: toNumber(await firstSum()), capped: true };
+    return { count, total: toNumber(counted.reduce((acc, c) => acc.plus(c.total), ZERO)), capped: false };
   }
 
   /** GET /receivables/credit-notes/:id */
@@ -176,7 +283,8 @@ export class CreditNotesService {
   /** GET /receivables/credit-notes/invoices: invoices that can take a note, latest first, with what is left on each line. */
   async invoices(companyId: string, query: CreditableInvoicesQueryDto) {
     const pattern = query.search ? `%${escapeLike(query.search)}%` : null;
-    const { total, invoices, nextCursor } = await this.orders.creditableInvoices(companyId, pattern, query);
+    const invoicedAt = dateRange(query.from, query.to);
+    const { total, capped, invoices, nextCursor } = await this.orders.creditableInvoices(companyId, pattern, query, { customerId: query.customerId, ...invoicedAt });
     const orderIds = invoices.map((i) => i.orderId);
     const [notes, receipts, bills, customers] = await Promise.all([
       this.prisma.creditNote.findMany({
@@ -213,14 +321,14 @@ export class CreditNotesService {
         openOnBill: toNumber(bills.find((b) => b.orderId === o.orderId)?._sum.pending),
         discountAmount: toNumber(o.discountAmount),
         lines: o.lines.map((l) => {
-          const before = earlier.byLine.get(l.lineId) ?? { qty: ZERO, value: ZERO };
+          const before = earlier.byLine.get(l.lineId) ?? NOTHING_TAKEN;
           return {
             id: l.lineId,
             itemId: l.itemId,
             name: l.itemName,
             uom: l.uom,
             qty: Number(l.qty),
-            rate: toNumber(l.unitPrice),
+            rate: priceNumber(l.unitPrice),
             gstRate: toNumber(l.gstRate),
             taxable: toNumber(l.taxableAmount),
             qtyLeft: Number(l.qty.minus(before.qty)),
@@ -230,7 +338,7 @@ export class CreditNotesService {
       };
     });
     // The cursor path counts nothing (AGENT.md §3.3)
-    const pagination = total === null ? { limit: query.limit, totalItems: null } : buildPaginatedResponse(items, total, query.page, query.limit).pagination;
+    const pagination = total === null ? { limit: query.limit, totalItems: null } : boundedMeta(query, { total, capped: capped ?? false });
     return { items, pagination, nextCursor };
   }
 
@@ -381,9 +489,8 @@ export class CreditNotesService {
       if (amount.lte(0) || amount.gt(note.onAccount.plus(EPS))) {
         throw new BadRequestException({ error: ERROR_CODES.OVER_SET_OFF, message: `Set off up to the ${formatInr(note.onAccount)} left on ${note.cnNo}.` });
       }
-      const where: Prisma.CustomerBillWhereInput = { companyId, customerId: note.customerId, pending: { gt: 0 } };
-      if (dto.billIds?.length) where.id = { in: dto.billIds };
-      const taken = await this.reduceBills(tx, where, Prisma.Decimal.min(amount, note.onAccount));
+      const only = dto.billIds?.length ? Prisma.sql`AND id = ANY(${dto.billIds}::text[])` : Prisma.empty;
+      const taken = await this.reduceBills(tx, note, only, Prisma.Decimal.min(amount, note.onAccount));
       if (taken.length === 0) {
         throw new ConflictException({ error: ERROR_CODES.NO_OPEN_BILLS, message: dto.billIds?.length ? 'The selected bills are not open any more.' : 'This customer has no open bills.' });
       }
@@ -490,8 +597,12 @@ export class CreditNotesService {
    * then the ERP's total must equal Tally's. Goods wait for the godown's inspection as usual. The CN series continues after it.
    */
   async bringInFromTally(user: RequestUser, companyId: string, dto: TallyCreditNoteDto): Promise<BringInResult> {
-    const at = voucherAt(dto.tallyOrigin.voucherDate);
-    const cnNo = dto.cnNo.trim();
+    const at = voucherInstant(dto.tallyOrigin.voucherDate);
+    // On this company's CN series the note holds the series' own spelling (ctl/cn-0281/26-27 is CTL/CN-281/26-27), so one exact,
+    // indexed check finds the number however Tally spelt it; Tally's text stays in tallyVoucherNo. Another format is kept as given
+    const given = dto.cnNo.trim();
+    const series = onCreditNoteSeries(companyId, given);
+    const cnNo = series ? creditNoteNoText(companyId, series.value, series.fy ?? documentNumberYear(at)) : given;
     const find = async () => {
       const row = await this.prisma.creditNote.findUnique({
         where: { companyId_sourceRequestId: { companyId, sourceRequestId: dto.sourceRequestId } },
@@ -506,7 +617,15 @@ export class CreditNotesService {
       async (endIfDry) => {
         const numberUsed = () =>
           bringInRefused(ERROR_CODES.CREDIT_NOTE_NUMBER_USED, `The app already has credit note ${cnNo}. Two documents cannot share a number: settle it in Tally, or resolve this with a note.`, { cnNo });
-        if (await this.prisma.creditNote.findFirst({ where: { companyId, cnNo }, select: { id: true } })) throw numberUsed();
+        if (await this.prisma.creditNote.findUnique({ where: { companyId_cnNo: { companyId, cnNo } }, select: { id: true } })) throw numberUsed();
+        // A tax document: the return and the IRP refuse a number over 16 characters (Rule 46(b)), so the app never holds one
+        if (cnNo.length > DOC_NO_MAX_LENGTH) {
+          throw bringInRefused(
+            ERROR_CODES.DOC_NO_TOO_LONG,
+            `Tally's credit note number ${cnNo} is longer than the ${DOC_NO_MAX_LENGTH} characters a tax document number may have. Correct it in Tally first.`,
+            { cnNo, max: DOC_NO_MAX_LENGTH },
+          );
+        }
         const customer = await this.prisma.customer.findFirst({ where: { id: dto.customerId, companyId } });
         if (!customer) {
           throw bringInRefused(ERROR_CODES.CUSTOMER_NOT_FOUND, `Customer ${dto.customerId} is not in the app. Add the customer first, or resolve this with a note: nothing was created.`);
@@ -613,18 +732,20 @@ export class CreditNotesService {
    * screen can never set the series at or below it. Takes the series row's lock, as minting does, before the bills and the book.
    */
   private async followSeries(tx: Tx, companyId: string, cnNo: string, at: Date): Promise<string> {
-    const serial = /-(\d+)(?:\/|$)/.exec(cnNo)?.[1];
-    if (!serial || serial.length > 9) return cnNo;
-    const n = Number(serial);
-    const fy = /\/(\d{2}-\d{2})$/.exec(cnNo)?.[1] ?? financialYearLabel(at);
+    // Only a number on this company's own CN series moves it: Tally's own prefix (D-N7) is kept as issued and never blocks the
+    // series (before S1-17 any "-<digits>" moved it, so TCN-90000 sent the app's next note to 90001)
+    const series = onCreditNoteSeries(companyId, cnNo);
+    if (!series) return cnNo;
+    const n = series.value;
+    const fy = series.fy ?? documentNumberYear(at);
     const key = `${DOCUMENT_SERIES.CREDIT_NOTE}:${companyId}:${fy}`;
     await tx.$executeRaw`
       INSERT INTO document_sequences (key, "lastValue", "highestIssued", "updatedAt")
-      VALUES (${key}, ${n}, ${n}, now() AT TIME ZONE 'UTC')
+      VALUES (${key}, ${n}, ${n}, now())
       ON CONFLICT (key) DO UPDATE
         SET "lastValue" = GREATEST(document_sequences."lastValue", EXCLUDED."lastValue"),
             "highestIssued" = GREATEST(document_sequences."highestIssued", EXCLUDED."highestIssued"),
-            "updatedAt" = now() AT TIME ZONE 'UTC'`;
+            "updatedAt" = now()`;
     return cnNo;
   }
 
@@ -687,9 +808,7 @@ export class CreditNotesService {
       cashRefunded = note.total;
       settled = `${formatInr(note.total)} paid back in cash from office cash (now ${formatInr(balance)}); outstanding unchanged`;
     } else {
-      const taken = note.orderId
-        ? await this.reduceBills(tx, { companyId: note.companyId, customerId: note.customerId, orderId: note.orderId, pending: { gt: 0 } }, note.total)
-        : [];
+      const taken = note.orderId ? await this.reduceBills(tx, note, Prisma.sql`AND "orderId" = ${note.orderId}`, note.total) : [];
       if (taken.length > 0) {
         await tx.creditNoteAllocation.createMany({
           data: taken.map((a) => ({ creditNoteId: note.id, billId: a.billId, ref: a.ref, amount: a.amount, source: CreditAllocationSource.ISSUE, createdBy: user.id })),
@@ -718,9 +837,15 @@ export class CreditNotesService {
     return issued;
   }
 
-  /** Takes up to `amount` off the matching bills, oldest first. The bills are locked, so a collection racing this waits. */
-  private async reduceBills(tx: Tx, where: Prisma.CustomerBillWhereInput, amount: Prisma.Decimal) {
-    const found = await tx.customerBill.findMany({ where, select: { id: true }, take: MAX_ROWS });
+  /**
+   * Takes up to `amount` off the customer's open bills (`only` those), oldest first, MAX_ROWS of them at most. The bills are locked,
+   * so a collection racing this waits. The condition pending > 0 is written out: the partial index of a customer's open bills.
+   */
+  private async reduceBills(tx: Tx, note: Pick<CreditNote, 'companyId' | 'customerId'>, only: Prisma.Sql, amount: Prisma.Decimal) {
+    const found = await tx.$queryRaw<{ id: string }[]>`
+      SELECT id FROM customer_bills
+       WHERE "customerId" = ${note.customerId} AND "companyId" = ${note.companyId} AND pending > 0 ${only}
+       ORDER BY "billDate", ref, id LIMIT ${MAX_ROWS}`;
     if (found.length === 0) return [];
     const ids = found.map((b) => b.id).sort();
     await tx.$queryRaw`SELECT id FROM customer_bills WHERE id IN (${Prisma.join(ids)}) ORDER BY id FOR UPDATE`;
@@ -863,8 +988,12 @@ export class CreditNotesService {
       if (n.refundCash) refunds = refunds.plus(n.total);
       for (const l of n.lines) {
         if (!l.orderItemId) continue;
-        const row = byLine.get(l.orderItemId) ?? { qty: ZERO, value: ZERO };
-        byLine.set(l.orderItemId, { qty: row.qty.plus(l.qty ?? ZERO), value: row.value.plus(l.taxableAmount) });
+        const row = byLine.get(l.orderItemId) ?? NOTHING_TAKEN;
+        byLine.set(l.orderItemId, {
+          qty: row.qty.plus(l.qty ?? ZERO),
+          returned: row.returned.plus(l.qty === null ? ZERO : l.taxableAmount),
+          value: row.value.plus(l.taxableAmount),
+        });
       }
     }
     return { byLine, total, refunds };
@@ -951,7 +1080,7 @@ export class CreditNotesService {
       hsnCode: l.hsnCode,
       orderItemId: l.orderItemId,
       qty: l.qty === null ? null : Number(l.qty),
-      rate: l.rate === null ? null : toNumber(l.rate),
+      rate: l.rate === null ? null : priceNumber(l.rate),
       gstRate: toNumber(l.gstRate),
       taxableAmount: toNumber(l.taxableAmount),
       cgstAmount: toNumber(l.cgstAmount),
@@ -1039,9 +1168,12 @@ export class CreditNotesService {
     const [names, documents, open] = await Promise.all([
       this.staff.namesOf(rows.flatMap((r) => [r.createdBy, r.decidedBy ?? '', r.reversedBy ?? ''])),
       this.settings.creditNoteDocuments(rows.filter((r) => r.cnNo).map((r) => r.id)),
-      this.prisma.customerBill.groupBy({ by: ['customerId'], where: { companyId, customerId: { in: customerIds }, pending: { gt: 0 } } }),
+      // One probe a customer of the partial index of open bills
+      this.prisma.$queryRaw<{ id: string }[]>`
+        SELECT c.id FROM unnest(${customerIds}::text[]) AS c(id)
+         WHERE EXISTS (SELECT 1 FROM customer_bills b WHERE b."customerId" = c.id AND b."companyId" = ${companyId} AND b.pending > 0)`,
     ]);
-    const withOpen = new Set(open.map((o) => o.customerId));
+    const withOpen = new Set(open.map((o) => o.id));
     return rows.map((r) => this.toView(r, names, documents.get(r.id) ?? null, withOpen.has(r.customerId)));
   }
 

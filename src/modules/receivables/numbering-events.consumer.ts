@@ -50,10 +50,10 @@ export class NumberingEventsConsumer implements OnApplicationBootstrap, OnModule
     const issued = event.tallyCutover ? last : 0;
     await this.prisma.$executeRaw`
       INSERT INTO document_sequences (key, "lastValue", "highestIssued", "updatedAt")
-      VALUES (${key}, ${last}, ${issued}, now() AT TIME ZONE 'UTC')
+      VALUES (${key}, ${last}, ${issued}, now())
       ON CONFLICT (key) DO UPDATE
         SET "highestIssued" = GREATEST(document_sequences."highestIssued", EXCLUDED."highestIssued"),
             "lastValue" = GREATEST(document_sequences."highestIssued", EXCLUDED."highestIssued", ${last}),
-            "updatedAt" = now() AT TIME ZONE 'UTC'`;
+            "updatedAt" = now()`;
   }
 }

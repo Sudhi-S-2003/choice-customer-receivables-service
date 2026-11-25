@@ -8,8 +8,11 @@ import {
   KAFKA_TOPICS,
 } from '../../common/constants/business.constants';
 import { dec, formatInr, toNumber, ZERO } from '../../common/utils/money.util';
-import { businessDate, daysOverdue } from '../../common/utils/date.util';
+import { inChunks, MAX_BINDS } from '../../common/dto/bounded-list';
+import { businessToday, fromDbDate, InstantLike } from '../../common/utils/date.util';
+import { AGE_BUCKETS, AgeBucket, ageBucket, ageingBuckets, daysOverdue } from './ageing.util';
 import { ComplianceSettingsReaderService, CreditRules } from '../../infrastructure/readers/compliance-settings-reader.service';
+import { cycleOf } from './credit-terms.rules';
 
 export type StandingStage = 'GOOD' | 'WARN' | 'BLOCK';
 
@@ -17,11 +20,58 @@ export interface BillFacts {
   id: string;
   customerId: string;
   ref: string;
+  // A DATE column: UTC midnight of the bill's business date (the invoice date, or the opening file's date)
   billDate: Date;
+  // A DATE column: UTC midnight of the business date it falls due
   dueDate: Date;
   amount: Prisma.Decimal;
   pending: Prisma.Decimal;
   orderId: string | null;
+}
+
+/** What all of a customer's open bills come to, aged on today's business date. */
+export interface OpenTotals {
+  count: number;
+  overdueAmount: Prisma.Decimal;
+  /** The bill longest past due, null when none is. */
+  oldestOverdue: { ref: string; days: number } | null;
+  buckets: { key: AgeBucket; label: string; amount: number; bills: number }[];
+  /** Sum of pending x days past due: weights old money more than new. */
+  riskScore: number;
+}
+
+/**
+ * A customer's open bills: the oldest by bill date, at most MAX_BILLS_OF_ONE for one customer and MAX_BILLS_IN_LIST each for a page of
+ * them. totals is null when those are all of its open bills (they are worked out from them), else what PostgreSQL summed over all.
+ */
+export interface OpenBills {
+  bills: BillFacts[];
+  totals: OpenTotals | null;
+}
+
+export const MAX_BILLS_OF_ONE = 1_000;
+export const MAX_BILLS_IN_LIST = 100;
+
+/** The figures of some open bills, when those are all of a customer's. */
+function totalsOf(aged: AgedBill[]): OpenTotals {
+  const overdue = aged.filter((b) => b.overdueDays > 0);
+  const oldest = overdue.reduce<AgedBill | null>((o, b) => (!o || b.overdueDays > o.overdueDays ? b : o), null);
+  return {
+    count: aged.length,
+    overdueAmount: overdue.reduce((acc, b) => acc.plus(b.pending), ZERO),
+    oldestOverdue: oldest && { ref: oldest.ref, days: oldest.overdueDays },
+    buckets: ageingBuckets(aged),
+    riskScore: toNumber(aged.reduce((acc, b) => acc.plus(dec(b.pending).times(b.overdueDays)), ZERO)),
+  };
+}
+
+const openOf = (bills: BillFacts[] | OpenBills): OpenBills => (Array.isArray(bills) ? { bills, totals: null } : bills);
+
+/** A customer's open bills aged, oldest first, with the figures of all of them. */
+export function agedOpen(open: BillFacts[] | OpenBills | undefined, now: InstantLike = new Date()): { bills: AgedBill[]; totals: OpenTotals } {
+  const { bills, totals } = openOf(open ?? []);
+  const aged = ageBills(bills, now);
+  return { bills: aged, totals: totals ?? totalsOf(aged) };
 }
 
 export interface AgedBill {
@@ -32,7 +82,7 @@ export interface AgedBill {
   amount: number;
   pending: number;
   orderId: string | null;
-  /** Days past the due date (0 when not yet due). */
+  /** Days past the due date: 0 when due today or later, 1 when it was due yesterday. */
   overdueDays: number;
 }
 
@@ -52,21 +102,23 @@ export interface CreditStanding {
   availableAfter: number;
   /** null when money is owed with no limit at all (the demo's Infinity, which JSON cannot carry). */
   utilisationPct: number | null;
+  /** The oldest open bills, and how many there are in all. */
   bills: AgedBill[];
+  billsTotal: number;
 }
 
 type CreditCustomer = { creditLimit: Prisma.Decimal; currentOutstanding: Prisma.Decimal };
 
 /** Oldest bill first. */
-export function ageBills(bills: BillFacts[], now: Date = new Date()): AgedBill[] {
+export function ageBills(bills: BillFacts[], now: InstantLike = new Date()): AgedBill[] {
   return bills
     .filter((b) => b.pending.gt(0))
     .sort((a, b) => a.billDate.getTime() - b.billDate.getTime() || a.ref.localeCompare(b.ref))
     .map((b) => ({
       id: b.id,
       ref: b.ref,
-      billDate: businessDate(b.billDate),
-      dueDate: businessDate(b.dueDate),
+      billDate: fromDbDate(b.billDate),
+      dueDate: fromDbDate(b.dueDate),
       amount: toNumber(b.amount),
       pending: toNumber(b.pending),
       orderId: b.orderId,
@@ -82,18 +134,16 @@ export function ageBills(bills: BillFacts[], now: Date = new Date()): AgedBill[]
  */
 export function assessCredit(
   customer: CreditCustomer,
-  allBills: BillFacts[],
+  open: BillFacts[] | OpenBills,
   rules: CreditRules,
   orderAmount: Prisma.Decimal,
   paymentMode: string | null,
   now: Date = new Date(),
 ): CreditStanding {
-  const bills = ageBills(allBills, now);
+  const { bills, totals } = agedOpen(open, now);
   const applies = paymentMode === 'CREDIT';
-  const overdue = bills.filter((b) => b.overdueDays > 0);
-  const overdueAmount = overdue.reduce((acc, b) => acc.plus(b.pending), ZERO);
-  const oldest = overdue.reduce<AgedBill | null>((o, b) => (!o || b.overdueDays > o.overdueDays ? b : o), null);
-  const oldestOverdueDays = oldest?.overdueDays ?? 0;
+  const { overdueAmount, oldestOverdue: oldest } = totals;
+  const oldestOverdueDays = oldest?.days ?? 0;
   const limit = customer.creditLimit;
   const projected = customer.currentOutstanding.plus(applies ? orderAmount : ZERO);
   const pct = limit.gt(0) ? projected.times(100).div(limit).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP) : null;
@@ -125,11 +175,12 @@ export function assessCredit(
     availableAfter: toNumber(limit.minus(projected)),
     utilisationPct: pct !== null ? toNumber(pct) : projected.gt(0) ? null : 0,
     bills,
+    billsTotal: totals.count,
   };
 }
 
 /** Standing before any new order. Cash-only accounts are never blocked by it. */
-export function standingOf(customer: CreditCustomer, bills: BillFacts[], rules: CreditRules): CreditStanding {
+export function standingOf(customer: CreditCustomer, bills: BillFacts[] | OpenBills, rules: CreditRules): CreditStanding {
   return assessCredit(customer, bills, rules, ZERO, customer.creditLimit.gt(0) ? 'CREDIT' : null);
 }
 
@@ -151,23 +202,67 @@ export class CreditStandingService {
   }
 
   /**
-   * The open bills of a page of customers. Bounded by the page: a customer's open bills are few. Raw SQL with the literal
-   * "pending" > 0, so the partial index customer_bills_customerId_open_idx serves it in any plan (a bound "pending" > $n under
-   * a generic plan cannot prove the index's predicate, and would fall back to the full ("customerId", "dueDate") index).
+   * The open bills of one customer, or of a page of them: for each the oldest, read in order from the partial index of the customer's
+   * open bills by bill date (one more than is kept, to know whether there are more; the customer is a range and in the order, so
+   * that index alone gives it: by equality the planner reads all of a customer's few bills by a smaller index and sorts them). Only a customer with more has all of its open bills read, summed by PostgreSQL. Raw SQL with the literal pending > 0: a bound pending > $n cannot prove the index's condition in
+   * a generic plan, and would read the settled bills too. A customer with no open bill is not in the answer.
    */
-  async loadOpenBills(customerIds: string[], db: Prisma.TransactionClient = this.prisma): Promise<Map<string, BillFacts[]>> {
-    const result = new Map<string, BillFacts[]>();
-    if (customerIds.length === 0) return result;
-    const bills = await db.$queryRaw<BillFacts[]>`
-      SELECT id, "customerId", ref, "billDate", "dueDate", amount, pending, "orderId"
-        FROM customer_bills
-       WHERE "customerId" = ANY(${customerIds}::text[]) AND pending > 0`;
+  async loadOpenBills(customerIds: string[], db: Prisma.TransactionClient = this.prisma): Promise<Map<string, OpenBills>> {
+    const result = new Map<string, OpenBills>();
+    const most = customerIds.length === 1 ? MAX_BILLS_OF_ONE : MAX_BILLS_IN_LIST;
+    const bills = await inChunks([...new Set(customerIds)], (ids) => db.$queryRaw<BillFacts[]>`
+      SELECT b.id, b."customerId", b.ref, b."billDate", b."dueDate", b.amount, b.pending, b."orderId"
+        FROM unnest(${ids}::text[]) AS c(id)
+       CROSS JOIN LATERAL (
+         SELECT * FROM customer_bills WHERE "customerId" >= c.id AND "customerId" <= c.id AND pending > 0 ORDER BY "customerId", "billDate", id LIMIT ${most + 1}
+       ) b`, MAX_BINDS);
     for (const b of bills) {
-      const list = result.get(b.customerId);
-      if (list) list.push(b);
-      else result.set(b.customerId, [b]);
+      const open = result.get(b.customerId);
+      if (open) open.bills.push(b);
+      else result.set(b.customerId, { bills: [b], totals: null });
+    }
+    const more = [...result].filter(([, open]) => open.bills.length > most);
+    if (more.length > 0) {
+      const totals = await this.openTotals(more.map(([id]) => id), db);
+      for (const [id, open] of more) {
+        open.bills.sort((a, b) => a.billDate.getTime() - b.billDate.getTime() || (a.id < b.id ? -1 : 1));
+        open.bills.length = most;
+        open.totals = totals.get(id) ?? null;
+      }
     }
     return result;
+  }
+
+  /** What every open bill of these customers comes to: reads them all. Ages and buckets as ageing.util.ts counts them. */
+  private async openTotals(customerIds: string[], db: Prisma.TransactionClient): Promise<Map<string, OpenTotals>> {
+    const today = businessToday();
+    const rows = await inChunks(customerIds, (ids) => db.$queryRaw<{ customerId: string; days: number; ref: string; bills: number; amount: Prisma.Decimal }[]>`
+      SELECT "customerId", GREATEST(${today}::date - "dueDate", 0) AS days, (array_agg(ref ORDER BY "billDate", ref))[1] AS ref, COUNT(*)::int AS bills, SUM(pending) AS amount
+        FROM customer_bills
+       WHERE "customerId" = ANY(${ids}::text[]) AND pending > 0
+       GROUP BY 1, 2`, MAX_BINDS);
+    const byCustomer = new Map<string, typeof rows>();
+    for (const r of rows) byCustomer.set(r.customerId, [...(byCustomer.get(r.customerId) ?? []), r]);
+    return new Map(
+      [...byCustomer].map(([id, days]): [string, OpenTotals] => {
+        const overdue = days.filter((d) => Number(d.days) > 0);
+        const oldest = overdue.reduce<(typeof days)[number] | null>((o, d) => (!o || Number(d.days) > Number(o.days) ? d : o), null);
+        const sum = (of: typeof days) => of.reduce((acc, d) => acc.plus(d.amount), ZERO);
+        return [
+          id,
+          {
+            count: days.reduce((n, d) => n + Number(d.bills), 0),
+            overdueAmount: sum(overdue),
+            oldestOverdue: oldest && { ref: oldest.ref, days: Number(oldest.days) },
+            buckets: AGE_BUCKETS.map((b) => {
+              const within = days.filter((d) => ageBucket(Number(d.days)) === b.key);
+              return { ...b, amount: toNumber(sum(within)), bills: within.reduce((n, d) => n + Number(d.bills), 0) };
+            }),
+            riskScore: toNumber(days.reduce((acc, d) => acc.plus(dec(d.amount).times(Number(d.days))), ZERO)),
+          },
+        ];
+      }),
+    );
   }
 
   /**
@@ -201,8 +296,11 @@ export class CreditStandingService {
         customerType: customer.customerType,
         gstin: customer.gstin,
         stateCode: customer.stateCode,
-        defaultPriceLevel: customer.defaultPriceLevel,
+        priceLevelId: customer.priceLevelId,
+        priceLevelCode: customer.priceLevelCode,
         creditDays: customer.creditDays,
+        creditCycle: cycleOf(customer.creditCycle),
+        active: customer.active,
       },
       orderAmount: toNumber(amount),
       creditLimit: toNumber(customer.creditLimit),

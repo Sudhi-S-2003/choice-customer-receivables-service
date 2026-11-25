@@ -1,5 +1,8 @@
 FROM node:26-alpine AS builder
 
+# Every service and the database run in UTC (P9); the code never reads the machine's zone anyway
+ENV TZ=UTC
+
 RUN apk add --no-cache openssl
 
 WORKDIR /app
@@ -15,6 +18,8 @@ RUN npx prisma generate
 RUN npm run build
 
 FROM node:26-alpine AS runner
+
+ENV TZ=UTC
 
 RUN apk add --no-cache openssl
 

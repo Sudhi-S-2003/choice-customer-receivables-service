@@ -1,0 +1,3 @@
+# The shared date case files are compared byte for byte (P9): LF in every checkout
+test/fixtures/dates.golden.json text eol=lf
+test/fixtures/due-dates.golden.json text eol=lf

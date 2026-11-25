@@ -11,6 +11,8 @@ export interface ConsumerOptions {
   groupId: string;
   topics: string[];
   eachMessage: EachMessageHandler;
+  /** A group with no place kept yet starts at the oldest message, not the newest: for work that may be repeated. */
+  fromBeginning?: boolean;
 }
 
 /**
@@ -33,7 +35,7 @@ export class RetryingConsumer {
 
   async start(): Promise<void> {
     if (this.stopping) return;
-    const { topics, eachMessage } = this.options;
+    const { topics, eachMessage, fromBeginning = false } = this.options;
     let consumer: Consumer | undefined;
     try {
       const created = this.create();
@@ -47,7 +49,7 @@ export class RetryingConsumer {
         if (!payload.restart && this.consumer === created) this.retryLater(payload.error);
       });
       await created.connect();
-      await created.subscribe({ topics, fromBeginning: false });
+      await created.subscribe({ topics, fromBeginning });
       // stop() may have run while connect or subscribe was waiting on the broker
       if (this.stopping) {
         await created.disconnect().catch(() => undefined);

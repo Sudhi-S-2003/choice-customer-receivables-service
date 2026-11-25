@@ -1,10 +1,17 @@
-import { CustomerChannel, PriceLevel } from '@prisma/client';
+import { CustomerChannel } from '@prisma/client';
 
 /**
  * Choice ERP Customer & Receivables business constants.
  * The thresholds below are only the fallback when compliance's v_system_settings cannot be read (see .env.example):
  * the supervisor's values on PUT /compliance/settings are the ones in force.
  */
+
+/**
+ * A cash customer's terms: what a new customer gets from someone without customer:credit_terms_manage (D-C2), and what
+ * POST /customers and a new import row take when the credit fields are left out. 0 days is the web client's default for a
+ * new customer (CustomerMaster.tsx) and the seed's cash accounts' (walk-in); the column itself has no default.
+ */
+export const CASH_CUSTOMER_TERMS = { creditLimit: 0, creditDays: 0, creditCycle: null } as const;
 
 export const CREDIT_RULES = {
   // Utilisation % at which a customer moves to WARN
@@ -31,11 +38,6 @@ export const CASH_RULES = {
   MD_CASH_LEDGER: process.env.MD_CASH_LEDGER ?? 'CASH TAKEN BY MD',
 } as const;
 
-// Business day boundaries (Asia/Kolkata = UTC+05:30)
-export const BUSINESS_TZ_OFFSET_MINUTES = Number(
-  process.env.BUSINESS_TIMEZONE_OFFSET_MINUTES ?? 330,
-);
-
 // Sister legal entities on the platform (AGENT.md §3.6)
 export const COMPANIES = ['CTL', 'FS'];
 export const DEFAULT_COMPANY = 'CTL';
@@ -56,18 +58,40 @@ export const UNASSIGNED_OWNER = 'UNASSIGNED';
 
 export const CHANNEL_LABEL: Record<CustomerChannel, string> = { INSTITUTIONAL: 'Institutional', RETAIL: 'Retail', LULU: 'Lulu' };
 
-export const LEVEL_LABEL: Record<PriceLevel, string> = { INSTITUTIONAL: 'Institutional', CASH_AND_CARRY: 'Cash & Carry', RETAIL: 'Retail', LULU: 'Lulu (S)', MRP: 'MRP' };
 
 export const CUSTOMER_AUDIT_ACTIONS = {
   CHANNEL_CHANGED: 'CUSTOMER_CHANNEL_CHANGED',
   OWNER_CHANGED: 'CUSTOMER_OWNER_CHANGED',
   OWNER_STAFF_LINKED: 'OWNER_STAFF_LINKED',
+  // The collection owner master (P6 M1): create, every field change (a rename, a Tally group, a title), deactivate, reactivate
+  OWNER_CREATED: 'OWNER_CREATED',
+  OWNER_UPDATED: 'OWNER_UPDATED',
+  OWNER_DEACTIVATED: 'OWNER_DEACTIVATED',
+  OWNER_REACTIVATED: 'OWNER_REACTIVATED',
+  // The sister company mark: PUT /customers/:id/sister-company, with its reason (P6 M3)
+  SISTER_COMPANY_CHANGED: 'CUSTOMER_SISTER_COMPANY_CHANGED',
   CUSTOMER_PRICE_SET: 'CUSTOMER_PRICE_SET',
   CUSTOMER_PRICE_REMOVED: 'CUSTOMER_PRICE_REMOVED',
+  // P6e: a file of one customer's prices; a customer's wider rules; what the price jobs worked out, one line a rule or base change
+  CUSTOMER_PRICES_IMPORTED: 'CUSTOMER_PRICES_IMPORTED',
+  PRICE_RULE_ADDED: 'CUSTOMER_PRICE_RULE_ADDED',
+  PRICE_RULE_CHANGED: 'CUSTOMER_PRICE_RULE_CHANGED',
+  PRICE_RULE_DEACTIVATED: 'CUSTOMER_PRICE_RULE_DEACTIVATED',
+  PRICE_RULE_REACTIVATED: 'CUSTOMER_PRICE_RULE_REACTIVATED',
+  PRICES_RECALCULATED: 'CUSTOMER_PRICES_RECALCULATED',
   OPENING_IMPORTED: 'OPENING_IMPORTED',
   GO_LIVE_MARKED: 'GO_LIVE_MARKED',
   CUSTOMER_EMAIL_CHANGED: 'CUSTOMER_EMAIL_CHANGED',
+  // Credit days, cycle or limit: PUT /customers/:id/credit-terms (with its reason), or an edit or import by a holder of
+  // customer:credit_terms_manage
   CREDIT_TERMS_CHANGED: 'CUSTOMER_CREDIT_TERMS_CHANGED',
+  // customer:pricing_manage
+  PRICE_LEVEL_CHANGED: 'CUSTOMER_PRICE_LEVEL_CHANGED',
+  // The minimum shelf life a batch must have left for this customer: PUT /customers/:id/shelf-life, with its reason (A7)
+  SHELF_LIFE_CHANGED: 'CUSTOMER_SHELF_LIFE_CHANGED',
+  // M3: POST /customers/:id/deactivate and /reactivate, each with its reason
+  CUSTOMER_DEACTIVATED: 'CUSTOMER_DEACTIVATED',
+  CUSTOMER_REACTIVATED: 'CUSTOMER_REACTIVATED',
   // The customer master (customers.service.ts, customer-import.service.ts)
   CUSTOMER_CREATED: 'CUSTOMER_CREATED',
   CUSTOMER_EDITED: 'CUSTOMER_EDITED',
@@ -100,12 +124,23 @@ export const CUSTOMER_AUDIT_ACTIONS = {
   OFFICE_CASH_FROM_TALLY: 'OFFICE_CASH_FROM_TALLY',
 } as const;
 
-// Plain strings on purpose: defaultPriceLevel is a String column. MRP is the item's MRP; the others are price lists.
-export const MRP_PRICE_LEVEL = 'MRP';
-export const PRICE_LEVELS = Object.values(PriceLevel);
+// P6e: a customer's active wider rules, and the own prices one file may hold
+export const MAX_ACTIVE_RULES = 200;
+export const MAX_PRICE_FILE_ROWS = 5_000;
 
-// The most CustomerPrice.unitPrice (Decimal(12, 2)) can hold
-export const MAX_UNIT_PRICE = 9999999999.99;
+/** This service's background jobs (background-jobs.md): job_runs.job. */
+export const JOBS = {
+  PRICE_REFRESH: 'customer-price-refresh',
+  PRICE_DAILY: 'customer-price-daily',
+  // Not a job: the gate of the alert that says the price refreshes wait too long, one run an hour at most
+  PRICE_LATE: 'customer-price-late',
+} as const;
+
+// Fallback only, when compliance's v_system_settings cannot be read: the value in force is its rateAlertPct
+export const RATE_ALERT_PCT = Number(process.env.RATE_ALERT_PCT ?? 10);
+
+// The most an order line's rate may be: a customer's price above it could not be billed
+export const MAX_UNIT_PRICE = 99_999_999.99;
 
 export const RECEIPT_CONTEXT = {
   COUNTER: 'COUNTER',
@@ -141,6 +176,14 @@ export const KAFKA_EVENTS = {
   COUNTER_CLOSED: 'choice.customer.counter_closed',
   OFFICE_CASH_POSTED: 'choice.customer.office_cash_posted',
   CREDIT_LIMIT_BREACHED: 'choice.customer.credit_limit_breached',
+  CUSTOMER_PRICE_CHANGED: 'choice.customer.customer_price_changed',
+  // P6e: one note of a base price that moved customers' prices by rateAlertPct or more
+  CUSTOMER_PRICES_MOVED: 'choice.customer.customer_prices_moved',
+  // Inventory's, for the price jobs; and order-sales': an order found a saved price behind its base price
+  LIST_PRICE_CHANGED: 'choice.inventory.list_price_changed',
+  ITEMS_CHANGED: 'choice.inventory.items_changed',
+  PRICE_LEVEL_CHANGED: 'choice.inventory.price_level_changed',
+  CUSTOMER_PRICE_STALE: 'choice.order.customer_price_stale',
   TRIP_RELEASED: 'choice.logistics.trip_released',
   DELIVERED: 'choice.logistics.delivered',
   ORDER_CHARGED_TO_ACCOUNT: 'choice.order.charged_to_account',
@@ -176,6 +219,24 @@ export const ERROR_CODES = {
   CUSTOMER_CODE_EXISTS: 'CUSTOMER_CODE_EXISTS',
   GSTIN_STATE_MISMATCH: 'GSTIN_STATE_MISMATCH',
   CUSTOMER_PRICE_NOT_FOUND: 'CUSTOMER_PRICE_NOT_FOUND',
+  // P6e: rows of a save that changed since they were read; levels; a customer's rules
+  PRICES_CHANGED: 'PRICES_CHANGED',
+  // A price dated ahead while the customer has one of its own in force: it would take its place today
+  FUTURE_PRICE: 'FUTURE_PRICE',
+  // A customer's price level from someone without customer:pricing_manage
+  PRICE_LEVEL_NOT_ALLOWED: 'PRICE_LEVEL_NOT_ALLOWED',
+  PRICE_LEVEL_NOT_FOUND: 'PRICE_LEVEL_NOT_FOUND',
+  LEVEL_INACTIVE: 'LEVEL_INACTIVE',
+  BASE_HAS_NO_PRICE: 'BASE_HAS_NO_PRICE',
+  RULE_NOT_FOUND: 'RULE_NOT_FOUND',
+  RULE_OVERLAP: 'RULE_OVERLAP',
+  RULES_FULL: 'RULES_FULL',
+  SCOPE_NOT_FOUND: 'SCOPE_NOT_FOUND',
+  INVALID_PRICE: 'INVALID_PRICE',
+  INVALID_DATE_RANGE: 'INVALID_DATE_RANGE',
+  REFRESH_NOT_FOUND: 'REFRESH_NOT_FOUND',
+  JOB_RUN_NOT_FOUND: 'JOB_RUN_NOT_FOUND',
+  NOT_PARKED: 'NOT_PARKED',
   DOWNSTREAM_UNAVAILABLE: 'DOWNSTREAM_UNAVAILABLE',
   INVALID_ID: 'INVALID_ID',
   ITEM_NOT_FOUND: 'ITEM_NOT_FOUND',
@@ -206,10 +267,28 @@ export const ERROR_CODES = {
   INVALID_HANDOVER_RECEIPTS: 'INVALID_HANDOVER_RECEIPTS',
   INVALID_COMPANY: 'INVALID_COMPANY',
   OWNER_NOT_FOUND: 'OWNER_NOT_FOUND',
+  // P6 M1: another owner of the book has this name (spaces and case aside); another has this Tally group; Tally's own group
+  NAME_TAKEN: 'NAME_TAKEN',
+  TALLY_GROUP_TAKEN: 'TALLY_GROUP_TAKEN',
+  TALLY_GROUP_RESERVED: 'TALLY_GROUP_RESERVED',
+  // ... active customers belong to it; and it is inactive, so it takes no customer, staff link or reactivated customer
+  OWNER_IN_USE: 'OWNER_IN_USE',
+  OWNER_INACTIVE: 'OWNER_INACTIVE',
+  // P6 M3: a deactivated customer takes no new price, and no sister mark; order-sales refuses it more
+  CUSTOMER_INACTIVE: 'CUSTOMER_INACTIVE',
+  // The sister mark: one customer per sister company in a book, and never the book's own company
+  SISTER_CUSTOMER_TAKEN: 'SISTER_CUSTOMER_TAKEN',
+  SISTER_SELF: 'SISTER_SELF',
   COUNTER_RECEIPT_MISMATCH: 'COUNTER_RECEIPT_MISMATCH',
   RECEIPT_NOT_FOUND: 'RECEIPT_NOT_FOUND',
   SISTER_CHANNEL: 'SISTER_CHANNEL',
   SISTER_OWNER: 'SISTER_OWNER',
+  // The sister company's own ledger keeps its credit terms (S2)
+  SISTER_TERMS: 'SISTER_TERMS',
+  // ... and takes no minimum shelf life (A7)
+  SISTER_SHELF_LIFE: 'SISTER_SHELF_LIFE',
+  // A change of credit days, cycle or limit from someone without customer:credit_terms_manage (D-C2)
+  CREDIT_TERMS_NOT_ALLOWED: 'CREDIT_TERMS_NOT_ALLOWED',
   STAFF_LINKED: 'STAFF_LINKED',
   STAFF_NOT_FOUND: 'STAFF_NOT_FOUND',
   EMPTY_FILE: 'EMPTY_FILE',
@@ -217,6 +296,10 @@ export const ERROR_CODES = {
   TOO_MANY_ROWS: 'TOO_MANY_ROWS',
   ROWS_REFUSED: 'ROWS_REFUSED',
   RANGE_TOO_LARGE: 'RANGE_TOO_LARGE',
+  // A list narrowed by a filter in an order that filter has no index for (common/dto/list-plan.ts)
+  SORT_NOT_SUPPORTED: 'SORT_NOT_SUPPORTED',
+  // A search that matches too many customers to read one at a time, and nothing else narrows the list (GET /receivables/receipts)
+  SEARCH_TOO_BROAD: 'SEARCH_TOO_BROAD',
   NO_CHANGES: 'NO_CHANGES',
   INVALID_ROWS: 'INVALID_ROWS',
   OPENING_BLOCKED: 'OPENING_BLOCKED',

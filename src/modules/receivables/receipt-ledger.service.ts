@@ -8,12 +8,15 @@ import {
 } from '../../common/constants/business.constants';
 import { OutboxService } from '../../infrastructure/messaging/outbox.service';
 import { dec, formatInr, toNumber, ZERO } from '../../common/utils/money.util';
-import { financialYearLabel } from '../../common/utils/date.util';
+import { fromDbDate, toDbDate } from '../../common/utils/date.util';
+import { documentNumberYear } from '../../common/utils/document-sequence.util';
 import { PaymentComponentDto } from './dto/receivables.dto';
 
 type Tx = Prisma.TransactionClient;
 
 const OVERPAYMENT_EPS = new Prisma.Decimal('0.004');
+/** An open bill a payment can take from. */
+type OpenBill = { id: string; ref: string; billDate: Date; pending: Prisma.Decimal };
 
 export interface BillAllocationPlan {
   billId: string;
@@ -44,6 +47,8 @@ export interface MintReceiptInput {
   createdAt?: Date;
   sourceRequestId?: string;
   tally?: { tallyMasterId: number; tallyVoucherNo: string | null; tallyBroughtInAt: Date; tallyBroughtInBy: string };
+  /** A Tally bring-in only: the number already settled (Tally's, kept by broughtInNo); otherwise the series' next is taken. */
+  receiptNo?: string;
 }
 
 export type MintedReceipt = Prisma.ReceiptGetPayload<{
@@ -91,10 +96,7 @@ export class ReceiptLedgerService {
     if (req.amount.lte(0)) {
       throw new BadRequestException({ error: ERROR_CODES.NO_AMOUNT, message: 'Enter the amount received.' });
     }
-    const targets = await tx.customerBill.findMany({
-      where: { customerId: req.customerId, pending: { gt: 0 }, ...(req.billIds ? { id: { in: req.billIds } } : {}) },
-      orderBy: [{ billDate: 'asc' }, { ref: 'asc' }],
-    });
+    const targets = req.billIds ? await this.selectedBills(tx, req.customerId, req.billIds) : await this.oldestBills(tx, req.customerId, req.amount);
     if (req.billIds && targets.length !== new Set(req.billIds).size) {
       throw new BadRequestException({
         error: ERROR_CODES.BILL_NOT_OPEN,
@@ -141,25 +143,47 @@ export class ReceiptLedgerService {
     return plan;
   }
 
+  /** The chosen bills that are open, oldest first: at most 1,000 of them (RecordCollectionDto.billIds). */
+  private selectedBills(tx: Tx, customerId: string, billIds: string[]): Promise<OpenBill[]> {
+    return tx.$queryRaw<OpenBill[]>`
+      SELECT id, ref, "billDate", pending FROM customer_bills
+       WHERE id = ANY(${billIds}::text[]) AND "customerId" = ${customerId} AND pending > 0
+       ORDER BY "billDate", ref, id LIMIT ${billIds.length}`;
+  }
+
+  /**
+   * The customer's open bills, oldest first, as far as the amount reaches, and all of them when it is more: one read of one customer's
+   * open bills (pending > 0 is written out: the partial index of them, which a value the client sends cannot prove), of which only
+   * the bills the payment takes from come back.
+   */
+  private oldestBills(tx: Tx, customerId: string, amount: Prisma.Decimal): Promise<OpenBill[]> {
+    return tx.$queryRaw<OpenBill[]>`
+      SELECT id, ref, "billDate", pending
+        FROM (SELECT id, ref, "billDate", pending, SUM(pending) OVER (ORDER BY "billDate", ref, id) - pending AS before
+                FROM customer_bills WHERE "customerId" = ${customerId} AND pending > 0) open
+       WHERE before < ${amount.toFixed(2)}::numeric
+       ORDER BY "billDate", ref, id`;
+  }
+
   /**
    * Atomically issues the next receipt number of this company's book for the current financial year, e.g. RCT-00044/26-27.
    */
   async nextReceiptNo(tx: Tx, companyId: string): Promise<string> {
-    const fy = financialYearLabel();
+    const fy = documentNumberYear();
     const key = `${DOCUMENT_SERIES.RECEIPT}:${companyId}:${fy}`;
     const rows = await tx.$queryRaw<{ issued: number }[]>`
       INSERT INTO document_sequences (key, "lastValue", "highestIssued", "updatedAt")
-      VALUES (${key}, 1, 1, now() AT TIME ZONE 'UTC')
+      VALUES (${key}, 1, 1, now())
       ON CONFLICT (key) DO UPDATE
         SET "lastValue" = document_sequences."lastValue" + 1,
             "highestIssued" = document_sequences."lastValue" + 1,
-            "updatedAt" = now() AT TIME ZONE 'UTC'
+            "updatedAt" = now()
       RETURNING "lastValue" AS issued`;
     return `${DOCUMENT_SERIES.RECEIPT}-${String(rows[0].issued).padStart(5, '0')}/${fy}`;
   }
 
   async mint(tx: Tx, input: MintReceiptInput): Promise<MintedReceipt> {
-    const receiptNo = await this.nextReceiptNo(tx, input.companyId);
+    const receiptNo = input.receiptNo ?? (await this.nextReceiptNo(tx, input.companyId));
     return tx.receipt.create({
       data: {
         receiptNo,
@@ -182,7 +206,8 @@ export class ReceiptLedgerService {
             amount: dec(c.amount),
             reference: c.reference ?? null,
             bankName: c.bankName ?? null,
-            chequeDate: c.chequeDate ? new Date(c.chequeDate) : null,
+            // A business date (YYYY-MM-DD): the day written on the cheque
+            chequeDate: c.chequeDate ? toDbDate(c.chequeDate) : null,
             photoUrl: c.photoUrl ?? null,
           })),
         },
@@ -245,7 +270,7 @@ export class ReceiptLedgerService {
         amount: toNumber(c.amount),
         reference: c.reference,
         bankName: c.bankName,
-        chequeDate: c.chequeDate ? c.chequeDate.toISOString().slice(0, 10) : null,
+        chequeDate: c.chequeDate ? fromDbDate(c.chequeDate) : null,
         photoUrl: c.photoUrl,
       })),
       allocations: receipt.allocations.map((a) => ({

@@ -7,6 +7,11 @@
 export const PERMISSIONS = {
   CUSTOMER_READ: 'customer:read',
   CUSTOMER_MANAGE: 'customer:manage',
+  // Credit days, credit cycle and credit limit (release 0.1.0, S2; D-C2): PUT /customers/:id/credit-terms, and any change of them
+  // through PATCH /customers/:id or the customer import. The supervisor holds it through *; not in billing's defaults
+  CUSTOMER_CREDIT_TERMS_MANAGE: 'customer:credit_terms_manage',
+  // A customer's minimum shelf life (release 0.1.0 A7, D-B7): billing and the supervisor by default
+  CUSTOMER_SHELF_LIFE_MANAGE: 'customer:shelf_life_manage',
   CUSTOMER_LEDGER_VIEW: 'customer:ledger_view',
   // Assigning customers to a collection owner (PUT /customers/owner): its own code, not admin:rules:manage
   CUSTOMER_OWNER_ASSIGN: 'customer:owner_assign',
@@ -17,6 +22,7 @@ export const PERMISSIONS = {
   ORDER_COUNTER_SALE: 'order:counter_sale',
   ADMIN_USERS_MANAGE: 'admin:users:manage',
   SETTINGS_MANAGE: 'admin:settings:manage',
+  SETTINGS_VIEW: 'admin:settings:view', // The MD's read of the supervisor's screens
   PRICING_VIEW: 'pricing:view',
   CUSTOMER_PRICING_MANAGE: 'customer:pricing_manage',
   OFFICE_CASH_VIEW: 'office_cash:view',
@@ -39,3 +45,9 @@ export const PERMISSIONS = {
 } as const;
 
 export type PermissionCode = (typeof PERMISSIONS)[keyof typeof PERMISSIONS];
+
+/** Whether the token holds a permission, the supervisor's * included: PermissionsGuard's rule, for a check inside a route. */
+export function holdsPermission(user: { permissions?: string[] } | null | undefined, permission: PermissionCode): boolean {
+  const held = user?.permissions ?? [];
+  return held.includes('*') || held.includes('*.*') || held.includes(permission);
+}

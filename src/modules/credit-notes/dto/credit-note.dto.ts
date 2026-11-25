@@ -30,6 +30,7 @@ const RequestKey = () => applyDecorators(IsString(), IsNotEmpty(), MaxLength(64)
 const OptionalText = (max = 500) => applyDecorators(IsOptional(), trimmed(), IsString(), MaxLength(max));
 const RequiredText = (max = 500) => applyDecorators(trimmed(), IsString(), IsNotEmpty(), MaxLength(max));
 const Money = () => applyDecorators(IsOptional(), Type(() => Number), IsNumber({ maxDecimalPlaces: 2 }), Min(0), Max(9999999999));
+const Rate = () => applyDecorators(IsOptional(), Type(() => Number), IsNumber({ maxDecimalPlaces: 4 }), Min(0), Max(9999999999));
 const Quantity = () => applyDecorators(IsOptional(), Type(() => Number), IsNumber({ maxDecimalPlaces: 3 }), Min(0), Max(9999999));
 
 export const MAX_CREDIT_NOTE_LINES = 200;
@@ -47,7 +48,7 @@ export class CreditNoteLineDto {
   @Quantity()
   qty?: number;
 
-  @Money()
+  @Rate()
   rate?: number;
 
   // A value-only line: the taxable value, before GST
@@ -150,6 +151,11 @@ export const CREDIT_NOTE_SORT_COLUMNS = ['createdAt', 'issuedAt', 'total'] as co
 export const CREDIT_NOTE_FLAGS = ['OPEN', 'ACKNOWLEDGED'] as const;
 export type CreditNoteFlag = (typeof CREDIT_NOTE_FLAGS)[number];
 
+/**
+ * Every filter goes with createdAt (the default). issuedAt and total sort the whole list, or an order's notes: with a status, kind,
+ * customerId, flag or dates they are 400 SORT_NOT_SUPPORTED. issuedFrom and issuedTo sort the list by issuedAt, and then go with
+ * every filter but flag: what is read is bounded by those days.
+ */
 export class ListCreditNotesQueryDto extends PaginationQueryDto {
   // Over the note's number and its invoice's number
   @SearchText()
@@ -179,6 +185,14 @@ export class ListCreditNotesQueryDto extends PaginationQueryDto {
   @BusinessDate()
   to?: string;
 
+  // Business dates, on issuedAt (a note not issued yet is in none)
+  @BusinessDate()
+  issuedFrom?: string;
+
+  @BusinessDate()
+  issuedTo?: string;
+
+  // Default: createdAt; issuedAt with issuedFrom or issuedTo
   @SortBy(CREDIT_NOTE_SORT_COLUMNS)
   sortBy?: (typeof CREDIT_NOTE_SORT_COLUMNS)[number];
 
@@ -194,6 +208,16 @@ export class CreditableInvoicesQueryDto extends PaginationQueryDto {
   // Over the invoice number, the order number and the customer's name
   @SearchText()
   search?: string;
+
+  @FilterId()
+  customerId?: string;
+
+  // Business dates, on invoicedAt
+  @BusinessDate()
+  from?: string;
+
+  @BusinessDate()
+  to?: string;
 
   // Keyset on (invoicedAt, id), newest first: the previous page's nextCursor, instead of page
   @Cursor()
@@ -212,7 +236,7 @@ export class TallyCreditNoteLineDto {
   @Quantity()
   qty?: number;
 
-  @Money()
+  @Rate()
   rate?: number;
 
   // A value-only line (on account): the taxable value, before GST

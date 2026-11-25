@@ -9,9 +9,9 @@ import { Prisma, TenderMode } from '@prisma/client';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { OrderReaderService } from '../../infrastructure/readers/order-reader.service';
 import { StaffReaderService } from '../../infrastructure/readers/staff-reader.service';
-import { ageBills, assessCredit, CreditStandingService, standingOf } from '../customers/credit-standing.service';
+import { agedOpen, assessCredit, CreditStandingService, standingOf } from '../customers/credit-standing.service';
 import { CustomersService } from '../customers/customers.service';
-import { ageingBuckets, AGE_BUCKETS, AgeBucket } from '../customers/ageing.util';
+import { AGE_BUCKETS, AgeBucket } from '../customers/ageing.util';
 import { ReceiptLedgerService, MintedReceipt } from './receipt-ledger.service';
 import {
   RecordCollectionDto,
@@ -20,9 +20,10 @@ import {
   ReceivablesOverviewQueryDto,
   PaymentComponentDto,
 } from './dto/receivables.dto';
-import { buildPaginatedResponse } from '../../common/dto/pagination.dto';
-import { dateRange, escapeLike } from '../../common/dto/list-query';
-import { pageOrCursor } from '../../common/dto/keyset-list';
+import { assertShallow, boundedList, boundedMeta } from '../../common/dto/bounded-list';
+import { cursorPage, decodeCursor } from '../../common/dto/cursor';
+import { assertCursorValue, assertSortServed } from '../../common/dto/list-plan';
+import { dateRange, escapeLike, searchAcross } from '../../common/dto/list-query';
 import { RequestUser } from '../../common/decorators/current-user.decorator';
 import { PERMISSIONS } from '../../common/constants/permissions.constant';
 import {
@@ -33,7 +34,7 @@ import {
   UNASSIGNED_OWNER,
 } from '../../common/constants/business.constants';
 import { dec, formatInr, toNumber, ZERO } from '../../common/utils/money.util';
-import { addDays, businessDayRange, startOfBusinessToday } from '../../common/utils/date.util';
+import { addDays, businessDateOf, businessToday, parseBusinessDate, parseInstant, toDbDate } from '../../common/utils/date.util';
 
 export interface ChargedToAccountEvent {
   orderId: string;
@@ -42,8 +43,12 @@ export interface ChargedToAccountEvent {
   customerId: string;
   invoiceNo: string;
   amount: number;
+  // When the invoice was raised, RFC 3339 in UTC
   billedAt: string;
-  // The business date it falls due
+  // The invoice's business date, YYYY-MM-DD, the day the due date counts from (D-C1). When the event leaves it out, it is the
+  // business date of billedAt in the business zone
+  invoiceDate?: string;
+  // The business date it falls due, YYYY-MM-DD
   dueDate: string;
   tripId?: string | null;
 }
@@ -56,10 +61,11 @@ const RECEIPT_ROW_INCLUDE = {
 type ReceiptRow = Prisma.ReceiptGetPayload<{ include: typeof RECEIPT_ROW_INCLUDE }>;
 
 /**
- * Each age bucket's due-date range, from the start of the business day: what ageBucket(daysOverdue(dueDate)) gives for a bill
- * due inside it, and the CASE of ageingBuckets(). Not yet due from today on; 0-7 days is due in the seven days before today.
+ * Each age bucket's due-date range, as business dates (YYYY-MM-DD, compared with the DATE column "dueDate"): what
+ * ageBucket(daysOverdue(dueDate)) gives for a bill due inside it, and the CASE of ageingBuckets(). Not yet due from today on
+ * (due today is not overdue); 0-7 days is due in the seven days before today.
  */
-export function bucketBounds(today: Date): Record<AgeBucket, { gte?: Date; lt?: Date }> {
+export function bucketBounds(today: string): Record<AgeBucket, { gte?: string; lt?: string }> {
   const ago = (days: number) => addDays(today, -days);
   return {
     CURRENT: { gte: today },
@@ -78,6 +84,9 @@ export interface DeliveredEvent {
   collection?: PaymentComponentDto[];
 }
 
+/** A search of the receipts reads up to this many customers one at a time. */
+const MAX_SEARCH_CUSTOMERS = 20;
+
 @Injectable()
 export class ReceivablesService {
   private readonly logger = new Logger(ReceivablesService.name);
@@ -93,17 +102,17 @@ export class ReceivablesService {
 
   /**
    * The book's open bills by age, in the demo's buckets (not due, 0-7, 8-15, 16-30, over 30 days overdue), as one statement.
-   * The literal "pending" > 0 is what lets the partial index customer_bills_companyId_dueDate_open_idx serve it in any plan:
+   * The literal "pending" > 0 is what lets the partial index customer_bills_companyId_open_idx serve it in any plan:
    * Prisma's "pending" > $n under a generic plan cannot prove the index's predicate (migration 20261110100000).
    */
-  private async ageingBuckets(companyId: string, today: Date): Promise<{ _sum: { pending: Prisma.Decimal | null }; _count: { _all: number } }[]> {
-    const ago = (days: number) => addDays(today, -days).toISOString();
+  private async ageingBuckets(companyId: string, today: string): Promise<{ _sum: { pending: Prisma.Decimal | null }; _count: { _all: number } }[]> {
+    const ago = (days: number) => addDays(today, -days);
     const rows = await this.prisma.$queryRaw<{ bucket: number; amount: Prisma.Decimal | null; bills: number }[]>`
       SELECT CASE
-               WHEN "dueDate" >= ${today.toISOString()}::timestamp THEN 0
-               WHEN "dueDate" >= ${ago(7)}::timestamp THEN 1
-               WHEN "dueDate" >= ${ago(15)}::timestamp THEN 2
-               WHEN "dueDate" >= ${ago(30)}::timestamp THEN 3
+               WHEN "dueDate" >= ${today}::date THEN 0
+               WHEN "dueDate" >= ${ago(7)}::date THEN 1
+               WHEN "dueDate" >= ${ago(15)}::date THEN 2
+               WHEN "dueDate" >= ${ago(30)}::date THEN 3
                ELSE 4
              END AS bucket,
              SUM(pending) AS amount,
@@ -120,9 +129,12 @@ export class ReceivablesService {
    * summary all use it, so they always agree. bucket and overdue look for an open bill (the literal pending > 0, so the
    * partial open-bill index serves the EXISTS) with its due date in the bucket's range, the ranges ageBucket(daysOverdue())
    * gives and ageingBuckets() counts. search matches name or code, case-insensitive, its wildcards escaped as searchAcross does.
+   * A deactivated customer (M3) stays in while it owes money (its balance above zero): deactivation stops new business, it never
+   * hides a debt from collections. One that owes nothing only with includeInactive.
    */
-  private overviewFilter(companyId: string, query: ReceivablesOverviewQueryDto, today: Date): Prisma.Sql {
+  private overviewFilter(companyId: string, query: ReceivablesOverviewQueryDto, today: string): Prisma.Sql {
     const parts: Prisma.Sql[] = [Prisma.sql`c."companyId" = ${companyId}`];
+    if (!query.includeInactive) parts.push(Prisma.sql`(c.active OR c."currentOutstanding" > 0)`);
     if (query.customerType) parts.push(Prisma.sql`c."customerType" = ${query.customerType}::"CustomerType"`);
     if (query.channel) parts.push(Prisma.sql`c.channel = ${query.channel}::"CustomerChannel"`);
     if (query.ownerId === UNASSIGNED_OWNER) parts.push(Prisma.sql`c."ownerId" IS NULL AND c."sisterCompany" IS NULL`);
@@ -136,14 +148,14 @@ export class ReceivablesService {
       const within = Prisma.join(
         query.bucket.map((key) => {
           const { gte, lt } = bounds[key];
-          return Prisma.sql`(${gte ? Prisma.sql`b."dueDate" >= ${gte.toISOString()}::timestamp` : Prisma.sql`TRUE`} AND ${lt ? Prisma.sql`b."dueDate" < ${lt.toISOString()}::timestamp` : Prisma.sql`TRUE`})`;
+          return Prisma.sql`(${gte ? Prisma.sql`b."dueDate" >= ${gte}::date` : Prisma.sql`TRUE`} AND ${lt ? Prisma.sql`b."dueDate" < ${lt}::date` : Prisma.sql`TRUE`})`;
         }),
         ' OR ',
       );
       parts.push(Prisma.sql`EXISTS (SELECT 1 FROM customer_bills b WHERE b."customerId" = c.id AND b.pending > 0 AND (${within}))`);
     }
     if (query.overdue !== undefined) {
-      const overdue = Prisma.sql`EXISTS (SELECT 1 FROM customer_bills b WHERE b."customerId" = c.id AND b.pending > 0 AND b."dueDate" < ${today.toISOString()}::timestamp)`;
+      const overdue = Prisma.sql`EXISTS (SELECT 1 FROM customer_bills b WHERE b."customerId" = c.id AND b.pending > 0 AND b."dueDate" < ${today}::date)`;
       parts.push(query.overdue ? overdue : Prisma.sql`NOT ${overdue}`);
     }
     return Prisma.join(parts, ' AND ');
@@ -153,22 +165,22 @@ export class ReceivablesService {
    * The overview's summary for the filters in force: how many customers, what they owe, how many owe anything or have a bill
    * past due, and their open bills by age (amount, bills and customers per bucket). Two statements over overviewFilter.
    */
-  private async filteredSummary(companyId: string, filter: Prisma.Sql, today: Date) {
-    const ago = (days: number) => addDays(today, -days).toISOString();
+  private async filteredSummary(companyId: string, filter: Prisma.Sql, today: string) {
+    const ago = (days: number) => addDays(today, -days);
     const [[totals], rows] = await Promise.all([
       this.prisma.$queryRaw<{ customers: number; outstanding: Prisma.Decimal | null; with_outstanding: number; overdue_customers: number }[]>`
         SELECT COUNT(*)::int AS customers,
                SUM(c."currentOutstanding") AS outstanding,
                (COUNT(*) FILTER (WHERE c."currentOutstanding" > 0))::int AS with_outstanding,
-               (COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM customer_bills o WHERE o."customerId" = c.id AND o.pending > 0 AND o."dueDate" < ${today.toISOString()}::timestamp)))::int AS overdue_customers
+               (COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM customer_bills o WHERE o."customerId" = c.id AND o.pending > 0 AND o."dueDate" < ${today}::date)))::int AS overdue_customers
           FROM customers c
          WHERE ${filter}`,
       this.prisma.$queryRaw<{ bucket: number; amount: Prisma.Decimal | null; bills: number; customers: number }[]>`
         SELECT CASE
-                 WHEN bl."dueDate" >= ${today.toISOString()}::timestamp THEN 0
-                 WHEN bl."dueDate" >= ${ago(7)}::timestamp THEN 1
-                 WHEN bl."dueDate" >= ${ago(15)}::timestamp THEN 2
-                 WHEN bl."dueDate" >= ${ago(30)}::timestamp THEN 3
+                 WHEN bl."dueDate" >= ${today}::date THEN 0
+                 WHEN bl."dueDate" >= ${ago(7)}::date THEN 1
+                 WHEN bl."dueDate" >= ${ago(15)}::date THEN 2
+                 WHEN bl."dueDate" >= ${ago(30)}::date THEN 3
                  ELSE 4
                END AS bucket,
                SUM(bl.pending) AS amount,
@@ -197,90 +209,119 @@ export class ReceivablesService {
   }
 
   /**
-   * Every customer with what it owes, aged by the demo's buckets, largest outstanding first. Filters (search, type, channel,
-   * owner, age bucket, overdue) run in the database, and the page is ordered and cut there. summary is the whole book's, as
-   * before; filtered is the same figures for the customers the filters select, so its customers count is the page's total.
+   * The whole book's figures, whatever the filters: every customer's balance, and every open bill by age. Each reads the book's own
+   * index (companyId, currentOutstanding, id), and the partial index of its open bills.
    */
-  async getOverview(companyId: string, query: ReceivablesOverviewQueryDto) {
-    const today = startOfBusinessToday();
-    const filter = this.overviewFilter(companyId, query, today);
-    // sortBy comes from the DTO's allowlist, so only these two columns can reach ORDER BY; id breaks ties (orderByStable)
-    const sortColumn = (query.sortBy ?? 'currentOutstanding') === 'name' ? Prisma.sql`c.name` : Prisma.sql`c."currentOutstanding"`;
-    const direction = (query.sortOrder ?? 'desc') === 'asc' ? Prisma.sql`ASC` : Prisma.sql`DESC`;
-
-    const [pageIds, filtered, totals, [notDue, d0to7, d8to15, d16to30, d30plus]] = await Promise.all([
-      this.prisma.$queryRaw<{ id: string }[]>`
-        SELECT c.id FROM customers c
-         WHERE ${filter}
-         ORDER BY ${sortColumn} ${direction}, c.id ASC
-         LIMIT ${query.limit} OFFSET ${query.skip}`,
-      this.filteredSummary(companyId, filter, today),
-      this.prisma.customer.aggregate({
-        where: { companyId },
-        _sum: { currentOutstanding: true },
-      }),
+  private async bookSummary(companyId: string, today: string) {
+    const [[totals], [notDue, ...overdue]] = await Promise.all([
+      this.prisma.$queryRaw<{ outstanding: Prisma.Decimal | null; with_outstanding: number }[]>`
+        SELECT SUM("currentOutstanding") AS outstanding, (COUNT(*) FILTER (WHERE "currentOutstanding" > 0))::int AS with_outstanding
+          FROM customers WHERE "companyId" = ${companyId}`,
       this.ageingBuckets(companyId, today),
     ]);
-    const rowsById = new Map(
-      (await this.prisma.customer.findMany({ where: { companyId, id: { in: pageIds.map((r) => r.id) } }, include: { owner: true } })).map((c) => [c.id, c]),
-    );
-    const customers = pageIds.flatMap((r) => (rowsById.has(r.id) ? [rowsById.get(r.id)!] : []));
-    const total = filtered.customers;
+    return {
+      totalOutstanding: toNumber(totals?.outstanding),
+      customersWithOutstanding: Number(totals?.with_outstanding ?? 0),
+      overdueTotal: toNumber(overdue.reduce((acc, b) => acc.plus(dec(b._sum.pending)), ZERO)),
+      buckets: [notDue, ...overdue].map((b, i) => ({ ...AGE_BUCKETS[i], amount: toNumber(b._sum.pending), bills: b._count._all })),
+    };
+  }
 
-    const ids = customers.map((c) => c.id);
-    const [bills, rules, lastReceipts, withDues, credits] = await Promise.all([
+  /**
+   * Every customer with what it owes, aged by the demo's buckets, largest outstanding first. Filters (search, type, channel,
+   * owner, age bucket, overdue) run in the database, and the page is ordered and cut there, by cursor or a shallow page number. A
+   * numbered page carries summary, the whole book's figures, and filtered, the same for the customers the filters select, so its
+   * customers count is the page's exact total: they read every customer the filters select and every open bill of the book, on each
+   * such page. The cursor path reads its own rows only: summary and filtered are null, and there is no total.
+   */
+  async getOverview(companyId: string, query: ReceivablesOverviewQueryDto) {
+    const today = businessToday();
+    const filter = this.overviewFilter(companyId, query, today);
+    // sortBy comes from the DTO's allowlist, so only these two columns can reach ORDER BY; id breaks ties the same way round, so the
+    // page after a cursor is one row comparison
+    const sortBy = query.sortBy ?? 'currentOutstanding';
+    const sortOrder = query.sortOrder ?? 'desc';
+    const byName = sortBy === 'name';
+    // By name the whole list (or a search, a bucket, overdue, which no order serves); one type, channel or owner by what is owed
+    const owed = { set: true, sorts: ['currentOutstanding'] };
+    assertSortServed(sortBy, { customerType: { ...owed, set: !!query.customerType }, channel: { ...owed, set: !!query.channel }, ownerId: { ...owed, set: !!query.ownerId } });
+    const sortColumn = byName ? Prisma.sql`c.name` : Prisma.sql`c."currentOutstanding"`;
+    const direction = sortOrder === 'asc' ? Prisma.sql`ASC` : Prisma.sql`DESC`;
+    const byCursor = query.cursor !== undefined;
+    let after = Prisma.empty;
+    if (byCursor) {
+      assertCursorValue(query, sortBy, sortOrder, byName ? 'text' : 'number');
+      const position = decodeCursor(query.cursor!, sortBy, sortOrder);
+      const value = byName ? Prisma.sql`${String(position.value)}` : Prisma.sql`${String(position.value)}::numeric`;
+      after = Prisma.sql`AND (${sortColumn}, c.id) ${sortOrder === 'asc' ? Prisma.sql`>` : Prisma.sql`<`} (${value}, ${position.id})`;
+    } else {
+      assertShallow(query);
+    }
+
+    const [keys, filtered, summary] = await Promise.all([
+      this.prisma.$queryRaw<{ id: string; value: string | Prisma.Decimal }[]>`
+        SELECT c.id, ${sortColumn} AS value FROM customers c
+         WHERE ${filter} ${after}
+         ORDER BY ${sortColumn} ${direction}, c.id ${direction}
+         LIMIT ${query.limit + 1} OFFSET ${byCursor ? 0 : query.skip}`,
+      byCursor ? null : this.filteredSummary(companyId, filter, today),
+      byCursor ? null : this.bookSummary(companyId, today),
+    ]);
+    const page = cursorPage(keys, query.limit, sortBy, sortOrder, (r) => String(r.value));
+    const ids = page.items.map((r) => r.id);
+    const rowsById = new Map((await this.prisma.customer.findMany({ where: { companyId, id: { in: ids } }, include: { owner: true }, take: query.limit })).map((c) => [c.id, c]));
+    const customers = ids.flatMap((id) => rowsById.get(id) ?? []);
+
+    const [bills, rules, lastReceipts, credits] = await Promise.all([
       this.creditStanding.loadOpenBills(ids),
       this.creditStanding.rules(companyId),
-      this.prisma.receipt.groupBy({ by: ['customerId'], where: { companyId, customerId: { in: ids } }, _max: { createdAt: true } }),
-      this.prisma.customer.count({ where: { companyId, currentOutstanding: { gt: 0 } } }),
-      this.prisma.creditNote.groupBy({ by: ['customerId'], where: { companyId, customerId: { in: ids }, status: 'ISSUED', onAccount: { gt: 0 } }, _sum: { onAccount: true } }),
+      // One index entry a customer
+      this.prisma.$queryRaw<{ customerId: string; at: Date }[]>`
+        SELECT c.id AS "customerId", r."createdAt" AS at FROM unnest(${ids}::text[]) AS c(id)
+         CROSS JOIN LATERAL (SELECT "createdAt" FROM receipts WHERE "companyId" = ${companyId} AND "customerId" = c.id ORDER BY "createdAt" DESC, id DESC LIMIT 1) r`,
+      // The partial index of the notes with credit on account (its condition written out)
+      this.prisma.$queryRaw<{ customerId: string; amount: Prisma.Decimal }[]>`
+        SELECT "customerId", SUM("onAccount") AS amount FROM credit_notes
+         WHERE "companyId" = ${companyId} AND "customerId" = ANY(${ids}::text[]) AND status = 'ISSUED' AND "onAccount" > 0
+         GROUP BY "customerId"`,
     ]);
-    const onAccount = new Map(credits.map((c) => [c.customerId, c._sum.onAccount]));
-    const lastAt = new Map(lastReceipts.map((r) => [r.customerId, r._max.createdAt]));
+    const onAccount = new Map(credits.map((c) => [c.customerId, c.amount]));
+    const lastAt = new Map(lastReceipts.map((r) => [r.customerId, r.at]));
 
     const items = customers.map((c) => {
       const open = bills.get(c.id) ?? [];
       const standing = standingOf(c, open, rules);
-      const aged = ageBills(open);
+      const { totals } = agedOpen(open);
       return {
         customer: this.customers.toCustomerView(c, bills, rules),
         customerId: c.id,
         code: c.code,
         name: c.name,
         customerType: c.customerType,
+        // False for a deactivated customer still owing money (M3), so the screen can mark it
+        active: c.active,
         area: c.area,
         phone: c.phone,
         creditLimit: toNumber(c.creditLimit),
         currentOutstanding: toNumber(c.currentOutstanding),
         // Credit not yet set against a bill. currentOutstanding is already net of it, and can go below zero
         onAccount: toNumber(onAccount.get(c.id)),
-        buckets: ageingBuckets(aged),
+        buckets: totals.buckets,
         overdueAmount: standing.overdueAmount,
         oldestOverdueDays: standing.oldestOverdueDays,
-        // Sum of pending x days past due: weights old money more than new
-        riskScore: toNumber(aged.reduce((acc, b) => acc.plus(dec(b.pending).times(b.overdueDays)), ZERO)),
-        openBills: aged.length,
+        riskScore: totals.riskScore,
+        openBills: totals.count,
         lastReceiptAt: lastAt.get(c.id)?.toISOString() ?? null,
         stage: standing.stage,
       };
     });
 
-    const overdueTotal = [d0to7, d8to15, d16to30, d30plus].reduce((acc, b) => acc.plus(dec(b._sum.pending)), ZERO);
-    const buckets = [notDue, d0to7, d8to15, d16to30, d30plus].map((b, i) => ({
-      ...AGE_BUCKETS[i],
-      amount: toNumber(b._sum.pending),
-      bills: b._count._all,
-    }));
-
     return {
-      summary: {
-        totalOutstanding: toNumber(totals._sum.currentOutstanding),
-        customersWithOutstanding: withDues,
-        overdueTotal: toNumber(overdueTotal),
-        buckets,
-      },
+      summary,
       filtered,
-      ...buildPaginatedResponse(items, total, query.page, query.limit),
+      items,
+      pagination: filtered ? boundedMeta(query, { total: filtered.customers, capped: false }) : page.pagination,
+      nextCursor: page.nextCursor,
     };
   }
 
@@ -446,24 +487,66 @@ export class ReceivablesService {
   }
 
   async listReceipts(companyId: string, query: ListReceiptsQueryDto) {
-    const where: Prisma.ReceiptWhereInput = { companyId };
-    if (query.customerId) where.customerId = query.customerId;
-    if (query.orderId) where.orderId = query.orderId;
-    if (query.tripId) where.tripId = query.tripId;
-    if (query.context?.length) where.context = { in: query.context };
+    const sortBy = query.sortBy ?? 'createdAt';
+    const sortOrder = query.sortOrder ?? 'desc';
+    const contexts = [...new Set(query.context ?? [])];
     const createdAt = dateRange(query.from, query.to);
-    if (createdAt) where.createdAt = createdAt;
+    const created = { set: true, sorts: ['createdAt'] };
+    assertSortServed(sortBy, {
+      customerId: { ...created, set: !!query.customerId },
+      context: { ...created, set: contexts.length > 0 },
+      'from and to': { ...created, set: !!createdAt },
+      search: { ...created, set: !!query.search },
+    });
+    if (sortBy === 'receiptNo') assertCursorValue(query, sortBy, sortOrder, 'text');
+    const search = await this.receiptSearch(companyId, query);
+    // Several contexts are read one at a time, each on its own index range, of a customer too; an order's or a trip's receipts are few,
+    // and so are a search's matches
+    const branched = contexts.length > 1 && !query.orderId && !query.tripId && !query.search;
+    const each: Prisma.ReceiptWhereInput[] | null = search.each ?? (branched ? contexts.map((context) => ({ context })) : null);
+    const where: Prisma.ReceiptWhereInput = {
+      companyId,
+      ...(query.customerId ? { customerId: query.customerId } : {}),
+      ...(query.orderId ? { orderId: query.orderId } : {}),
+      ...(query.tripId ? { tripId: query.tripId } : {}),
+      ...(contexts.length === 1 ? { context: contexts[0] } : contexts.length && !branched ? { context: { in: contexts } } : {}),
+      ...(createdAt ? { createdAt } : {}),
+      ...search.where,
+    };
 
     // page or cursor on (sortBy, id); createdAt is served by [companyId, createdAt desc, id desc] (AGENT.md §3.3)
-    const sortBy = query.sortBy ?? 'createdAt';
-    const { rows: receipts, pagination, nextCursor } = await pageOrCursor(
+    const { rows: receipts, pagination, nextCursor } = await boundedList(
       query,
-      { sortBy, sortOrder: query.sortOrder ?? 'desc', date: sortBy === 'createdAt' },
+      { sortBy, sortOrder, date: sortBy === 'createdAt' },
       where,
       (args) => this.prisma.receipt.findMany({ ...args, include: RECEIPT_ROW_INCLUDE }),
-      (w) => this.prisma.receipt.count({ where: w }),
+      (args) => this.prisma.receipt.count(args),
+      each ? { each, keys: (args) => this.prisma.receipt.findMany({ ...args, select: { id: true, createdAt: true } }) } : undefined,
     );
     return { items: await this.receiptRows(receipts), pagination, nextCursor };
+  }
+
+  /**
+   * The receipts whose number holds the search, or whose customer's name or code does. An OR across the two tables can use no index of
+   * either, so the customers are found first, on their own trigram indexes, and each is a branch of its own: the matching numbers, and
+   * then each customer's other receipts. Within one customer, order or trip, or from a day on, the rows read are bounded by that, and
+   * the OR is checked on each. More customers than MAX_SEARCH_CUSTOMERS and none of those: 400 SEARCH_TOO_BROAD.
+   */
+  private async receiptSearch(companyId: string, query: ListReceiptsQueryDto): Promise<{ each: Prisma.ReceiptWhereInput[] | null; where: Prisma.ReceiptWhereInput }> {
+    const or = searchAcross(query.search, ['receiptNo']);
+    if (!or) return { each: null, where: {} };
+    const customer: Prisma.CustomerWhereInput = { OR: searchAcross(query.search, ['name', 'code']) };
+    const within: Prisma.ReceiptWhereInput = { OR: [...or, { customer }] };
+    if (query.customerId || query.orderId || query.tripId) return { each: null, where: within };
+    const found = await this.prisma.customer.findMany({ where: { companyId, ...customer }, select: { id: true }, take: MAX_SEARCH_CUSTOMERS + 1 });
+    if (found.length === 0) return { each: null, where: { OR: or } };
+    if (found.length <= MAX_SEARCH_CUSTOMERS) return { each: [{ OR: or }, ...found.map((c) => ({ customerId: c.id, NOT: or }))], where: {} };
+    if (query.from) return { each: null, where: within };
+    throw new BadRequestException({
+      error: ERROR_CODES.SEARCH_TOO_BROAD,
+      message: `The search matches more than ${MAX_SEARCH_CUSTOMERS} customers: type more of the name or the number, or give a first day.`,
+      details: { maxCustomers: MAX_SEARCH_CUSTOMERS },
+    });
   }
 
   /** GET /receivables/receipts/:id: one receipt as a row of the list. Another book's receipt is the same 404 as an unknown id. */
@@ -495,8 +578,9 @@ export class ReceivablesService {
   }
 
   /**
-   * choice.order.charged_to_account: a new bill-wise entry for what went on account, due after the credit days. Cash on
-   * delivery never reaches here: it is not on account. Idempotent on the customer's invoice number (opening bills apart).
+   * choice.order.charged_to_account: a new bill-wise entry for what went on account, due on the event's dueDate (computed once
+   * by order-sales from the customer's terms; a later terms change never moves it). Cash on delivery never reaches here: it is
+   * not on account. Idempotent on the customer's invoice number (opening bills apart).
    */
   async handleChargedToAccount(event: ChargedToAccountEvent) {
     const customer = await this.prisma.customer.findUnique({ where: { id: event.customerId } });
@@ -512,6 +596,8 @@ export class ReceivablesService {
     if (existing) return;
 
     const amount = dec(event.amount);
+    const billedAt = parseInstant(event.billedAt);
+    const billDate = event.invoiceDate ? parseBusinessDate(event.invoiceDate) : businessDateOf(billedAt);
     // Read before the transaction opens: it reaches another database
     const rules = await this.creditStanding.rules(customer.companyId);
     try {
@@ -521,8 +607,11 @@ export class ReceivablesService {
             companyId: customer.companyId,
             customerId: customer.id,
             ref: event.invoiceNo,
-            billDate: new Date(event.billedAt),
-            dueDate: businessDayRange(event.dueDate).start,
+            // A DATE, the invoice's business date; billedAt the moment it was raised
+            billDate: toDbDate(billDate),
+            billedAt,
+            // A DATE: the business date order-sales computed once at invoicing (dueDateFor), stored as it came
+            dueDate: toDbDate(event.dueDate),
             amount,
             pending: amount,
             orderId: event.orderId,
@@ -571,6 +660,9 @@ export class ReceivablesService {
     }
 
     const total = this.ledger.sumComponents(components);
+    // HELD is what the driver has to hand over, cash or a cheque. A trip of UPI and cards alone has nothing to hand over and is never
+    // received, so its receipts would stay HELD for good, and what a counter day reads of them would only grow
+    const toHandOver = components.some((c) => c.mode === TenderMode.CASH || c.mode === TenderMode.CHEQUE);
     await this.prisma.$transaction(async (tx) => {
       const receipt = await this.ledger.mint(tx, {
         companyId: order.companyId,
@@ -579,7 +671,7 @@ export class ReceivablesService {
         tripId: event.tripId,
         context: RECEIPT_CONTEXT.DELIVERY,
         total,
-        cashCustody: CASH_CUSTODY.HELD,
+        cashCustody: toHandOver ? CASH_CUSTODY.HELD : CASH_CUSTODY.DESK,
         createdBy: event.deliveredByDriverId,
         components,
         allocations: [],

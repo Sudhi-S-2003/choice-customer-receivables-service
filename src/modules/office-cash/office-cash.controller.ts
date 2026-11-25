@@ -6,6 +6,8 @@ import {
   CashToMdDto,
   ContraDto,
   OfficeCashEntriesQueryDto,
+  OfficeCashVouchersQueryDto,
+  PettyVouchersQueryDto,
   RaisePettyDto,
   RejectPettyDto,
   ReverseVoucherDto,
@@ -42,6 +44,25 @@ export class OfficeCashController {
   @RequirePermissions(PERMISSIONS.OFFICE_CASH_VIEW)
   entries(@CompanyId() companyId: string, @Query() query: OfficeCashEntriesQueryDto) {
     return this.officeCash.entries(companyId, query);
+  }
+
+  // Every voucher of a kind, by page or cursor: the ones older than the overview's latest 100
+  @Get('petty')
+  @RequirePermissions(PERMISSIONS.OFFICE_CASH_VIEW)
+  pettyVouchers(@CompanyId() companyId: string, @Query() query: PettyVouchersQueryDto) {
+    return this.officeCash.pettyVouchers(companyId, query);
+  }
+
+  @Get('cash-to-md')
+  @RequirePermissions(PERMISSIONS.OFFICE_CASH_VIEW)
+  mdVouchers(@CompanyId() companyId: string, @Query() query: OfficeCashVouchersQueryDto) {
+    return this.officeCash.mdVouchers(companyId, query);
+  }
+
+  @Get('contra')
+  @RequirePermissions(PERMISSIONS.OFFICE_CASH_VIEW)
+  contraVouchers(@CompanyId() companyId: string, @Query() query: OfficeCashVouchersQueryDto) {
+    return this.officeCash.contraVouchers(companyId, query);
   }
 
   // What the voucher forms choose from, so whoever can raise one can read it

@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, NotFoundException } from '@nest
 import { CreditNoteKind, CreditNoteReason, Prisma } from '@prisma/client';
 import { ERROR_CODES } from '../../common/constants/business.constants';
 import { LineAmounts, lineAmounts, orderTotals, OrderTotals, round2 } from '../../common/utils/gst-calc.util';
+import { PRICE_DECIMALS } from '../../common/utils/customer-price.util';
 import { dec, formatInr, ZERO } from '../../common/utils/money.util';
 import { CreditItemFacts } from '../../infrastructure/readers/inventory-reader.service';
 import { CreditableInvoice } from '../../infrastructure/readers/order-reader.service';
@@ -12,6 +13,8 @@ const D = Prisma.Decimal;
 const EPS = new D('0.004');
 const QTY_EPS = new D('0.0001');
 const round3 = (n: Prisma.Decimal) => n.toDecimalPlaces(3, D.ROUND_HALF_UP);
+/** A rate has up to 4 decimals, as a line's. */
+const rate4 = (n: number) => dec(n).toDecimalPlaces(PRICE_DECIMALS, D.ROUND_HALF_UP);
 
 export const CREDIT_NOTE_KIND_LABEL: Record<CreditNoteKind, string> = {
   GOODS_RETURN: 'Goods returned',
@@ -58,10 +61,17 @@ export interface BuiltNote {
   hasGoods: boolean;
 }
 
+export interface EarlierLine {
+  qty: Prisma.Decimal;
+  returned: Prisma.Decimal;
+  value: Prisma.Decimal;
+}
+export const NOTHING_TAKEN: EarlierLine = { qty: ZERO, returned: ZERO, value: ZERO };
+
 /** What earlier live notes already took from one invoice: waiting and issued count, rejected and reversed do not. */
 export interface EarlierCredit {
-  /** Per invoice line. */
-  byLine: Map<string, { qty: Prisma.Decimal; value: Prisma.Decimal }>;
+  /** Per invoice line: the quantity returned, its taxable value, and the value with price corrections. */
+  byLine: Map<string, EarlierLine>;
   /** Their totals, which an invoice can never be credited past. */
   total: Prisma.Decimal;
   /** Their totals for notes with a cash refund. */
@@ -125,7 +135,7 @@ export function sameRaiseRequest(dto: CreditNotePreviewDto, saved: SavedNoteRequ
     const hasQty = l.qty !== undefined && l.qty !== null;
     if (dto.kind === CreditNoteKind.ON_ACCOUNT) {
       if (s.itemId !== l.itemId) return false;
-      if (hasQty) return sameDec(s.qty, round3(dec(l.qty as number))) && sameDec(s.rate, l.rate === undefined || l.rate === null ? null : round2(dec(l.rate)));
+      if (hasQty) return sameDec(s.qty, round3(dec(l.qty as number))) && sameDec(s.rate, l.rate === undefined || l.rate === null ? null : rate4(l.rate));
       return s.qty === null && l.value !== undefined && l.value !== null && s.taxableAmount.equals(round2(dec(l.value)));
     }
     if (s.orderItemId !== (l.orderItemId ?? null)) return false;
@@ -176,7 +186,7 @@ export function buildNote(dto: CreditNotePreviewDto, facts: BuildFacts): BuiltNo
         if (l.qty <= 0) throw new BadRequestException({ error: ERROR_CODES.NO_QTY, message: `${item.name}: enter the quantity returned.` });
         if (l.rate === undefined || l.rate === null || l.rate <= 0) throw new BadRequestException({ error: ERROR_CODES.RATE_REQUIRED, message: `${item.name}: enter the rate for the goods returned.` });
         const qty = round3(dec(l.qty));
-        const rate = round2(dec(l.rate));
+        const rate = rate4(l.rate);
         return { ...base, qty, rate, ...lineAmounts(qty, rate, item.gstRate, isInterState) };
       }
       if (l.value === undefined || l.value === null || l.value <= 0) throw new BadRequestException({ error: ERROR_CODES.VALUE_REQUIRED, message: `${item.name}: enter the value to credit, before GST.` });
@@ -192,7 +202,7 @@ export function buildNote(dto: CreditNotePreviewDto, facts: BuildFacts): BuiltNo
       if (!src) throw new BadRequestException({ error: ERROR_CODES.LINE_REQUIRED, message: `Choose lines from ${order.invoiceNo}.` });
       if (seen.has(src.lineId)) throw new BadRequestException({ error: ERROR_CODES.LINE_TWICE, message: 'Each invoice line can appear once on a credit note.' });
       seen.add(src.lineId);
-      const before = earlier.byLine.get(src.lineId) ?? { qty: ZERO, value: ZERO };
+      const before = earlier.byLine.get(src.lineId) ?? NOTHING_TAKEN;
       const base = {
         lineNo: index + 1,
         itemId: src.itemId,
@@ -214,7 +224,11 @@ export function buildNote(dto: CreditNotePreviewDto, facts: BuildFacts): BuiltNo
             details: { orderItemId: src.lineId, left: Number(left) },
           });
         }
-        return { ...base, qty, rate: src.unitPrice, godownId: src.godownId, batchId: src.batchId, ...lineAmounts(qty, src.unitPrice, src.gstRate, isInterState) };
+        // Each part is rounded to the paisa, so the last part takes the rest: all the parts give the invoice line's taxable value
+        const amounts = qty.equals(left)
+          ? valueLine(D.max(0, src.taxableAmount.minus(before.returned)), src.gstRate, isInterState)
+          : lineAmounts(qty, src.unitPrice, src.gstRate, isInterState);
+        return { ...base, qty, rate: src.unitPrice, godownId: src.godownId, batchId: src.batchId, ...amounts };
       }
       const room = round2(src.taxableAmount.minus(before.value));
       if (l.value === undefined || l.value === null || l.value <= 0) throw new BadRequestException({ error: ERROR_CODES.VALUE_REQUIRED, message: `${src.itemName}: enter the value to credit, before GST.` });

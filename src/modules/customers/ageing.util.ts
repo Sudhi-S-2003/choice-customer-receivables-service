@@ -1,3 +1,13 @@
+import { BUSINESS_ZONE, businessToday, daysBetween, fromDbDate, InstantLike } from '../../common/utils/date.util';
+
+/**
+ * Whole calendar days past a due date, 0 when not overdue. The due date is a business date (a `@db.Date` value or YYYY-MM-DD),
+ * compared with today's business date in the zone: a bill due today is not overdue, one due yesterday is 1 day overdue.
+ */
+export function daysOverdue(dueDate: Date | string, now: InstantLike = new Date(), zone: string = BUSINESS_ZONE): number {
+  return Math.max(0, daysBetween(fromDbDate(dueDate), businessToday(zone, now)));
+}
+
 /** Collection ageing (7, 15, 30+ days), by days past the due date: blueprint Module K. */
 export type AgeBucket = 'CURRENT' | 'D0_7' | 'D8_15' | 'D16_30' | 'D30_PLUS';
 

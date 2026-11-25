@@ -89,11 +89,11 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
     const events = await this.prisma.$queryRaw<ClaimedEvent[]>`
       UPDATE outbox_events
          SET attempts = attempts + 1,
-             "nextAttemptAt" = (now() AT TIME ZONE 'UTC') + (${LEASE_SECONDS}::int * interval '1 second')
+             "nextAttemptAt" = now() + (${LEASE_SECONDS}::int * interval '1 second')
        WHERE id IN (
          SELECT o.id FROM outbox_events o
           WHERE o."publishedAt" IS NULL
-            AND o."nextAttemptAt" <= now() AT TIME ZONE 'UTC'
+            AND o."nextAttemptAt" <= now()
             AND NOT EXISTS (
               SELECT 1 FROM outbox_events earlier
                WHERE earlier.topic = o.topic
@@ -137,8 +137,9 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Deletes published events past retention in seq batches, oldest first, so no single statement holds locks on, or
-   * writes WAL for, a month of events at once.
+   * Deletes published events past retention in batches, oldest first (on the [publishedAt, nextAttemptAt] index), so no single
+   * statement holds locks on, or writes WAL for, a month of events at once. By ctid: found and deleted in the one statement, and
+   * by id the planner reads the whole table to find a thousand.
    */
   async prune(): Promise<number> {
     const before = new Date(Date.now() - RETENTION_DAYS * 24 * 60 * 60 * 1000);
@@ -147,12 +148,12 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
       for (let round = 0; round < PRUNE_MAX_BATCHES; round += 1) {
         const n = await this.prisma.$executeRaw`
           DELETE FROM outbox_events
-           WHERE seq IN (
-             SELECT seq FROM outbox_events
+           WHERE ctid = ANY (ARRAY(
+             SELECT ctid FROM outbox_events
               WHERE "publishedAt" < ${before}
-              ORDER BY seq ASC
+              ORDER BY "publishedAt" ASC
               LIMIT ${PRUNE_BATCH_SIZE}::int
-           )`;
+           ))`;
         deleted += n;
         if (n < PRUNE_BATCH_SIZE) break;
       }

@@ -1,7 +1,7 @@
 import { applyDecorators, BadRequestException } from '@nestjs/common';
 import { Transform } from 'class-transformer';
 import { ArrayMaxSize, IsArray, IsIn, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
-import { businessDayRange } from '../utils/date.util';
+import { dayRange, isRealDate, toDbDate } from '../utils/date.util';
 
 /**
  * Building blocks for list endpoints (AGENT.md §3.9). Query values only ever reach the database as
@@ -42,11 +42,7 @@ export const BusinessDate = () =>
   applyDecorators(
     IsOptional(),
     Matches(ISO_DATE, { message: 'date must be YYYY-MM-DD' }),
-    Transform(({ value }) => {
-      if (typeof value !== 'string' || !ISO_DATE.test(value)) return value;
-      const parsed = new Date(`${value}T00:00:00.000Z`);
-      return !Number.isNaN(parsed.getTime()) && parsed.toISOString().startsWith(value) ? value : 'invalid-date';
-    }),
+    Transform(({ value }) => (typeof value !== 'string' || !ISO_DATE.test(value) || isRealDate(value) ? value : 'invalid-date')),
   );
 
 /** Comma-separated (or repeated) values, each checked against the allowlist. Produces string[]. */
@@ -103,17 +99,23 @@ export function searchAcross(term: string | undefined, columns: string[]) {
 }
 
 /**
- * Inclusive business-date range as a half-open instant range, so the whole of `to` is included.
+ * Inclusive business-date range as a half-open instant range in the business zone (date.util dayRange), so the whole of `to` is
+ * included; undefined when neither end is given, so a Prisma where leaves the column out. For instant columns only: a `@db.Date`
+ * column takes the dates themselves (dbDateRange).
  */
 export function dateRange(from?: string, to?: string): { gte?: Date; lt?: Date } | undefined {
   if (!from && !to) return undefined;
-  if (from && to && from > to) {
-    throw new BadRequestException({ error: 'INVALID_DATE_RANGE', message: 'from must be on or before to' });
-  }
-  return {
-    ...(from ? { gte: businessDayRange(from).start } : {}),
-    ...(to ? { lt: businessDayRange(to).end } : {}),
-  };
+  return dayRange(from, to);
+}
+
+/**
+ * Inclusive business dates on a `@db.Date` column: `col >= from AND col <= to`, no zone involved; undefined when neither end is
+ * given. 400 INVALID_DATE_RANGE when `from` is after `to`.
+ */
+export function dbDateRange(from?: string, to?: string): { gte?: Date; lte?: Date } | undefined {
+  if (!from && !to) return undefined;
+  dayRange(from, to);
+  return { ...(from ? { gte: toDbDate(from) } : {}), ...(to ? { lte: toDbDate(to) } : {}) };
 }
 
 /**

@@ -13,7 +13,8 @@ import * as assert from 'assert';
 import { Logger } from '@nestjs/common';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { dec } from '../src/common/utils/money.util';
-import { businessDate, financialYearLabel, toDbDate } from '../src/common/utils/date.util';
+import { businessToday, toDbDate } from '../src/common/utils/date.util';
+import { documentNumberYear } from '../src/common/utils/document-sequence.util';
 import { ERROR_CODES } from '../src/common/constants/business.constants';
 import { PERMISSIONS } from '../src/common/constants/permissions.constant';
 import { RequestUser } from '../src/common/decorators/current-user.decorator';
@@ -69,7 +70,7 @@ async function main() {
   const book = new OfficeCashBookService(new OutboxService());
   const office = new OfficeCashService(prisma as any, book, settings, staff, new OutboxService());
   const run = Date.now().toString(36);
-  const fy = financialYearLabel();
+  const fy = documentNumberYear();
   const companies: string[] = [];
   let keys = 0;
 
@@ -232,7 +233,7 @@ async function main() {
     const procurement: any = { counterPayments: async () => [] };
     const counter = new CounterService(prisma as any, new OutboxService(), settings, {} as any, {} as any, procurement, staff, book);
     const closer = person('usr-test-billing', [PERMISSIONS.CASH_DESK_RECONCILE, PERMISSIONS.CASH_DESK_CLOSE]);
-    await prisma.counterOpening.create({ data: { companyId, date: toDbDate(businessDate()), counterId: 'COUNTER-01', changeFloat: dec(4000), denominations: { '500': 8 }, openedBy: closer.id } });
+    await prisma.counterOpening.create({ data: { companyId, date: toDbDate(businessToday()), counterId: 'COUNTER-01', changeFloat: dec(4000), denominations: { '500': 8 }, openedBy: closer.id } });
     const { ok, refused } = await settle(
       Array.from({ length: 10 }, () => () => counter.closeCounter(companyId, closer, { floatDenominations: { '500': 8 }, denominations: { '500': 1 }, notes: 'Test' })),
     );
