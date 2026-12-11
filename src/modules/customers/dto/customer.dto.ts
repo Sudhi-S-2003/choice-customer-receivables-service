@@ -9,6 +9,7 @@ import {
   IsInt,
   IsArray,
   IsBoolean,
+  IsUUID,
   ArrayMinSize,
   ArrayMaxSize,
   MinLength,
@@ -42,7 +43,7 @@ const queryBoolean = () => Transform(({ obj, key }) => (obj[key] === 'true' ? tr
 import { PartialType, OmitType } from '@nestjs/swagger';
 import { CustomerChannel, CustomerType } from '@prisma/client';
 import { PaginationQueryDto } from '../../../common/dto/pagination.dto';
-import { BusinessDate, Cursor, FilterId, SAFE_ID, SearchText, SortBy, SortOrder } from '../../../common/dto/list-query';
+import { BusinessDate, Cursor, FilterId, IdList, SAFE_ID, SearchText, SortBy, SortOrder } from '../../../common/dto/list-query';
 import { COMPANIES } from '../../../common/constants/business.constants';
 
 export const CUSTOMER_SORT_COLUMNS = ['name', 'code', 'currentOutstanding', 'createdAt'] as const;
@@ -80,6 +81,10 @@ export class SearchCustomersQueryDto extends PaginationQueryDto {
   @IsBoolean()
   includeInactive?: boolean;
 
+  // 0.2.0 B2: the customers a screen holds ids of (1 to 100 uuids), with the other filters, deactivated ones included
+  @IdList()
+  ids?: string[];
+
   // Default: name ascending
   @SortBy(CUSTOMER_SORT_COLUMNS)
   sortBy?: (typeof CUSTOMER_SORT_COLUMNS)[number];
@@ -92,16 +97,20 @@ export class SearchCustomersQueryDto extends PaginationQueryDto {
   cursor?: string;
 }
 
-export class CustomerLedgerQueryDto extends PaginationQueryDto {
+/**
+ * GET /customers/:id/open-bills (0.2.0 A3): one customer's open bills, a page at a time. `cursor` is the previous page's nextCursor
+ * (the same sort and filters), instead of page.
+ */
+export class CustomerOpenBillsQueryDto extends PaginationQueryDto {
   @SearchText()
   search?: string; // Matches the bill reference
 
   @FilterId()
   orderId?: string;
 
-  // Only bills past their due date. A query string always arrives as text
+  // Only bills past their due date (true) or not yet (false). A query string always arrives as text
   @IsOptional()
-  @Transform(({ obj, key }) => (obj[key] === 'true' ? true : obj[key] === 'false' ? false : obj[key]))
+  @queryBoolean()
   @IsBoolean()
   overdue?: boolean;
 
@@ -119,16 +128,43 @@ export class CustomerLedgerQueryDto extends PaginationQueryDto {
   @SortOrder()
   sortOrder?: 'asc' | 'desc';
 
-  // Continues the running ledger (entries) from the previous response's nextCursor
+  @Cursor()
+  cursor?: string;
+}
+
+/**
+ * GET /customers/:id/history (0.2.0 step 5-16): the customer's audit trail, newest first. `cursor` is the previous page's
+ * nextCursor, instead of page.
+ */
+export class CustomerHistoryQueryDto extends PaginationQueryDto {
+  // Business dates on the entry's time
+  @BusinessDate()
+  from?: string;
+
+  @BusinessDate()
+  to?: string;
+
+  @Cursor()
+  cursor?: string;
+}
+
+/**
+ * GET /customers/:id/ledger: the running ledger, a page of entries at a time (0.2.0 A3). The open bills are GET /customers/:id/open-bills.
+ */
+export class CustomerLedgerQueryDto extends PaginationQueryDto {
+  // Business dates: the entries from the start of `from` to the end of `to`
+  @BusinessDate()
+  from?: string;
+
+  @BusinessDate()
+  to?: string;
+
+  // Continues the running ledger (entries) from the previous response's nextCursor, which carries the balance the page starts from
   @Cursor()
   cursor?: string;
 
-  // Continues the open bills (items) from the previous response's billsNextCursor, instead of page
-  @Cursor()
-  billsCursor?: string;
-
-  // The running ledger's order (entries). Default asc, oldest first; desc pages newest first, each row still with the balance
-  // after it. sortBy and sortOrder order the open bills (items), not the entries. A cursor works only in the order it was made in
+  // The running ledger's order. Default asc, oldest first; desc pages newest first, each row still with the balance after it. A cursor
+  // works only in the order it was made in
   @IsOptional()
   @IsIn(['asc', 'desc'])
   entriesOrder?: 'asc' | 'desc';
@@ -146,6 +182,18 @@ export class ListOwnersQueryDto extends PaginationQueryDto {
   @queryBoolean()
   @IsBoolean()
   includeInactive?: boolean;
+
+  // 0.2.0 9d: the owners a receivables screen shows (its owner filter, its totals by owner): every active owner, and an inactive one
+  // only while a customer of it (not the sister company's ledger) still has a balance. Ignored with includeInactive=true (all)
+  @IsOptional()
+  @queryBoolean()
+  @IsBoolean()
+  withDues?: boolean;
+
+  // 0.2.0 9d: one owner by its id, with its totals (a screen opened with ?owner=<id> names it and shows its ageing), active or not
+  @IsOptional()
+  @IsUUID()
+  id?: string;
 
   // Default: name ascending
   @SortBy(OWNER_SORT_COLUMNS)

@@ -14,6 +14,7 @@ import { join, relative } from 'path';
 import { spawnSync } from 'child_process';
 import { HttpException } from '@nestjs/common';
 import * as dates from '../src/common/utils/date.util';
+import { financialYearOf } from '../src/common/utils/financial-year.util';
 import { csvInstant } from '../src/common/utils/csv.util';
 import { documentNumberYear } from '../src/common/utils/document-sequence.util';
 import { voucherInstant } from '../src/common/utils/tally-bring-in.util';
@@ -89,6 +90,8 @@ const BANNED: { name: string; pattern: RegExp }[] = [
 
 /** Where a rule does not apply, and why. Each entry must still match something, or it is removed. Only the module's default. */
 const ALLOWED: { file: string; name: string; why: string }[] = [
+  { file: 'src/common/utils/financial-year.util.ts', name: "an instant's UTC date: toISOString().slice(0, 10)", why: 'the shared financial-year helper (brief-5), kept identical' },
+  { file: 'src/common/utils/financial-year.util.ts', name: '330 used as an offset', why: 'the shared financial-year helper (brief-5), kept identical' },
   { file: 'src/common/utils/date.util.ts', name: "'Asia/Kolkata' written outside the date module", why: 'the default of BUSINESS_TIME_ZONE' },
 ];
 
@@ -355,6 +358,19 @@ async function main() {
     const banned = findings.filter((f) => !allowed(f));
     assert.deepStrictEqual(banned.map((f) => `${f.file}:${f.line} ${f.name}: ${f.text}`), []);
     for (const a of ALLOWED) assert.ok(findings.some((f) => f.file === a.file && f.name === a.name), `the exception for ${a.file} (${a.name}) is no longer needed: remove it`);
+  });
+
+  await check('0.2.0 step 5-2: financialYearOf (financial-year.util.ts) gives the start year: 31 Mar, 1 Apr, a date value and 00:10 IST on 1 Apr', () => {
+    assert.strictEqual(financialYearOf('2027-03-31'), 2026, '31 March: the old year');
+    assert.strictEqual(financialYearOf('2027-04-01'), 2027, '1 April: the new year');
+    // A `date` column's value as Prisma gives it (midnight UTC of its day): its calendar day
+    assert.strictEqual(financialYearOf(dates.toDbDate('2027-03-31')), 2026, 'a date value of 31 March');
+    assert.strictEqual(financialYearOf(dates.toDbDate('2027-04-01')), 2027, 'a date value of 1 April');
+    // A timestamp: its India calendar day. 00:10 IST on 1 April is 18:40 UTC on 31 March
+    assert.strictEqual(financialYearOf(new Date(Date.UTC(2027, 2, 31, 18, 40))), 2027, '00:10 IST on 1 April');
+    assert.strictEqual(financialYearOf(new Date(Date.UTC(2027, 2, 31, 18, 20))), 2026, '23:50 IST on 31 March');
+    assert.strictEqual(financialYearOf('2027-03-31T18:40:00.000Z'), 2027, 'an RFC 3339 instant');
+    assert.throws(() => financialYearOf('not a date'), /not a date/);
   });
 
   for (const [name, ok, detail] of results) console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? `\n      ${detail}` : ''}`);

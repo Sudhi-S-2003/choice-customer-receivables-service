@@ -93,7 +93,7 @@ export class CustomerPriceRulesService {
       // A level may have been retired since the rule ended: what stays in force stands on an active one
       const baseLevelCode = dto.baseLevelCode ?? current.baseLevelCode;
       if (baseLevelCode !== current.baseLevelCode || (current.active && (to === null || to >= businessToday()))) this.prices.assertBase(levels, baseLevelCode);
-      if (current.active) this.assertFree((await activeRules(tx, companyId, customerId)).filter((r) => r.id !== ruleId), { scope: current.scope, scopeId: current.scopeId, from, to });
+      if (current.active) this.assertFree(await activeRules(tx, companyId, customerId, ruleId), { scope: current.scope, scopeId: current.scopeId, from, to });
       const data = {
         baseLevelCode,
         percent: dto.percent === undefined ? current.percent : new Prisma.Decimal(dto.percent),

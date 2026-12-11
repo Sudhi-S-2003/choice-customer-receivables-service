@@ -2,7 +2,7 @@
  * P6 wave 1 (choice-doc plans/0.1.0/P6-BUILD-CONTRACT.md sections 2 and 3): the parts of the collection owner master (M1), the
  * customer loose ends and sister mark (M3) and a new customer's channel that run without a database: the routes and their
  * permissions, the request bodies, the name key, the CSV's active and sister_company columns, the contract view and the init.
- * What needs rows, locks and indexes is on PostgreSQL in test/master-data-db.ts.
+ * What needs rows, locks and indexes is on PostgreSQL in test/index-plans-db.ts.
  *
  *   npx ts-node test/master-data-exercise.ts
  */
@@ -18,6 +18,7 @@ import { PERMISSIONS_KEY } from '../src/common/decorators/permissions.decorator'
 import { nameKeyOf, tallyGroupKeyOf } from '../src/common/utils/name-key.util';
 import { CustomersController } from '../src/modules/customers/customers.controller';
 import { OwnersController } from '../src/modules/customers/owners.controller';
+import { OwnersService } from '../src/modules/customers/owners.service';
 import { CUSTOMER_CSV_COLUMNS, csvRowOf, readActiveCell, readCustomerRow } from '../src/modules/customers/customer-master.rules';
 import { CreateCustomerDto, CreateOwnerDto, ListOwnersQueryDto, OwnerStatusDto, SisterCompanyDto, UpdateCustomerDto, UpdateOwnerDto } from '../src/modules/customers/dto/customer.dto';
 
@@ -46,8 +47,29 @@ async function main() {
     for (const m of ['createOwner', 'updateOwner', 'deactivateOwner', 'reactivateOwner']) assert.deepStrictEqual(owner(m), [PERMISSIONS.SETTINGS_MANAGE], m);
     assert.deepStrictEqual(owner('linkStaff'), [PERMISSIONS.ADMIN_USERS_MANAGE]);
     assert.deepStrictEqual(owner('listOwners'), [PERMISSIONS.CUSTOMER_READ]);
+    assert.deepStrictEqual(owner('exportOwners'), [PERMISSIONS.CUSTOMER_READ]);
     assert.deepStrictEqual(Reflect.getMetadata(PERMISSIONS_KEY, (CustomersController.prototype as any).setSisterCompany), [PERMISSIONS.SETTINGS_MANAGE]);
     assert.strictEqual(PERMISSIONS.SETTINGS_MANAGE, 'admin:settings:manage');
+  });
+
+  await check('Owners CSV (0.2.0 9c): every page of the list, inactive owners marked, then Unassigned, with the list\'s own totals; past 10 pages refused, not cut', async () => {
+    const totals = (n: number) => ({ customerCount: n, totals: { customers: n, outstanding: n * 1000, overdue: n * 100, buckets: [1, 2, 3, 4, n] } });
+    const pages: number[] = [];
+    const service = new OwnersService({} as any, {} as any);
+    (service as any).listOwners = async (_companyId: string, q: ListOwnersQueryDto) => {
+      pages.push(q.page);
+      assert.strictEqual(q.includeInactive, true, 'inactive owners are in the file');
+      const items = q.page === 1 ? [{ name: 'North', title: 'Sales', active: true, ...totals(2) }] : [{ name: '=Past', title: null, active: false, ...totals(0) }];
+      return { items, unassigned: totals(1), pagination: { hasNextPage: q.page === 1 } };
+    };
+    const file = await service.exportCsv('CTL');
+    assert.deepStrictEqual(pages, [1, 2]);
+    const lines = file.csv.replace(/^﻿/, '').trim().split('\r\n');
+    assert.strictEqual(lines[0], 'Collection owner,Active,Customers with dues,Outstanding,Overdue,Not yet due,0-7 days past due,8-15 days past due,16-30 days past due,30+ days past due');
+    assert.deepStrictEqual(lines.slice(1), ['North · Sales,Yes,2,2000.00,200.00,1.00,2.00,3.00,4.00,2.00', "'=Past,No,0,0.00,0.00,1.00,2.00,3.00,4.00,0.00", 'Unassigned,Yes,1,1000.00,100.00,1.00,2.00,3.00,4.00,1.00']);
+    assert.match(file.fileName, /^receivables-by-collection-owner_CTL_\d{4}-\d{2}-\d{2}\.csv$/);
+    (service as any).listOwners = async () => ({ items: [], unassigned: totals(0), pagination: { hasNextPage: true } });
+    await assert.rejects(service.exportCsv('CTL'), (e: any) => e?.getResponse?.().error === ERROR_CODES.RANGE_TOO_LARGE);
   });
 
   await check('Owner bodies: a name of 2 to 80 characters with its spaces collapsed, an optional title and Tally group (never blank); an edit takes any of the three, title null clears it; a reason of at least 3 characters, 500 at most', async () => {
@@ -66,6 +88,15 @@ async function main() {
     await refused(OwnerStatusDto, { reason: 'ab' });
     await refused(OwnerStatusDto, { reason: 'x'.repeat(501) });
     assert.strictEqual((await pipe.transform({ includeInactive: 'true' }, { type: 'query', metatype: ListOwnersQueryDto })).includeInactive, true);
+    // 0.2.0 9d: withDues (the active owners and the inactive ones still owed money) and one owner by its id
+    assert.strictEqual((await pipe.transform({ withDues: 'true' }, { type: 'query', metatype: ListOwnersQueryDto })).withDues, true);
+    assert.strictEqual((await pipe.transform({ withDues: 'false' }, { type: 'query', metatype: ListOwnersQueryDto })).withDues, false);
+    const ownerId = '0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b';
+    assert.strictEqual((await pipe.transform({ id: ownerId }, { type: 'query', metatype: ListOwnersQueryDto })).id, ownerId);
+    await assert.rejects(pipe.transform({ id: 'own-1' }, { type: 'query', metatype: ListOwnersQueryDto }), (e: any) => e.getStatus() === 400);
+    // Its inactive owners are probed on a partial index whose condition the raw statement writes out
+    assert.match(sql(), /CREATE INDEX "customers_companyId_ownerId_dues_idx" ON "customers"\("companyId", "ownerId"\) WHERE "sisterCompany" IS NULL AND "currentOutstanding" <> 0;/);
+    assert.match(source('modules', 'customers', 'owners.service.ts'), /c\."sisterCompany" IS NULL AND c\."currentOutstanding" <> 0\)/);
   });
 
   await check('The sister mark body: CTL or FS from the shared company list, or null to take it off, with a reason; another value or no reason is 400', async () => {
@@ -144,8 +175,8 @@ async function main() {
     assert.match(service, /owner = dto\.ownerId \? await lockOwnerForAssignment\(tx, companyId, dto\.ownerId\) : null;/);
     assert.match(service, /if \(active && current\.ownerId\) await lockOwnerForAssignment\(tx, companyId, current\.ownerId\);/);
     assert.match(importer, /for \(const ownerId of owners\) await lockOwnerForAssignment\(tx, companyId, ownerId\);/);
-    // A save (one row or many), a removal and a file
-    assert.strictEqual((prices.match(/this\.assertActive\(customer\);/g) ?? []).length, 3);
+    // A save (one row or many: a removal is a row since 0.2.0 step 5-13) and a file
+    assert.strictEqual((prices.match(/this\.assertActive\(customer\);/g) ?? []).length, 2);
     assert.match(prices, /error: ERROR_CODES\.CUSTOMER_INACTIVE/);
   });
 

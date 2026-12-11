@@ -8,6 +8,8 @@ import { ERROR_CODES } from '../../common/constants/business.constants';
 import { assertShallow, boundedTotal } from '../../common/dto/bounded-list';
 import { cursorPage, decodeCursor } from '../../common/dto/cursor';
 import { cursorInstant } from '../../common/dto/cursor-instant';
+import { noRowForNonUuid } from '../../common/utils/uuidv7.util';
+import { addDays, startOfBusinessDay } from '../../common/utils/date.util';
 
 export interface OrderRef {
   orderId: string;
@@ -21,7 +23,7 @@ export interface OrderRef {
 export interface CustomerInvoice {
   orderId: string;
   orderNo: string;
-  invoiceNo: string;
+  invoiceNo: string | null;
   invoicedAt: Date;
   grandTotal: Prisma.Decimal;
   amountReceived: Prisma.Decimal;
@@ -49,7 +51,7 @@ export interface CreditableLine {
 export interface CreditableInvoice {
   orderId: string;
   orderNo: string;
-  invoiceNo: string;
+  invoiceNo: string | null;
   invoicedAt: Date | null;
   companyId: string;
   customerId: string;
@@ -77,9 +79,11 @@ const INVOICE_COLUMNS = `order_id, order_no, invoice_no, invoiced_at, grand_tota
 const SETTLED = `amount_received + credit_amount >= grand_total - 0.005`;
 // The invoice rows' place in the ledger order: kind INVOICE, id the order id, compared byte by byte like the other rows. Each states the
 // plain bound on invoiced_at, where the index scan starts: an OR is only a filter to PostgreSQL, and reads from the customer's first invoice
-const AFTER = `invoiced_at >= $3::timestamptz AND (invoiced_at > $3::timestamptz OR 'INVOICE' COLLATE "C" > $4 OR ('INVOICE' = $4 AND order_id COLLATE "C" > $5))`;
-const AT_OR_BEFORE = `invoiced_at <= $3::timestamptz AND (invoiced_at < $3::timestamptz OR 'INVOICE' COLLATE "C" < $4 OR ('INVOICE' = $4 AND order_id COLLATE "C" <= $5))`;
-const BEFORE = `invoiced_at <= $3::timestamptz AND (invoiced_at < $3::timestamptz OR 'INVOICE' COLLATE "C" < $4 OR ('INVOICE' = $4 AND order_id COLLATE "C" < $5))`;
+// order_id is a uuid: compared as text byte by byte (the cursor id may be another kind's, with a suffix, so it is never cast to uuid); ordered as
+// the uuid itself, which is the same byte order and the order its index holds
+const AFTER = `invoiced_at >= $3::timestamptz AND (invoiced_at > $3::timestamptz OR 'INVOICE' COLLATE "C" > $4 OR ('INVOICE' = $4 AND order_id::text COLLATE "C" > $5))`;
+const AT_OR_AFTER = `invoiced_at >= $3::timestamptz AND (invoiced_at > $3::timestamptz OR 'INVOICE' COLLATE "C" > $4 OR ('INVOICE' = $4 AND order_id::text COLLATE "C" >= $5))`;
+const BEFORE = `invoiced_at <= $3::timestamptz AND (invoiced_at < $3::timestamptz OR 'INVOICE' COLLATE "C" < $4 OR ('INVOICE' = $4 AND order_id::text COLLATE "C" < $5))`;
 // Cash on delivery invoices still with the drivers, of one customer
 const MAX_UNSETTLED = 500;
 
@@ -105,6 +109,7 @@ export class OrderReaderService implements OnModuleDestroy {
       query_timeout: 3_000,
       application_name: 'customer-receivables-service',
     });
+    noRowForNonUuid(this.pool, this.logger);
     this.pool.on('error', (err) => this.logger.error(`Order read pool error: ${err.message}`));
   }
 
@@ -117,7 +122,7 @@ export class OrderReaderService implements OnModuleDestroy {
     const ids = [...new Set(orderIds.filter(Boolean))];
     if (ids.length === 0) return new Map();
     const rows = await this.query(
-      `SELECT order_id, order_no, invoice_no, company_id, customer_id, grand_total FROM v_dispatch_orders WHERE order_id = ANY($1::text[])`,
+      `SELECT order_id, order_no, invoice_no, company_id, customer_id, grand_total FROM v_dispatch_orders WHERE order_id = ANY($1::uuid[])`,
       [ids],
     );
     return new Map(
@@ -161,7 +166,7 @@ export class OrderReaderService implements OnModuleDestroy {
     params.push(limit);
     const rows = await this.query(
       `SELECT ${INVOICE_COLUMNS} FROM v_customer_invoices WHERE ${where.join(' AND ')}
-        ORDER BY invoiced_at, order_id COLLATE "C" LIMIT $${params.length}`,
+        ORDER BY invoiced_at, order_id LIMIT $${params.length}`,
       params,
     );
     return rows.map((r) => this.toInvoice(r));
@@ -193,35 +198,32 @@ export class OrderReaderService implements OnModuleDestroy {
     params.push(limit);
     const rows = await this.query(
       `SELECT ${INVOICE_COLUMNS} FROM v_customer_invoices WHERE ${where.join(' AND ')}
-        ORDER BY invoiced_at DESC, order_id COLLATE "C" DESC LIMIT $${params.length}`,
+        ORDER BY invoiced_at DESC, order_id DESC LIMIT $${params.length}`,
       params,
     );
     return rows.map((r) => this.toInvoice(r));
   }
 
   /**
-   * The settled invoices' total up to and including a position, strictly before one, before a date, or all of them (everything):
-   * their part of a balance. Nothing named is 0, the opening balance of a ledger read from its start. A balance is the sum of what
-   * came before it, so this reads one side of one customer's invoices, from the position back: no balance is stored.
+   * The settled invoices' total from a position on (at it included, or strictly after it), from a moment on, or nothing: their part of
+   * what moved after a balance (0.2.0 Q2). A ledger balance is currentOutstanding less what moved after it, so this reads one customer's
+   * invoices from the bound to today, on sales_orders [companyId, customerId, invoicedAt] (the plain bound on invoiced_at starts the scan),
+   * never its history before it.
    */
-  async ledgerInvoicesTotal(
+  async ledgerInvoicesLater(
     companyId: string,
     customerId: string,
-    upTo: { position?: LedgerPosition; beforePosition?: LedgerPosition; before?: Date; everything?: boolean },
+    since: { atOrAfter?: LedgerPosition; after?: LedgerPosition; from?: Date },
   ): Promise<Prisma.Decimal> {
     const params: unknown[] = [companyId, customerId];
+    const position = since.atOrAfter ?? since.after;
     let bound: string;
-    if (upTo.position) {
-      params.push(sqlInstant(upTo.position.at), upTo.position.kind, upTo.position.id);
-      bound = AT_OR_BEFORE;
-    } else if (upTo.beforePosition) {
-      params.push(sqlInstant(upTo.beforePosition.at), upTo.beforePosition.kind, upTo.beforePosition.id);
-      bound = BEFORE;
-    } else if (upTo.before) {
-      params.push(sqlInstant(upTo.before));
-      bound = `invoiced_at < $3::timestamptz`;
-    } else if (upTo.everything) {
-      bound = 'TRUE';
+    if (position) {
+      params.push(sqlInstant(position.at), position.kind, position.id);
+      bound = since.atOrAfter ? AT_OR_AFTER : AFTER;
+    } else if (since.from) {
+      params.push(sqlInstant(since.from));
+      bound = `invoiced_at >= $3::timestamptz`;
     } else {
       return new Prisma.Decimal(0);
     }
@@ -247,11 +249,11 @@ export class OrderReaderService implements OnModuleDestroy {
   }
 
   /** Invoice numbers of some orders (one page's), for receipts that name an order but no bill. */
-  async invoiceNosOf(companyId: string, orderIds: string[]): Promise<Map<string, string>> {
+  async invoiceNosOf(companyId: string, orderIds: string[]): Promise<Map<string, string | null>> {
     const ids = [...new Set(orderIds.filter(Boolean))];
     if (ids.length === 0) return new Map();
-    const rows = await this.query(`SELECT order_id, invoice_no FROM v_customer_invoices WHERE company_id = $1 AND order_id = ANY($2::text[])`, [companyId, ids]);
-    return new Map(rows.map((r) => [r.order_id as string, r.invoice_no as string]));
+    const rows = await this.query(`SELECT order_id, invoice_no FROM v_customer_invoices WHERE company_id = $1 AND order_id = ANY($2::uuid[])`, [companyId, ids]);
+    return new Map(rows.map((r) => [r.order_id as string, r.invoice_no as string | null]));
   }
 
   private toInvoice(r: any): CustomerInvoice {
@@ -276,14 +278,21 @@ export class OrderReaderService implements OnModuleDestroy {
 
   /**
    * Stage 3: the invoice a credit note entered in Tally is set against (Agst Ref), by its number, for this customer in this book.
-   * Null when the customer has no such invoice: an opening bill cannot take a brought-in note.
+   * Null when the customer has no such invoice: an opening bill cannot take a brought-in note. 0.2.0 step 5-3b: a number is unique
+   * only per series and financial year (CTL's yearly series restart on 1 April) and Tally's Agst Ref names no year, so of the
+   * customer's invoices of that number the latest invoiced before the end of the note's India calendar day (`noteDay`, the voucher
+   * date) is taken: a note never attaches to a later invoice, nor to one gone from Tally (its number may be another's now). One statement: the invoice by its number (order-sales'
+   * sales_orders_companyId_invoiceNo_invoiceFy_key, a row a year), then its lines by its order.
    */
-  async creditableInvoiceByNo(companyId: string, customerId: string, invoiceNo: string): Promise<CreditableInvoice | null> {
-    const rows = await this.query(`SELECT ${CREDITABLE_COLUMNS} FROM v_creditable_invoice_lines WHERE company_id = $1 AND customer_id = $2 AND invoice_no = $3`, [
-      companyId,
-      customerId,
-      invoiceNo,
-    ]);
+  async creditableInvoiceByNo(companyId: string, customerId: string, invoiceNo: string, noteDay: string): Promise<CreditableInvoice | null> {
+    const before = startOfBusinessDay(addDays(noteDay, 1));
+    const rows = await this.query(
+      `SELECT ${CREDITABLE_COLUMNS} FROM v_creditable_invoice_lines
+        WHERE order_id = (SELECT order_id FROM v_creditable_invoices
+                           WHERE company_id = $1 AND customer_id = $2 AND invoice_no = $3 AND tally_gone IS NULL AND invoiced_at < $4::timestamptz
+                           ORDER BY invoiced_at DESC, order_id DESC LIMIT 1)`,
+      [companyId, customerId, invoiceNo, sqlInstant(before)],
+    );
     return this.toInvoices(rows)[0] ?? null;
   }
 
@@ -350,7 +359,7 @@ export class OrderReaderService implements OnModuleDestroy {
       (r) => r.at?.toISOString() ?? null,
     );
     if (slice.items.length === 0) return { total, capped, invoices: [], nextCursor: null };
-    const rows = await this.query(`SELECT ${CREDITABLE_COLUMNS} FROM v_creditable_invoice_lines WHERE order_id = ANY($1::text[])`, [slice.items.map((r) => r.id)]);
+    const rows = await this.query(`SELECT ${CREDITABLE_COLUMNS} FROM v_creditable_invoice_lines WHERE order_id = ANY($1::uuid[])`, [slice.items.map((r) => r.id)]);
     const byId = new Map(this.toInvoices(rows).map((i) => [i.orderId, i]));
     return { total, capped, invoices: slice.items.map((r) => byId.get(r.id)!).filter(Boolean), nextCursor: slice.nextCursor };
   }

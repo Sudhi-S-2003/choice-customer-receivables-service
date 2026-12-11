@@ -1,8 +1,8 @@
 import { applyDecorators } from '@nestjs/common';
 import { Transform, Type } from 'class-transformer';
 import { IsBoolean, IsIn, IsInt, IsNotEmpty, IsNumber, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
-import { ContraType, PettyVoucherStatus } from '@prisma/client';
-import { BusinessDate, CsvIn, Cursor, FilterId, SAFE_ID } from '../../../common/dto/list-query';
+import { ContraType } from '@prisma/client';
+import { BusinessDate, Cursor, FilterId, SAFE_ID } from '../../../common/dto/list-query';
 import { PaginationQueryDto } from '../../../common/dto/pagination.dto';
 import { TallyAmount, TallyBringInDto, TallyId } from '../../../common/dto/tally-bring-in.dto';
 
@@ -213,24 +213,4 @@ export class OfficeCashEntriesQueryDto {
   // The previous page's nextCursor, sent with the same dates, or GET /office-cash's
   @Cursor()
   cursor?: string;
-}
-
-/** GET /office-cash/cash-to-md and /office-cash/contra: every voucher, newest first, by page or cursor on (createdAt, id). */
-export class OfficeCashVouchersQueryDto extends PaginationQueryDto {
-  // Business dates, on createdAt
-  @BusinessDate()
-  from?: string;
-
-  @BusinessDate()
-  to?: string;
-
-  // Keyset: the previous page's nextCursor, instead of page (AGENT.md §3.3)
-  @Cursor()
-  cursor?: string;
-}
-
-/** GET /office-cash/petty: the same, and by status (one or several). */
-export class PettyVouchersQueryDto extends OfficeCashVouchersQueryDto {
-  @CsvIn(Object.values(PettyVoucherStatus))
-  status?: PettyVoucherStatus[];
 }

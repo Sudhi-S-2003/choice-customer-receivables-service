@@ -13,29 +13,10 @@ import { CustomerChannel } from '@prisma/client';
  */
 export const CASH_CUSTOMER_TERMS = { creditLimit: 0, creditDays: 0, creditCycle: null } as const;
 
-export const CREDIT_RULES = {
-  // Utilisation % at which a customer moves to WARN
-  WARN_PCT: Number(process.env.CREDIT_WARN_PCT ?? 80),
-  // Days past due after which overdue debt moves a customer to BLOCK
-  OVERDUE_GRACE_DAYS: Number(process.env.OVERDUE_GRACE_DAYS ?? 30),
-} as const;
-
 export const COUNTER_RULES = {
-  // Opening change float kept strictly outside the books
-  CHANGE_FLOAT: Number(process.env.COUNTER_CHANGE_FLOAT ?? 4000),
   DEFAULT_COUNTER_ID: 'COUNTER-01',
   // Indian currency notes & coins accepted at the counter
   VALID_DENOMINATIONS: ['500', '200', '100', '50', '20', '10', '5', '2', '1'] as string[],
-} as const;
-
-// Office cash and credit note rules: only the fallback when compliance's v_system_settings cannot be read
-export const CASH_RULES = {
-  // A petty voucher above this waits for the supervisor
-  PETTY_CASH_LIMIT: Number(process.env.PETTY_CASH_LIMIT ?? 2000),
-  // A credit note above this, or any refund, waits for the supervisor
-  CREDIT_NOTE_LIMIT: Number(process.env.CREDIT_NOTE_LIMIT ?? 5000),
-  OFFICE_CASH_LEDGER: process.env.OFFICE_CASH_LEDGER ?? 'CASH IN HAND - OFFICE',
-  MD_CASH_LEDGER: process.env.MD_CASH_LEDGER ?? 'CASH TAKEN BY MD',
 } as const;
 
 // Sister legal entities on the platform (AGENT.md §3.6)
@@ -92,6 +73,13 @@ export const CUSTOMER_AUDIT_ACTIONS = {
   // M3: POST /customers/:id/deactivate and /reactivate, each with its reason
   CUSTOMER_DEACTIVATED: 'CUSTOMER_DEACTIVATED',
   CUSTOMER_REACTIVATED: 'CUSTOMER_REACTIVATED',
+  // Customer groups (0.2.0 step 5-11): customer-groups.service.ts, each in its change's transaction
+  CUSTOMER_GROUP_CREATED: 'CUSTOMER_GROUP_CREATED',
+  CUSTOMER_GROUP_UPDATED: 'CUSTOMER_GROUP_UPDATED',
+  CUSTOMER_GROUP_DEACTIVATED: 'CUSTOMER_GROUP_DEACTIVATED',
+  CUSTOMER_GROUP_REACTIVATED: 'CUSTOMER_GROUP_REACTIVATED',
+  CUSTOMER_GROUP_MEMBERS_ADDED: 'CUSTOMER_GROUP_MEMBERS_ADDED',
+  CUSTOMER_GROUP_MEMBERS_REMOVED: 'CUSTOMER_GROUP_MEMBERS_REMOVED',
   // The customer master (customers.service.ts, customer-import.service.ts)
   CUSTOMER_CREATED: 'CUSTOMER_CREATED',
   CUSTOMER_EDITED: 'CUSTOMER_EDITED',
@@ -116,12 +104,33 @@ export const CUSTOMER_AUDIT_ACTIONS = {
   CREDIT_NOTE_REJECTED: 'CREDIT_NOTE_REJECTED',
   CREDIT_NOTE_SET_OFF: 'CREDIT_NOTE_SET_OFF',
   CREDIT_NOTE_REVERSED: 'CREDIT_NOTE_REVERSED',
+  // 0.2.0 piece 13a (D2-49 amended): a cancel or alter of a document that may be in Tally is requested, then Tally confirms or refuses
+  // it (tally-sync-events), or a person withdraws the request. A receipt's undo is RECEIPT_REVERSED when applied
+  RECEIPT_REVERSED: 'RECEIPT_REVERSED',
+  RECEIPT_CANCEL_REQUESTED: 'RECEIPT_CANCEL_REQUESTED',
+  RECEIPT_CANCEL_CONFIRMED: 'RECEIPT_CANCEL_CONFIRMED',
+  RECEIPT_TALLY_REFUSED: 'RECEIPT_TALLY_REFUSED',
+  RECEIPT_TALLY_REQUEST_WITHDRAWN: 'RECEIPT_TALLY_REQUEST_WITHDRAWN',
+  OFFICE_CASH_CANCEL_REQUESTED: 'OFFICE_CASH_CANCEL_REQUESTED',
+  OFFICE_CASH_CANCEL_CONFIRMED: 'OFFICE_CASH_CANCEL_CONFIRMED',
+  OFFICE_CASH_TALLY_REFUSED: 'OFFICE_CASH_TALLY_REFUSED',
+  OFFICE_CASH_TALLY_REQUEST_WITHDRAWN: 'OFFICE_CASH_TALLY_REQUEST_WITHDRAWN',
+  CREDIT_NOTE_CANCEL_REQUESTED: 'CREDIT_NOTE_CANCEL_REQUESTED',
+  CREDIT_NOTE_ALTER_REQUESTED: 'CREDIT_NOTE_ALTER_REQUESTED',
+  CREDIT_NOTE_CANCEL_CONFIRMED: 'CREDIT_NOTE_CANCEL_CONFIRMED',
+  CREDIT_NOTE_ALTER_CONFIRMED: 'CREDIT_NOTE_ALTER_CONFIRMED',
+  CREDIT_NOTE_TALLY_REFUSED: 'CREDIT_NOTE_TALLY_REFUSED',
+  CREDIT_NOTE_TALLY_REQUEST_WITHDRAWN: 'CREDIT_NOTE_TALLY_REQUEST_WITHDRAWN',
   // tally-sync-service reported that the ledger group move reached Tally
   TALLY_GROUP_SYNCED: 'CUSTOMER_TALLY_GROUP_SYNCED',
   // A FROM_TALLY office cash line another owner's bring-in asked for (a cash supplier payment entered in Tally). The documents
   // this service brings in are audited under their own action (COLLECTION, CREDIT_NOTE_ISSUED, CASH_TO_MD, CONTRA, PETTY_PAID)
   // with refs.fromTally = true
   OFFICE_CASH_FROM_TALLY: 'OFFICE_CASH_FROM_TALLY',
+  // 0.2.0 step 4-3: Tally's number taken from voucher.numbered (a receipt, a credit note, an office cash voucher, a note's cash refund),
+  // or another number than the one the document carries (ours kept), written once by tally-numbers.service.ts
+  TALLY_NUMBER_APPLIED: 'TALLY_NUMBER_APPLIED',
+  TALLY_NUMBER_MISMATCH: 'TALLY_NUMBER_MISMATCH',
 } as const;
 
 // P6e: a customer's active wider rules, and the own prices one file may hold
@@ -134,10 +143,9 @@ export const JOBS = {
   PRICE_DAILY: 'customer-price-daily',
   // Not a job: the gate of the alert that says the price refreshes wait too long, one run an hour at most
   PRICE_LATE: 'customer-price-late',
+  // 0.2.0 step 5-3: the copies of a sale's invoice number still empty whose sale is numbered (tally-outcomes/tally-number-catch-up.ts), each hour
+  TALLY_NUMBER_CATCH_UP: 'tally-number-catch-up',
 } as const;
-
-// Fallback only, when compliance's v_system_settings cannot be read: the value in force is its rateAlertPct
-export const RATE_ALERT_PCT = Number(process.env.RATE_ALERT_PCT ?? 10);
 
 // The most an order line's rate may be: a customer's price above it could not be billed
 export const MAX_UNIT_PRICE = 99_999_999.99;
@@ -157,6 +165,45 @@ export const CASH_CUSTODY = {
   HANDED_OVER: 'HANDED_OVER',
   // Brought in from Tally: the cash went straight to office cash (FROM_TALLY), never through a drawer, driver or collector
   OFFICE: 'OFFICE',
+  // 0.2.0 piece 13a: the receipt was reversed while its cash was in an open day's drawer, with the collector, or in office cash from
+  // Tally (that line drawn back): counted nowhere any more. A reversed receipt whose cash had already gone to office cash with a closed
+  // day keeps DESK or HANDED_OVER (that day is history) and draws the cash back from office cash instead
+  REVERSED: 'REVERSED',
+} as const;
+
+export const RECEIPT_STATUS = {
+  ACTIVE: 'ACTIVE',
+  REVERSED: 'REVERSED',
+} as const;
+
+/**
+ * 0.2.0 piece 13a (D2-49 amended): a document's open request while it waits for Tally (tallyRequest), and the outcome events of
+ * tally-sync-service (tally-sync-events, choice-doc tally-sync-contracts.md). The job kinds this service owns are the values of
+ * TALLY_KINDS: v_tally_document_states' ref is `<kind>:<docId>`.
+ */
+export const TALLY_REQUEST = {
+  CANCEL: 'CANCEL',
+  ALTER: 'ALTER',
+} as const;
+export type TallyRequestKind = (typeof TALLY_REQUEST)[keyof typeof TALLY_REQUEST];
+
+export const TALLY_KINDS = {
+  RECEIPT: 'RECEIPT',
+  CASH_TO_MD: 'CASH_TO_MD',
+  CONTRA: 'CONTRA',
+  PETTY_CASH: 'PETTY_CASH',
+  CREDIT_NOTE: 'CREDIT_NOTE',
+  CN_REFUND: 'CN_REFUND',
+} as const;
+
+// 0.2.0 step 4-3: voucher.numbered of a sale (docId the order) is read too, for the copies kept here of its invoice number (the bill's
+// ref and the refs and invoice numbers naming it); never a job kind of this service
+export const TALLY_SALES_KIND = 'SALES';
+
+export const TALLY_OUTCOME_EVENTS = {
+  VOUCHER_CANCELLED: 'choice.tally.voucher_cancelled',
+  VOUCHER_ALTERED: 'choice.tally.voucher_altered',
+  VOUCHER_REFUSED: 'choice.tally.voucher_refused',
 } as const;
 
 export const HANDOVER_SOURCE = {
@@ -169,6 +216,8 @@ export const KAFKA_TOPICS = {
   LOGISTICS_TRIP_EVENTS: 'logistics-trip-events',
   ORDER_LIFECYCLE: 'order-lifecycle-events',
   INVENTORY_STOCK_EVENTS: 'inventory-stock-events',
+  // 0.2.0 piece 13a: tally-sync-service's outcomes of a Cancel or Alter job (TALLY_OUTCOME_EVENTS)
+  TALLY_SYNC_EVENTS: 'tally-sync-events',
 } as const;
 
 export const KAFKA_EVENTS = {
@@ -193,6 +242,10 @@ export const KAFKA_EVENTS = {
   CREDIT_NOTE_REVERSED: 'choice.customer.credit_note_reversed',
   RETURN_INSPECTED: 'choice.inventory.return_inspected',
   RETURN_FLAG_ACKNOWLEDGED: 'choice.inventory.return_flag_acknowledged',
+  // 0.2.0 step 4-3: tally-sync-service's voucher.numbered (contract 7.3, tally-sync-events): Tally's number of a document it posted
+  TALLY_VOUCHER_NUMBERED: 'choice.tally.voucher_numbered',
+  // Where Tally has the voucher now: IN_TALLY, CANCELLED (cancelled there by a person) or REMOVED (deleted there)
+  TALLY_VOUCHER_STANDING: 'choice.tally.voucher_standing',
 } as const;
 
 export const DOCUMENT_SERIES = {
@@ -211,14 +264,10 @@ export const CREDIT_NOTE_PREFIXES: Record<string, string> = { CTL: 'CTL/CN', FS:
 // Rule 46(b): a tax document's number may not pass 16 characters
 export const DOC_NO_MAX_LENGTH = 16;
 
-// Fallback only, when compliance's v_system_settings cannot be read
-export const SELLER_STATE_CODE = process.env.SELLER_STATE_CODE ?? '32';
-
 export const ERROR_CODES = {
   CUSTOMER_NOT_FOUND: 'CUSTOMER_NOT_FOUND',
   CUSTOMER_CODE_EXISTS: 'CUSTOMER_CODE_EXISTS',
   GSTIN_STATE_MISMATCH: 'GSTIN_STATE_MISMATCH',
-  CUSTOMER_PRICE_NOT_FOUND: 'CUSTOMER_PRICE_NOT_FOUND',
   // P6e: rows of a save that changed since they were read; levels; a customer's rules
   PRICES_CHANGED: 'PRICES_CHANGED',
   // A price dated ahead while the customer has one of its own in force: it would take its place today
@@ -276,6 +325,16 @@ export const ERROR_CODES = {
   OWNER_INACTIVE: 'OWNER_INACTIVE',
   // P6 M3: a deactivated customer takes no new price, and no sister mark; order-sales refuses it more
   CUSTOMER_INACTIVE: 'CUSTOMER_INACTIVE',
+  // Customer groups (0.2.0 step 5-11): none of this book by that id; another of the book has the name; the group changed since it was
+  // read; a name with no letter or number; a members list read past page 1 by number
+  CUSTOMER_GROUP_NOT_FOUND: 'CUSTOMER_GROUP_NOT_FOUND',
+  CUSTOMER_GROUP_TAKEN: 'CUSTOMER_GROUP_TAKEN',
+  VERSION_CONFLICT: 'VERSION_CONFLICT',
+  NAME_REQUIRED: 'NAME_REQUIRED',
+  NOTHING_TO_CHANGE: 'NOTHING_TO_CHANGE',
+  USE_CURSOR: 'USE_CURSOR',
+  // An add from the customer list's filters with no filter: it would add the whole book
+  NO_FILTER: 'NO_FILTER',
   // The sister mark: one customer per sister company in a book, and never the book's own company
   SISTER_CUSTOMER_TAKEN: 'SISTER_CUSTOMER_TAKEN',
   SISTER_SELF: 'SISTER_SELF',
@@ -332,6 +391,11 @@ export const ERROR_CODES = {
   NOTHING_TO_CREDIT: 'NOTHING_TO_CREDIT',
   NOT_INVOICED: 'NOT_INVOICED',
   NOT_DELIVERED: 'NOT_DELIVERED',
+  // 0.2.0 D2-48: a note against an invoice whose date is not known (Rule 53(1A)); a customer with no state, so no place of supply
+  ORIGINAL_INVOICE_DATE_MISSING: 'ORIGINAL_INVOICE_DATE_MISSING',
+  CUSTOMER_STATE_MISSING: 'CUSTOMER_STATE_MISSING',
+  // 0.2.0 D2-52: a note without reference is a value only; goods returned, or anything with GST, must name its invoice
+  GOODS_NEED_INVOICE: 'GOODS_NEED_INVOICE',
   OVER_RETURN: 'OVER_RETURN',
   OVER_CREDIT: 'OVER_CREDIT',
   REFUND_INVOICE: 'REFUND_INVOICE',
@@ -349,6 +413,24 @@ export const ERROR_CODES = {
   // details.reason values of a refusal that no other route raises
   CREDIT_NOTE_NUMBER_USED: 'CREDIT_NOTE_NUMBER_USED',
   TALLY_TOTAL_DIFFERS: 'TALLY_TOTAL_DIFFERS',
+  // 0.2.0 piece 13a (D2-49 amended, F-c, F-d): a document whose Cancel was confirmed or sent is never reopened; one request at a time;
+  // a request already handed to Tally cannot be withdrawn; nothing to withdraw; the Tally state could not be read (a withdraw never
+  // guesses); something is set against the document; the credit note's IRN is still live; a receipt that settles an invoice directly
+  // (counter or delivery), or whose cash is still counted in an open billing day's handover, cannot be undone here
+  CANCEL_FINAL: 'CANCEL_FINAL',
+  TALLY_REQUEST_OPEN: 'TALLY_REQUEST_OPEN',
+  TALLY_REQUEST_SENT: 'TALLY_REQUEST_SENT',
+  NO_TALLY_REQUEST: 'NO_TALLY_REQUEST',
+  TALLY_STATE_UNAVAILABLE: 'TALLY_STATE_UNAVAILABLE',
+  SET_AGAINST: 'SET_AGAINST',
+  IRN_ACTIVE: 'IRN_ACTIVE',
+  RECEIPT_NOT_REVERSIBLE: 'RECEIPT_NOT_REVERSIBLE',
+  RECEIPT_CASH_IN_DRAWER: 'RECEIPT_CASH_IN_DRAWER',
+  // 0.2.0 step 4-3: voucher.numbered names a document not here (yet: 503, waited out then parked); Tally's number is one another
+  // document of the book carries (409, parked for a person); a print of a document still waiting for its number from Tally (409)
+  NUMBERED_DOCUMENT_NOT_FOUND: 'NUMBERED_DOCUMENT_NOT_FOUND',
+  TALLY_NUMBER_CLASH: 'TALLY_NUMBER_CLASH',
+  NUMBER_PENDING: 'NUMBER_PENDING',
 } as const;
 
 // Stage 3 (tally-bring-in-contract.md): the words a brought-in document carries, as the demo's bringIn.ts

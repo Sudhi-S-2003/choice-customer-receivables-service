@@ -8,7 +8,7 @@ import { CHANNEL_LEVEL, CUSTOMER_LEVEL, levelPrice, MAX_LEVEL_CHAIN, PRICE_DECIM
 import { addDays, BUSINESS_ZONE, BusinessDate, businessToday, startOfBusinessDay, toDbDate, wallClock } from '../../common/utils/date.util';
 import { toNumber } from '../../common/utils/money.util';
 import { countOf } from '../../common/utils/plural.util';
-import { uuidv7 } from '../../common/utils/uuidv7.util';
+import { NIL_UUID, uuidv7 } from '../../common/utils/uuidv7.util';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { OutboxService } from '../../infrastructure/messaging/outbox.service';
 import { ComplianceSettingsReaderService } from '../../infrastructure/readers/compliance-settings-reader.service';
@@ -204,7 +204,7 @@ export class CustomerPriceJobsService implements OnApplicationBootstrap, OnModul
 
   /** The next chunk of a refresh, in the step's transaction. Its row is held, so being asked for again waits for the commit. */
   async work(tx: Prisma.TransactionClient, id: string, limit: number): Promise<{ rows: number; done: boolean }> {
-    const [refresh] = await tx.$queryRaw<PriceRefresh[]>`SELECT * FROM price_refreshes WHERE id = ${id} FOR UPDATE`;
+    const [refresh] = await tx.$queryRaw<PriceRefresh[]>`SELECT * FROM price_refreshes WHERE id = ${id}::uuid FOR UPDATE`;
     if (!refresh || refresh.state === 'DONE') return { rows: 0, done: true };
     if (refresh.kind === 'LEVEL') return this.workLevel(tx, refresh, limit);
     return refresh.kind === 'ITEM' ? this.workItem(tx, refresh, limit) : this.workCustomer(tx, refresh, limit);
@@ -216,7 +216,7 @@ export class CustomerPriceJobsService implements OnApplicationBootstrap, OnModul
       SELECT c.id, (EXISTS (SELECT 1 FROM customer_price_rules r WHERE r."customerId" = c.id AND r.active)
                     OR EXISTS (SELECT 1 FROM customer_prices p WHERE p."companyId" = c."companyId" AND p."customerId" = c.id AND p.kind <> 'FIXED')) AS priced
         FROM customers c
-       WHERE c."companyId" = ${refresh.companyId} AND c.id > ${refresh.afterKey}
+       WHERE c."companyId" = ${refresh.companyId} AND c.id > ${refresh.afterKey}::uuid
        ORDER BY c.id
        LIMIT ${limit}`;
     await requestPrices(tx, 'CUSTOMER', refresh.companyId, rows.filter((r) => r.priced).map((r) => r.id), 'LEVEL', refresh.why, refresh.requestedBy);
@@ -231,20 +231,20 @@ export class CustomerPriceJobsService implements OnApplicationBootstrap, OnModul
         await tx.$queryRaw<{ customerId: string }[]>`
           SELECT DISTINCT r."customerId"
             FROM customer_price_rules r
-           WHERE r."companyId" = ${refresh.companyId} AND r.active AND r."customerId" > ${refresh.afterKey} ${on ? Prisma.sql`AND r."baseLevelCode" = ANY(${on}::text[])` : Prisma.empty}
+           WHERE r."companyId" = ${refresh.companyId} AND r.active AND r."customerId" > ${refresh.afterKey}::uuid ${on ? Prisma.sql`AND r."baseLevelCode" = ANY(${on}::text[])` : Prisma.empty}
            ORDER BY 1
            LIMIT ${limit}`
       : // The item's worked-out rows
         await tx.$queryRaw<{ customerId: string }[]>`
           SELECT p."customerId"
             FROM customer_prices p
-           WHERE p."companyId" = ${refresh.companyId} AND p."itemId" = ${refresh.key} AND p.kind <> 'FIXED' AND p."customerId" > ${refresh.afterKey}
+           WHERE p."companyId" = ${refresh.companyId} AND p."itemId" = ${refresh.key}::uuid AND p.kind <> 'FIXED' AND p."customerId" > ${refresh.afterKey}::uuid
            ORDER BY p."customerId"
            LIMIT ${limit}`;
     const result = await bring(tx, this.inventory, refresh.companyId, rows.map((r) => ({ customerId: r.customerId, itemId: refresh.key })), { why: refresh.why, by: refresh.requestedBy });
     const through = rows.length < limit;
     const next = through ? { ...refresh, phase: 1 } : refresh;
-    return this.advance(tx, next, through && (rules || !refresh.wider), through ? '' : rows[rows.length - 1].customerId, rows.length, result);
+    return this.advance(tx, next, through && (rules || !refresh.wider), through ? NIL_UUID : rows[rows.length - 1].customerId, rows.length, result);
   }
 
   private async workCustomer(tx: Prisma.TransactionClient, refresh: PriceRefresh, limit: number) {
@@ -255,7 +255,7 @@ export class CustomerPriceJobsService implements OnApplicationBootstrap, OnModul
       : (
           await tx.$queryRaw<{ itemId: string }[]>`
             SELECT p."itemId" FROM customer_prices p
-             WHERE p."companyId" = ${refresh.companyId} AND p."customerId" = ${refresh.key} AND p.kind <> 'FIXED' AND p."itemId" > ${refresh.afterKey}
+             WHERE p."companyId" = ${refresh.companyId} AND p."customerId" = ${refresh.key}::uuid AND p.kind <> 'FIXED' AND p."itemId" > ${refresh.afterKey}::uuid
              ORDER BY p."itemId"
              LIMIT ${limit}`
         ).map((r) => r.itemId);
@@ -278,7 +278,7 @@ export class CustomerPriceJobsService implements OnApplicationBootstrap, OnModul
     }
     if (await this.leftBehind(tx, refresh)) {
       if (refresh.checks + 1 >= MAX_CHECKS) throw Object.assign(new Error(`Prices of ${refresh.kind} ${refresh.key} stay behind their base`), { code: 'PRICES_LEFT_BEHIND' });
-      await tx.priceRefresh.update({ where, data: { phase: 0, afterKey: '', done: 0, total: null, changed, checks: refresh.checks + 1, ...move } });
+      await tx.priceRefresh.update({ where, data: { phase: 0, afterKey: NIL_UUID, done: 0, total: null, changed, checks: refresh.checks + 1, ...move } });
       return { rows, done: false };
     }
     const done = refresh.done + rows;
@@ -302,7 +302,7 @@ export class CustomerPriceJobsService implements OnApplicationBootstrap, OnModul
           JOIN customers c ON c.id = p."customerId"
           LEFT JOIN jsonb_to_recordset(${JSON.stringify(bases)}::jsonb) AS v(code text, base numeric)
             ON v.code = CASE p."baseLevelCode" WHEN ${CUSTOMER_LEVEL} THEN COALESCE(c."priceLevelCode", ${JSON.stringify(CHANNEL_LEVEL)}::jsonb ->> c.channel::text) ELSE p."baseLevelCode" END
-         WHERE p."companyId" = ${refresh.companyId} AND p."itemId" = ${refresh.key} AND p.kind <> 'FIXED' AND p."basePrice" IS DISTINCT FROM v.base
+         WHERE p."companyId" = ${refresh.companyId} AND p."itemId" = ${refresh.key}::uuid AND p.kind <> 'FIXED' AND p."basePrice" IS DISTINCT FROM v.base
          LIMIT 1`;
       return rows.length > 0;
     }
@@ -310,7 +310,7 @@ export class CustomerPriceJobsService implements OnApplicationBootstrap, OnModul
     // Its bases were read under its lock as each chunk was written, and a base that moved since has its own refresh
     const rows = await tx.$queryRaw<{ one: number }[]>`
       SELECT 1 AS one FROM customer_prices p LEFT JOIN customer_price_rules r ON r.id = p."ruleId"
-       WHERE p."companyId" = ${refresh.companyId} AND p."customerId" = ${refresh.key} AND p.kind <> 'FIXED' AND p.kind = 'RULE'
+       WHERE p."companyId" = ${refresh.companyId} AND p."customerId" = ${refresh.key}::uuid AND p.kind <> 'FIXED' AND p.kind = 'RULE'
          AND (r.id IS NULL OR NOT r.active OR r.percent <> p.percent OR r."baseLevelCode" <> p."baseLevelCode")
        LIMIT 1`;
     return rows.length > 0;
@@ -378,12 +378,12 @@ export class CustomerPriceJobsService implements OnApplicationBootstrap, OnModul
           ? await tx.$queryRaw<{ id: string; at: string; companyId: string; customerId: string }[]>`
               SELECT id, "effectiveFrom"::text AS at, "companyId", "customerId" FROM customer_price_rules
                WHERE active AND "effectiveFrom" > ${cursor.from}::date AND "effectiveFrom" <= ${date}::date
-                 ${cursor.key ? Prisma.sql`AND ("effectiveFrom", id) > (${cursor.date}::date, ${cursor.key})` : Prisma.empty}
+                 ${cursor.key ? Prisma.sql`AND ("effectiveFrom", id) > (${cursor.date}::date, ${cursor.key}::uuid)` : Prisma.empty}
                ORDER BY "effectiveFrom", id LIMIT ${limit}`
           : await tx.$queryRaw<{ id: string; at: string; companyId: string; customerId: string }[]>`
               SELECT id, "effectiveTo"::text AS at, "companyId", "customerId" FROM customer_price_rules
                WHERE active AND "effectiveTo" IS NOT NULL AND "effectiveTo" >= ${cursor.from}::date AND "effectiveTo" < ${date}::date
-                 ${cursor.key ? Prisma.sql`AND ("effectiveTo", id) > (${cursor.date}::date, ${cursor.key})` : Prisma.empty}
+                 ${cursor.key ? Prisma.sql`AND ("effectiveTo", id) > (${cursor.date}::date, ${cursor.key}::uuid)` : Prisma.empty}
                ORDER BY "effectiveTo", id LIMIT ${limit}`;
       for (const companyId of COMPANIES) {
         await requestPrices(tx, 'CUSTOMER', companyId, rules.filter((r) => r.companyId === companyId).map((r) => r.customerId), 'DAILY', cursor.pass === 0 ? 'a rule started' : 'a rule ended', JOB_ACTOR);
@@ -411,7 +411,7 @@ export class CustomerPriceJobsService implements OnApplicationBootstrap, OnModul
     const runs = await tx.$executeRaw`
       DELETE FROM job_runs WHERE id IN (
         SELECT j.id FROM job_runs j
-         WHERE j.job = ${JOBS.PRICE_REFRESH} AND j."startedAt" < ${cutoff} AND NOT EXISTS (SELECT 1 FROM price_refreshes f WHERE f.id = j."runKey" AND f.state <> 'DONE')
+         WHERE j.job = ${JOBS.PRICE_REFRESH} AND j."startedAt" < ${cutoff} AND NOT EXISTS (SELECT 1 FROM price_refreshes f WHERE f.id::text = j."runKey" AND f.state <> 'DONE')
          ORDER BY j."startedAt" LIMIT ${PRUNE_CHUNK})`;
     const done = refreshes < PRUNE_CHUNK && runs < PRUNE_CHUNK;
     if (done) await tx.jobRun.deleteMany({ where: { job: { in: [JOBS.PRICE_DAILY, JOBS.PRICE_LATE] }, finishedAt: { lt: cutoff } } });
@@ -428,7 +428,7 @@ export class CustomerPriceJobsService implements OnApplicationBootstrap, OnModul
       ...(customerId
         ? [
             Prisma.sql`CASE f.kind WHEN 'LEVEL' THEN TRUE WHEN 'CUSTOMER' THEN f.key = ${customerId} ELSE EXISTS (
-              SELECT 1 FROM customer_prices p WHERE p."companyId" = ${companyId} AND p."customerId" = ${customerId} AND p."itemId" = f.key AND p.kind <> 'FIXED') END`,
+              SELECT 1 FROM customer_prices p WHERE p."companyId" = ${companyId} AND p."customerId" = ${customerId}::uuid AND p."itemId" = f.key::uuid AND p.kind <> 'FIXED') END`,
           ]
         : []),
     ];

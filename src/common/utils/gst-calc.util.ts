@@ -83,10 +83,3 @@ export function orderTotals(
     grandTotal,
   };
 }
-
-/** What a discount is measured against: taxable value + GST + freight, before the discount. */
-export function grossBeforeDiscount(
-  t: Pick<OrderTotals, 'subtotal' | 'cgstAmount' | 'sgstAmount' | 'igstAmount' | 'extraCharges'>,
-): Prisma.Decimal {
-  return t.subtotal.plus(t.cgstAmount).plus(t.sgstAmount).plus(t.igstAmount).plus(t.extraCharges);
-}

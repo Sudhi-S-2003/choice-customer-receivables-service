@@ -80,6 +80,23 @@ LEFT JOIN LATERAL (
     AND b."dueDate" < (now() AT TIME ZONE business_time_zone())::date
 ) od ON TRUE;
 
+-- One book's receivables at a glance (consumed by order-sales-service's desk overview, 0.2.0 Q4): what its customers owe, what is past
+-- its due date and how many customers owe that. Read by book: SELECT receivables, overdue_amount, overdue_customers FROM
+-- v_receivables_summary WHERE company_id = $1 (no row: a book with no customer). The book is pushed into both parts: receivables sums
+-- customers."currentOutstanding" from customers_companyId_currentOutstanding_id_idx alone; the overdue figures read the book's open bills
+-- due before today's business date from customer_bills_companyId_dueDate_id_open_idx (its condition pending > 0 written out), never
+-- every customer's bills one customer at a time as v_customer_credit_snapshot would. Overdue as there: "dueDate" before today's date.
+CREATE OR REPLACE VIEW v_receivables_summary AS
+SELECT t.company_id, t.receivables, o.overdue_amount, o.overdue_customers
+  FROM (SELECT c."companyId" AS company_id, COALESCE(SUM(c."currentOutstanding"), 0) AS receivables FROM customers c GROUP BY c."companyId") t
+ CROSS JOIN LATERAL (
+   SELECT COALESCE(SUM(b.pending), 0) AS overdue_amount, COUNT(DISTINCT b."customerId") AS overdue_customers
+     FROM customer_bills b
+    WHERE b."companyId" = t.company_id
+      AND b.pending > 0
+      AND b."dueDate" < (now() AT TIME ZONE business_time_zone())::date
+ ) o;
+
 -- Delivery contact per customer (consumed by logistics-dispatch-service run-sheet and e-way bill distance,
 -- and by document-scan-service customer matching). New columns are appended. active (P6 M3) is false for a deactivated customer:
 -- scan leaves it out of its candidates and notification out of notices and the "customers without e-mail" list. Notification's
@@ -119,6 +136,9 @@ FROM customers c;
 -- customer_bills_companyId_dueDate_id_open_idx; the cursor is the last row's (due_date, bill_id), ('-infinity', '') for the first page:
 --   WHERE (company_id, due_date, bill_id) > ($1, $3::date, $4) AND (company_id, due_date) < ($1, $2::date)
 --   ORDER BY company_id, due_date, bill_id LIMIT n
+-- order_id (appended 8 Dec 2026, 0.2.0 step 4-5a): the sale's order, null for an opening bill. notification's credit warning finds a
+-- sale's bill by it, as bill_ref may still be pending from Tally: WHERE customer_id = $1 AND order_id = $2::uuid, on
+-- customer_bills_orderId_key.
 CREATE OR REPLACE VIEW v_customer_open_bills AS
 SELECT
   b.id            AS bill_id,
@@ -127,7 +147,8 @@ SELECT
   b.ref           AS bill_ref,
   b."billDate"    AS bill_date,
   b."dueDate"     AS due_date,
-  b.pending       AS pending
+  b.pending       AS pending,
+  b."orderId"     AS order_id
 FROM customer_bills b
 WHERE b.pending > 0;
 
@@ -282,6 +303,9 @@ FROM cash_bank_openings o;
 -- Receipts (consumed by order-sales-service for the billing desk overview, and the receipts of one order).
 -- created_at is timestamptz. A book's receipts of some time are read by company_id and created_at, one order's by order_id (with
 -- context when only its delivery or counter receipt is wanted). Never by customer_id alone: no index starts with it.
+-- status and reversed_at (appended, 0.2.0 piece 13a follow-up): ACTIVE, or REVERSED with when (a collection receipt's undo; the
+-- number kept). A row per receipt, both kept: a total or a count leaves out REVERSED in its query (status <> 'REVERSED', a filter on
+-- the rows the (company_id, created_at) range reads), as order-sales' desk overview and analytics' collections do.
 CREATE OR REPLACE VIEW v_receipts AS
 SELECT
   r.id           AS receipt_id,
@@ -291,12 +315,15 @@ SELECT
   r."orderId"    AS order_id,
   r.context      AS context,
   r.total        AS total,
-  r."createdAt"  AS created_at
+  r."createdAt"  AS created_at,
+  r.status       AS status,
+  r."reversedAt" AS reversed_at
 FROM receipts r;
 
 -- One row per tender on a receipt (consumed by order-sales-service: collections by mode; compliance-einvoice-service: the
 -- printed invoice's payment breakdown). created_at is the receipt's, timestamptz. reference is the UPI, bank or
--- cheque reference as billing typed it, which the printed invoice shows as the demo does.
+-- cheque reference as billing typed it, which the printed invoice shows as the demo does. status (appended, 0.2.0 piece 13a
+-- follow-up) is the receipt's: a total by mode leaves out REVERSED in its query, as v_receipts says.
 CREATE OR REPLACE VIEW v_receipt_components AS
 SELECT
   c.id           AS component_id,
@@ -305,7 +332,8 @@ SELECT
   c.mode::text   AS mode,
   c.amount       AS amount,
   r."createdAt"  AS created_at,
-  c.reference    AS reference
+  c.reference    AS reference,
+  r.status       AS status
 FROM payment_components c
 JOIN receipts r ON r.id = c."receiptId";
 
@@ -321,7 +349,8 @@ FROM counter_closings c;
 -- What moves a customer's ledger balance, one row per bill and per amount allocated against one (consumed by
 -- notification-email-service: a statement's balance at the end of the month, and its lines). at is timestamptz.
 -- ref is the bill, receipt or credit note number; kind is the demo ledger's row kind (OPENING_BILL, INVOICE, RECEIPT,
--- CREDIT_NOTE, CASH_REFUND) or CREDIT_NOTE_REVERSAL. Both are appended last: a view's columns never reorder.
+-- CREDIT_NOTE, CASH_REFUND), CREDIT_NOTE_REVERSAL or RECEIPT_REVERSAL (0.2.0 piece 13a: a reversed receipt's bills back, at
+-- its reversal). Both are appended last: a view's columns never reorder.
 -- Read by customer_id only: a balance before a moment sums that customer's bills, receipts and notes. The receipts are found through
 -- the customer's book, as their index starts with the company (the paging audit: without it every receipt of every book was read).
 CREATE OR REPLACE VIEW v_customer_ledger_moves AS
@@ -347,7 +376,14 @@ WHERE n."issuedAt" IS NOT NULL AND n."refundCash"
 UNION ALL
 SELECT n."customerId", n."reversedAt", n.total - n."cashRefunded", n."cnNo", 'CREDIT_NOTE_REVERSAL'
 FROM credit_notes n
-WHERE (n."reversedAt" IS NOT NULL) IS TRUE;
+WHERE (n."reversedAt" IS NOT NULL) IS TRUE
+-- A reversed receipt (0.2.0 piece 13a) puts back what it took off each bill, at its reversal (the condition as the customer's index
+-- of them, receipts_customerId_reversedAt_idx, says it)
+UNION ALL
+SELECT r."customerId", r."reversedAt", a.amount, r."receiptNo", 'RECEIPT_REVERSAL'
+FROM receipts r
+JOIN bill_allocations a ON a."receiptId" = r.id
+WHERE (r."reversedAt" IS NOT NULL) IS TRUE;
 
 -- Read-only role for sibling services (set a real password via your secrets manager)
 DO $$
@@ -385,7 +421,7 @@ GRANT USAGE ON SCHEMA public TO choice_customer_reader;
 -- The views call business_time_zone() as the reader: functions are checked for the caller, not the view's owner
 GRANT EXECUTE ON FUNCTION business_time_zone() TO choice_customer_reader;
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM choice_customer_reader;
-GRANT SELECT ON v_customer_ledger_moves, v_customer_credit_snapshot, v_customer_contact, v_customer_open_bills, v_customer_prices, v_customer_price_rules, v_price_refreshes, v_price_level_uses, v_customer_price_changes, v_opening_status, v_opening_imports, v_cash_bank_opening, v_receipts, v_receipt_components, v_counter_closings TO choice_customer_reader;
+GRANT SELECT ON v_customer_ledger_moves, v_customer_credit_snapshot, v_receivables_summary, v_customer_contact, v_customer_open_bills, v_customer_prices, v_customer_price_rules, v_price_refreshes, v_price_level_uses, v_customer_price_changes, v_opening_status, v_opening_imports, v_cash_bank_opening, v_receipts, v_receipt_components, v_counter_closings TO choice_customer_reader;
 
 -- =============================================================================
 -- analytics-reporting-service: dashboard, reports and activity. Same reader role.
@@ -454,10 +490,12 @@ LEFT JOIN LATERAL (
     WHERE b."customerId" = c.id AND b.pending > 0
   ) x
 ) a ON TRUE
+-- The last receipt that stands: a reversed one (0.2.0 piece 13a) was no payment. Newest first on the customer's
+-- (companyId, customerId, createdAt DESC, id DESC); the status is a filter on the few rows it reads
 LEFT JOIN LATERAL (
   SELECT MAX(rc."createdAt") AS last_receipt_at
   FROM receipts rc
-  WHERE rc."companyId" = c."companyId" AND rc."customerId" = c.id
+  WHERE rc."companyId" = c."companyId" AND rc."customerId" = c.id AND rc.status <> 'REVERSED'
 ) r ON TRUE
 LEFT JOIN LATERAL (
   SELECT SUM(n."onAccount") AS on_account
@@ -487,7 +525,8 @@ SELECT
   o."staffUserId" AS staff_user_id
 FROM collection_owners o;
 
--- One row per receipt with its tenders pivoted, for the collections register. created_at is timestamptz.
+-- One row per receipt with its tenders pivoted, for the collections register. created_at is timestamptz. A reversed receipt
+-- (status REVERSED) stays a row; analytics shows it with its status and leaves it out of every total and count.
 CREATE OR REPLACE VIEW v_analytics_receipts AS
 SELECT
   r.id                 AS receipt_id,
@@ -513,7 +552,10 @@ SELECT
   COALESCE(t.reference, '')      AS reference,
   COALESCE(al.against, '')       AS against,
   r."createdBy"        AS created_by,
-  r."createdAt"        AS created_at
+  r."createdAt"        AS created_at,
+  -- Appended (0.2.0 piece 13a): ACTIVE, or REVERSED with when (the receipt's undo); the register shows both, a total leaves out REVERSED
+  r.status             AS status,
+  r."reversedAt"       AS reversed_at
 FROM receipts r
 JOIN customers c ON c.id = r."customerId"
 LEFT JOIN collection_owners ow ON ow.id = c."ownerId"
@@ -536,7 +578,9 @@ LEFT JOIN LATERAL (
 ) al ON TRUE;
 
 -- Cash not yet with billing: delivery cash a driver holds, field collections a collector holds, and trip cash a collector
--- received from the driver and has not handed to billing, per person and trip.
+-- received from the driver and has not handed to billing, per person and trip. A receipt reversed while its cash was held is
+-- custody REVERSED (0.2.0 piece 13a: the collector gives it back), so the custody test already leaves it out; a reversal that
+-- waits for Tally keeps it HELD, as the cash is still held.
 CREATE OR REPLACE VIEW v_analytics_cash_custody AS
 SELECT
   r."companyId"  AS company_id,
@@ -550,7 +594,7 @@ GROUP BY r."companyId", r."createdBy", r.context, r."tripId"
 UNION ALL
 SELECT
   h."companyId",
-  h."collectorId",
+  h."collectorId"::text,
   'COLLECTOR',
   h."tripId",
   h.amount
@@ -589,6 +633,9 @@ LEFT JOIN customers c ON c.id = a."customerId";
 
 -- Cash that reached the billing drawer, at the moment it got there: what a closing expects, before supplier cash, which procurement
 -- holds. The change float is never here, and neither is cash a driver or collector still holds. The dashboard's cash in the drawer.
+-- A collection receipt reversed (0.2.0 piece 13a) while its day was open is custody REVERSED, its cash out of the drawer, so the
+-- custody test leaves it out; one reversed after its day closed keeps its custody and stays here, as the closing counted it, and its
+-- cash comes back out of office cash against that closing. Each is taken out once. A counter receipt is never reversed.
 CREATE OR REPLACE VIEW v_analytics_drawer_cash AS
 SELECT
   r."companyId"  AS company_id,
@@ -798,7 +845,9 @@ SELECT
   n."reversedBy"       AS reversed_by,
   n."reversedAt"       AS reversed_at,
   (n."reversedAt" AT TIME ZONE business_time_zone())::date AS reversed_on,
-  n."reversalReason"   AS reversal_reason
+  n."reversalReason"   AS reversal_reason,
+  -- Appended (0.2.0 D2-52): false for a note without reference: no GST, so it nets no tax and no HSN
+  (n.kind <> 'ON_ACCOUNT') AS with_reference
 FROM credit_notes n
 JOIN customers c ON c.id = n."customerId"
 LEFT JOIN LATERAL (
@@ -921,7 +970,20 @@ SELECT
   TRUE           AS ready,
   ''::text       AS key,
   r."tallyMasterId" AS tally_master_id,
-  r."tallyBroughtInBy" AS tally_brought_in_by
+  r."tallyBroughtInBy" AS tally_brought_in_by,
+  -- When the owner last created, made ready, edited or cancelled it (0.2.0 piece 12, set by the table's trigger): tally-sync's scan reads on it
+  r."tallyChangedAt" AS changed_at,
+  -- The core columns of every Tally voucher view (0.2.0 piece 13, appended last, choice-doc plans/0.2.0/TALLY-NUMBERS-AND-IDS.md section 5).
+  -- erp_ref is the ERP reference choice-erp:<company>:<KIND>:<id> (D2-38), Tally's REMOTEID from step 3 (tally-sync still sends the
+  -- bare document id until then), voucher_kind the tally-sync job kind, version one more on each change Tally must hear (the trigger),
+  -- invoiced_at the issued state, tally_number the number Tally holds (minted at save on an ERP series, else empty until
+  -- voucher.numbered brings Tally's, 0.2.0 step 4-3). cancelled (0.2.0 piece 13a): the receipt was reversed, or its Cancel is requested and waits for Tally (D2-49 amended)
+  'choice-erp:' || r."companyId" || ':RECEIPT:' || r.id::text AS erp_ref,
+  'RECEIPT'::text    AS voucher_kind,
+  r."tallyVersion"   AS version,
+  r."invoicedAt"     AS invoiced_at,
+  r."receiptNo"      AS tally_number,
+  (r.status = 'REVERSED' OR r."tallyRequest" IS NOT DISTINCT FROM 'CANCEL') AS cancelled
 FROM receipts r;
 
 -- Agst Ref per bill, with the bill's order (its SALES job is the parent) and whether it is an opening bill (no parent).
@@ -951,9 +1013,13 @@ SELECT
   p."chequeDate" AS cheque_date -- a DATE: the date written on the cheque
 FROM payment_components p;
 
--- Credit note header. series_no is the number inside cn_no (CTL/CN-281/26-27 gives 281), fy its suffix. key: the godown's
+-- Credit note header. kind ON_ACCOUNT is a note without reference (0.2.0 D2-52): no lines, no GST, posted as a financial note.
+-- series_no is the number inside cn_no (CTL/CN-281/26-27 gives 281), fy its suffix. key: the godown's
 -- sign-off (inspectedAt, copied from inventory's return_inspected event), what is left on account, and the number of
--- allocation rows, so sign-off and every set-off queue an alteration. Scanned by company_id and (at, doc_id) (index [companyId, issuedAt,
+-- allocation rows, so sign-off and every set-off queue an alteration. 0.2.0 piece 13a: a set-off asked for while the note is in Tally or
+-- waiting (tallyRequest ALTER) shows as done here before the ERP applies it (Tally first, D2-49 amended): on_account is less its
+-- requested rows and the key counts them, as v_tally_credit_note_allocations lists them; cancelled is also true while a Cancel (its
+-- reverse) is requested. Scanned by company_id and (at, doc_id) (index [companyId, issuedAt,
 -- id], read backwards). series_no (null for a number of more than nine digits) and fy are the exact expressions of credit_notes_series_idx:
 -- the numbers of one series and year between two are WHERE company_id = $1 AND fy = $2 AND series_no BETWEEN $3 AND $4 ORDER BY series_no.
 CREATE OR REPLACE VIEW v_tally_credit_notes AS
@@ -978,20 +1044,30 @@ SELECT
   n."discountAmount"   AS discount_amount,
   n."roundOff"         AS round_off,
   n.total              AS total,
-  n."onAccount"        AS on_account,
+  (n."onAccount" - COALESCE((SELECT SUM(q.amount) FROM credit_note_requested_allocations q WHERE q."creditNoteId" = n.id), 0))::numeric(12,2) AS on_account,
   n."refundCash"       AS refund_cash,
   n."cashRefunded"     AS cash_refunded,
   n."hasGoods"         AS has_goods,
   n."inspectionId"     AS inspection_id,
   n."inspectedAt"      AS inspected_at,
   n."issuedAt"         AS at,
-  (n.status::text IN ('ISSUED', 'REVERSED') AND n."cnNo" IS NOT NULL AND n."issuedAt" IS NOT NULL) AS ready,
-  (n.status::text = 'REVERSED') AS cancelled,
+  (n.status::text IN ('ISSUED', 'REVERSED') AND n."issuedAt" IS NOT NULL) AS ready,
+  (n.status::text = 'REVERSED' OR n."tallyRequest" IS NOT DISTINCT FROM 'CANCEL') AS cancelled,
   CASE WHEN n."inspectedAt" IS NOT NULL THEN 'INSPECTED' ELSE '' END
-    || '|' || n."onAccount"::text
-    || '|' || (SELECT COUNT(*) FROM credit_note_allocations a WHERE a."creditNoteId" = n.id)::text AS key,
+    || '|' || (n."onAccount" - COALESCE((SELECT SUM(q.amount) FROM credit_note_requested_allocations q WHERE q."creditNoteId" = n.id), 0))::text
+    || '|' || ((SELECT COUNT(*) FROM credit_note_allocations a WHERE a."creditNoteId" = n.id)
+             + (SELECT COUNT(*) FROM credit_note_requested_allocations q WHERE q."creditNoteId" = n.id))::text AS key,
   n."tallyMasterId"    AS tally_master_id,
-  n."tallyBroughtInBy" AS tally_brought_in_by
+  n."tallyBroughtInBy" AS tally_brought_in_by,
+  -- When the owner last created, made ready, edited or cancelled it (0.2.0 piece 12, set by the table's trigger): tally-sync's scan reads on it
+  n."tallyChangedAt" AS changed_at,
+  -- The core columns (0.2.0 piece 13, as on v_tally_receipts). invoiced_at is issuedAt, set with ISSUED (and the number on an ERP series, 0.2.0 step 4-3) in one update:
+  -- ready reads it, never the number
+  'choice-erp:' || n."companyId" || ':CREDIT_NOTE:' || n.id::text AS erp_ref,
+  'CREDIT_NOTE'::text  AS voucher_kind,
+  n."tallyVersion"     AS version,
+  n."issuedAt"         AS invoiced_at,
+  n."cnNo"             AS tally_number
 FROM credit_notes n;
 
 -- Credit note lines. qty is null on a value-only line: no quantity tags. good_qty, damaged_qty and not_received_qty are
@@ -1020,7 +1096,9 @@ SELECT
 FROM credit_note_lines l;
 
 -- What a note took off each bill: issue, set-off and reversal rows (negative). The reader nets them per bill.
--- Read by doc_id (index [creditNoteId]).
+-- 0.2.0 piece 13a: with them, the rows of a set-off asked for while the note is in Tally or waiting (source SET_OFF, requested true,
+-- appended last), which the ERP applies only on Tally's confirmed Alter: tally-sync's Alter carries them. requested is false on every
+-- applied row. Read by doc_id (index [creditNoteId]; the requested rows by credit_note_requested_allocations_creditNoteId_billId_key).
 CREATE OR REPLACE VIEW v_tally_credit_note_allocations AS
 SELECT
   a."creditNoteId" AS doc_id,
@@ -1030,9 +1108,23 @@ SELECT
   a.amount         AS amount,
   a.source::text   AS source,
   a."createdAt"    AS created_at,
-  b."orderId"      AS bill_order_id
+  b."orderId"      AS bill_order_id,
+  FALSE            AS requested
 FROM credit_note_allocations a
-JOIN customer_bills b ON b.id = a."billId";
+JOIN customer_bills b ON b.id = a."billId"
+UNION ALL
+SELECT
+  q."creditNoteId",
+  q.id,
+  q."billId",
+  q.ref,
+  q.amount,
+  'SET_OFF'::text,
+  q."createdAt",
+  b."orderId",
+  TRUE
+FROM credit_note_requested_allocations q
+JOIN customer_bills b ON b.id = q."billId";
 
 -- Cash paid back on a note: a Payment, Dr the customer Agst Ref the note, Cr office cash. Its parent is the note's
 -- CREDIT_NOTE job. Scanned by company_id and (at, doc_id) (index credit_notes_companyId_tally_at_idx, the expression below).
@@ -1044,9 +1136,19 @@ SELECT
   n."customerId"                    AS customer_id,
   n."cashRefunded"                  AS cash_refunded,
   COALESCE(n."issuedAt", n."createdAt") AS at,
-  (n."cashRefunded" > 0 AND n."cnNo" IS NOT NULL AND n.status::text IN ('ISSUED', 'REVERSED')) AS ready,
+  (n."cashRefunded" > 0 AND n."issuedAt" IS NOT NULL AND n.status::text IN ('ISSUED', 'REVERSED')) AS ready,
   (n.status::text = 'REVERSED')     AS cancelled,
-  ''::text                          AS key
+  ''::text                          AS key,
+  -- When the owner last created, made ready, edited or cancelled it (0.2.0 piece 12, set by the table's trigger): tally-sync's scan reads on it
+  n."tallyChangedAt" AS changed_at,
+  -- The core columns (0.2.0 piece 13, as on v_tally_receipts). The refund is its own voucher (CN_REFUND) of the note's row, so the
+  -- note's version. tally_number is the number Tally gave the refund Payment (refundTallyNo, from voucher.numbered CN_REFUND, 0.2.0 step 4-3);
+  -- null until then (the note's number is in its narration)
+  'choice-erp:' || n."companyId" || ':CN_REFUND:' || n.id::text AS erp_ref,
+  'CN_REFUND'::text                 AS voucher_kind,
+  n."tallyVersion"                  AS version,
+  n."issuedAt"                      AS invoiced_at,
+  n."refundTallyNo"                 AS tally_number
 FROM credit_notes n;
 
 -- Cash to the MD, with both ledgers as saved on the voucher. Scanned by company_id and (at, doc_id) (index [companyId, createdAt, id]).
@@ -1061,10 +1163,19 @@ SELECT
   v."creditLedger" AS credit_ledger,
   v."createdAt"    AS at,
   TRUE             AS ready,
-  (v."reversedAt" IS NOT NULL) AS cancelled,
+  (v."reversedAt" IS NOT NULL OR v."tallyRequest" IS NOT DISTINCT FROM 'CANCEL') AS cancelled, -- 0.2.0 piece 13a: or its Cancel (reverse) is requested
   ''::text         AS key,
   v."tallyMasterId" AS tally_master_id,
-  v."tallyBroughtInBy" AS tally_brought_in_by
+  v."tallyBroughtInBy" AS tally_brought_in_by,
+  -- When the owner last created, made ready, edited or cancelled it (0.2.0 piece 12, set by the table's trigger): tally-sync's scan reads on it
+  v."tallyChangedAt" AS changed_at,
+  -- The core columns (0.2.0 piece 13, as on v_tally_receipts). tally_number is the voucher's number: minted at save on an ERP series, else
+  -- empty until voucher.numbered brings Tally's (0.2.0 step 4-3)
+  'choice-erp:' || v."companyId" || ':CASH_TO_MD:' || v.id::text AS erp_ref,
+  'CASH_TO_MD'::text AS voucher_kind,
+  v."tallyVersion"   AS version,
+  v."invoicedAt"     AS invoiced_at,
+  v."voucherNo"      AS tally_number
 FROM md_cash_vouchers v;
 
 -- Contra vouchers: DEPOSIT (office cash into to_bank_id), WITHDRAWAL (from_bank_id to office cash), BANK_TO_BANK.
@@ -1082,10 +1193,19 @@ SELECT
   v.note           AS note,
   v."createdAt"    AS at,
   TRUE             AS ready,
-  (v."reversedAt" IS NOT NULL) AS cancelled,
+  (v."reversedAt" IS NOT NULL OR v."tallyRequest" IS NOT DISTINCT FROM 'CANCEL') AS cancelled, -- 0.2.0 piece 13a: or its Cancel (reverse) is requested
   ''::text         AS key,
   v."tallyMasterId" AS tally_master_id,
-  v."tallyBroughtInBy" AS tally_brought_in_by
+  v."tallyBroughtInBy" AS tally_brought_in_by,
+  -- When the owner last created, made ready, edited or cancelled it (0.2.0 piece 12, set by the table's trigger): tally-sync's scan reads on it
+  v."tallyChangedAt" AS changed_at,
+  -- The core columns (0.2.0 piece 13, as on v_tally_receipts). tally_number is the voucher's number: minted at save on an ERP series, else
+  -- empty until voucher.numbered brings Tally's (0.2.0 step 4-3)
+  'choice-erp:' || v."companyId" || ':CONTRA:' || v.id::text AS erp_ref,
+  'CONTRA'::text     AS voucher_kind,
+  v."tallyVersion"   AS version,
+  v."invoicedAt"     AS invoiced_at,
+  v."voucherNo"      AS tally_number
 FROM contra_vouchers v;
 
 -- Petty cash vouchers that moved cash: PAID, or REVERSED after being paid. at is when paid, else when raised.
@@ -1101,10 +1221,19 @@ SELECT
   v.status::text   AS status,
   COALESCE(v."paidAt", v."createdAt") AS at,
   (v.status::text IN ('PAID', 'REVERSED') AND v."paidAt" IS NOT NULL) AS ready,
-  (v.status::text = 'REVERSED') AS cancelled,
+  (v.status::text = 'REVERSED' OR v."tallyRequest" IS NOT DISTINCT FROM 'CANCEL') AS cancelled, -- 0.2.0 piece 13a: or its Cancel (reverse) is requested
   ''::text         AS key,
   v."tallyMasterId" AS tally_master_id,
-  v."tallyBroughtInBy" AS tally_brought_in_by
+  v."tallyBroughtInBy" AS tally_brought_in_by,
+  -- When the owner last created, made ready, edited or cancelled it (0.2.0 piece 12, set by the table's trigger): tally-sync's scan reads on it
+  v."tallyChangedAt" AS changed_at,
+  -- The core columns (0.2.0 piece 13, as on v_tally_receipts). invoiced_at is when it was raised with its number, ready stays paid.
+  -- tally_number is the voucher's number: minted at save on an ERP series, else empty until voucher.numbered brings Tally's (0.2.0 step 4-3)
+  'choice-erp:' || v."companyId" || ':PETTY_CASH:' || v.id::text AS erp_ref,
+  'PETTY_CASH'::text AS voucher_kind,
+  v."tallyVersion"   AS version,
+  v."invoicedAt"     AS invoiced_at,
+  v."voucherNo"      AS tally_number
 FROM petty_vouchers v;
 
 -- The bank list with Tally names. name can hold an account number: masked in logs and audit. Read whole per company.
@@ -1160,3 +1289,49 @@ SELECT
 FROM customer_bills b;
 
 GRANT SELECT ON v_customer_bills TO choice_customer_reader;
+
+-- =============================================================================
+-- notification-email-service: customer groups (0.2.0 step 5-11, GROUPS.md section 3, D2-8, D2-42). Same reader role.
+-- =============================================================================
+
+-- One customer group of a book: its name, whether it is in use, how many customers are in it (consumed by
+-- notification-email-service: a notice or a statement to a group checks the group is this book's and active, and names it).
+-- Read by group_id (customer_groups_pkey).
+CREATE OR REPLACE VIEW v_customer_groups AS
+SELECT
+  g.id            AS group_id,
+  g."companyId"   AS company_id,
+  g.name          AS name,
+  g.active        AS active,
+  g."memberCount" AS member_count
+FROM customer_groups g;
+
+-- A customer group's members, with what a notice or a statement needs of each (consumed by notification-email-service, the
+-- customer-group audience). active is the group's and the customer's together: a deactivated group reaches nobody, a deactivated
+-- customer is left out. sister_company is set on the sister company's own ledger, which notices and statements always leave out
+-- (the members route refuses it too; a ledger marked as the sister after it joined is left out here). customer_type is the text,
+-- as v_customer_contact's. The customer's notice opt-out is not here: notification keeps it (D-E6, customer_email_preferences)
+-- and applies it as it queues, counting the skip.
+-- Only customers of the group's own book (the members route adds no other; this keeps the view to its book whatever is written).
+-- Read in keyset chunks of one group (D2-42) on customer_group_members_pkey, (groupId, customerId):
+--   WHERE group_id = $1 AND company_id = $2 AND customer_id > $3 AND active AND sister_company IS NULL ORDER BY customer_id LIMIT n
+-- counted the same way up to a cap, and checked for chosen ids with customer_id = ANY($2) on the same key.
+CREATE OR REPLACE VIEW v_customer_group_members AS
+SELECT
+  m."groupId"            AS group_id,
+  m."customerId"         AS customer_id,
+  g."companyId"          AS company_id,
+  (g.active AND c.active) AS active,
+  c.email                AS email,
+  c.code                 AS code,
+  c.name                 AS name,
+  c.phone                AS phone,
+  c.gstin                AS gstin,
+  c."customerType"::text AS customer_type,
+  c."sisterCompany"      AS sister_company,
+  m."addedAt"            AS added_at
+FROM customer_group_members m
+JOIN customer_groups g ON g.id = m."groupId"
+JOIN customers c ON c.id = m."customerId" AND c."companyId" = g."companyId";
+
+GRANT SELECT ON v_customer_groups, v_customer_group_members TO choice_customer_reader;

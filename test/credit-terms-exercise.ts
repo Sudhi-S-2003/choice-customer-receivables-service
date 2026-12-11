@@ -244,6 +244,7 @@ function world() {
   db.customer.push(customer('cust-1', { name: 'Hotel Sea Pearl' }), customer('cust-2', { name: 'Fresh Mart', creditDays: 7 }), customer('cust-sister', { name: 'Food Solutions', sisterCompany: 'FS', creditLimit: dec(100000) }));
   const creditStanding: any = {
     rules: async () => SETTINGS,
+    displayRules: async () => SETTINGS,
     loadOpenBills: async (ids: string[]) => {
       const out = new Map<string, BillFacts[]>();
       for (const b of db.customerBill.filter((x) => ids.includes(x.customerId) && dec(x.pending).gt(0))) out.set(b.customerId, [...(out.get(b.customerId) ?? []), b as BillFacts]);
@@ -441,8 +442,8 @@ async function main() {
       'Every 14 days from 21 Nov 2026, due 3 days after',
     );
     // Row lock first, then the open-bill count with the literal pending > 0 (the partial index)
-    assert.ok(w.prisma.sql.some((s: string) => /SELECT id FROM customers WHERE id = \? AND "companyId" = \? FOR UPDATE/.test(s)));
-    assert.ok(w.prisma.sql.some((s: string) => /FROM customer_bills WHERE "customerId" = \? AND pending > 0/.test(s)));
+    assert.ok(w.prisma.sql.some((s: string) => /SELECT id FROM customers WHERE id = \?::uuid AND "companyId" = \? FOR UPDATE/.test(s)));
+    assert.ok(w.prisma.sql.some((s: string) => /FROM customer_bills WHERE "customerId" = \?::uuid AND pending > 0/.test(s)));
   });
 
   await check('a terms change refuses the sister company\'s ledger and saves nothing; nothing sent is 400; the same terms audit nothing', async () => {
@@ -591,7 +592,8 @@ async function main() {
       const midnight = new Date('2026-11-22T18:30:00Z');
       assert.deepStrictEqual([daysOverdue(toDbDate('2026-11-22'), late), daysOverdue(toDbDate('2026-11-22'), midnight)], [0, 1], zone);
       assert.deepStrictEqual([daysOverdue('2026-11-21', late), daysOverdue('2026-11-23', midnight)], [1, 0], zone);
-      const aged = ageBills([bill('TODAY', '2026-11-22'), bill('YESTERDAY', '2026-11-21', 250), bill('MONTH', '2026-10-22')], late);
+      // As loadOpenBills reads them: oldest bill first (PostgreSQL orders them; ageBills keeps that order)
+      const aged = ageBills([bill('MONTH', '2026-10-22'), bill('YESTERDAY', '2026-11-21', 250), bill('TODAY', '2026-11-22')], late);
       assert.deepStrictEqual(aged.map((b) => [b.ref, b.dueDate, b.overdueDays, ageBucket(b.overdueDays)]), [
         ['MONTH', '2026-10-22', 31, 'D30_PLUS'],
         ['YESTERDAY', '2026-11-21', 1, 'D0_7'],
@@ -611,7 +613,7 @@ async function main() {
       customerBill: { findUnique: async () => null, create: async ({ data }: Row) => created.push(data) },
       $transaction: async (fn: any) => fn(prisma),
     };
-    const creditStanding: any = { rules: async () => SETTINGS, loadOpenBills: async () => new Map(), emitBreach: async () => undefined };
+    const creditStanding: any = { rules: async () => SETTINGS, displayRules: async () => SETTINGS, loadOpenBills: async () => new Map(), emitBreach: async () => undefined };
     const svc = new ReceivablesService(prisma, {} as any, creditStanding, {} as any, {} as any, {} as any);
     const start = process.env.TZ;
     try {
@@ -753,7 +755,7 @@ async function main() {
       ['CUSTOMER_SHELF_LIFE_CHANGED', 'Hotel buys for a month', 'usr-billing', 'BILLING', 'cust-1', 'CTL'],
     );
     assert.strictEqual(lines[0].detail, 'Hotel Sea Pearl (CUST-1): minimum shelf life none → 30 days: Hotel buys for a month');
-    assert.ok(w.prisma.sql.some((s: string) => /SELECT id FROM customers WHERE id = \? AND "companyId" = \? FOR UPDATE/.test(s)), 'row lock first');
+    assert.ok(w.prisma.sql.some((s: string) => /SELECT id FROM customers WHERE id = \?::uuid AND "companyId" = \? FOR UPDATE/.test(s)), 'row lock first');
     // Back to none, and one day in the words the line uses
     await w.service.updateShelfLife(SUPERVISOR, 'CTL', 'cust-1', { minShelfLifeDays: 1, reason: 'Anything not expired' } as UpdateShelfLifeDto);
     await w.service.updateShelfLife(SUPERVISOR, 'CTL', 'cust-1', { minShelfLifeDays: 0, reason: 'No minimum now' } as UpdateShelfLifeDto);

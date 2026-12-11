@@ -8,11 +8,13 @@ import { CustomersModule } from '../customers/customers.module';
 import { CounterModule } from '../counter/counter.module';
 import { OfficeCashModule } from '../office-cash/office-cash.module';
 import { TallyReceiptService } from './tally-receipt.service';
+import { ReceiptReversalService } from './receipt-reversal.service';
 
 @Module({
   imports: [CustomersModule, CounterModule, OfficeCashModule],
   controllers: [ReceivablesController],
-  providers: [ReceivablesService, ReceiptLedgerService, TallyReceiptService, LogisticsEventsConsumer, NumberingEventsConsumer],
-  exports: [ReceivablesService],
+  providers: [ReceivablesService, ReceiptLedgerService, TallyReceiptService, ReceiptReversalService, LogisticsEventsConsumer, NumberingEventsConsumer],
+  // ReceiptReversalService: the receipts' Tally outcomes (0.2.0 piece 13a)
+  exports: [ReceivablesService, ReceiptReversalService],
 })
 export class ReceivablesModule {}

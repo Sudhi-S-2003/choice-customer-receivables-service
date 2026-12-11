@@ -7,10 +7,11 @@ import { Prisma } from '@prisma/client';
 import { ERROR_CODES } from '../../common/constants/business.constants';
 import { addDays, startOfBusinessDay } from '../../common/utils/date.util';
 import { sqlInstant } from './pg-types';
+import { noRowForNonUuid } from '../../common/utils/uuidv7.util';
 
 export interface CounterSupplierPayment {
   paymentId: string;
-  voucherNo: string;
+  voucherNo: string | null; // null while Tally has not numbered the payment (procurement, 0.2.0 step 4-3)
   supplierName: string;
   amount: Prisma.Decimal;
 }
@@ -35,6 +36,7 @@ export class ProcurementReaderService implements OnModuleDestroy {
       query_timeout: 3_000,
       application_name: 'customer-receivables-service',
     });
+    noRowForNonUuid(this.pool, this.logger);
     this.pool.on('error', (err) => this.logger.error(`Procurement read pool error: ${err.message}`));
   }
 

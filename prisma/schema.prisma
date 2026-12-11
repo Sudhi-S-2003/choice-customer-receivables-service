@@ -91,15 +91,21 @@ enum TenderMode {
   CHEQUE
 }
 
+// Where a record was made (0.2.0 D2-40): a fixed enum, owner decision, code (no screen)
+enum RecordOrigin {
+  CHOICE_ERP // Made in the app (a desk, a CSV import, a job)
+  TALLY // Typed in Tally and brought in (tally-bring-in routes)
+}
+
 // Collection portfolios: one per Tally Sundry Debtors sub-group, per company
 
 model CollectionOwner {
-  id          String     @id @default(uuid(7))
+  id          String     @id @default(uuid(7)) @db.Uuid
   companyId   String // CTL or FS
   name        String // e.g. "Lekha", "Billing counter"
   title       String? // e.g. "Sales", "Accountant"
   tallyGroup  String // e.g. "LEKHA" (the sync target in Tally)
-  staffUserId String? // e.g. "usr-divya"
+  staffUserId String? @db.Uuid // e.g. "usr-divya"
   // The name trimmed, with single spaces, in lower case (nameKeyOf): one owner per name in a book, NAME_TAKEN otherwise (P6 M1)
   nameKey           String
   // False: deactivated (P6 M1). Left out of pickers and lists unless includeInactive=true, and refused while active customers
@@ -124,7 +130,7 @@ model CollectionOwner {
 }
 
 model Customer {
-  id                 String           @id @default(uuid(7))
+  id                 String           @id @default(uuid(7)) @db.Uuid
   companyId          String           @default("CTL") // CTL or FS
   code               String
   name               String
@@ -157,18 +163,23 @@ model Customer {
   // The customer's own price level (P6e), used on every channel; both null: the channel's (CHANNEL_LEVEL). The id and the code of
   // inventory's price_levels: a level's code never changes and no level is deleted, so the code kept beside the id stays right, and
   // the views, the CSV and the trail need no second read for it
-  priceLevelId       String?
+  priceLevelId       String? @db.Uuid
   priceLevelCode     String?
   email              String?
-  ownerId            String?
+  ownerId            String? @db.Uuid
   owner              CollectionOwner? @relation(fields: [ownerId], references: [id])
   tallyGroup         String? // The group Tally has the ledger under (null = directly under Sundry Debtors)
   tallyGroupPending  String? // Where an owner change must move it at the next Tally sync
+  // D2-40: CHOICE_ERP made in the app, TALLY typed in Tally and brought in (a fixed enum, owner decision: code, no screen). No path
+  // makes a customer from Tally today (the page and the CSV import are the app's own), so every customer is CHOICE_ERP
+  origin             RecordOrigin     @default(CHOICE_ERP)
   bills              CustomerBill[]
   receipts           Receipt[]
   prices             CustomerPrice[]
   priceRules         CustomerPriceRule[]
   creditNotes        CreditNote[]
+  // The customer groups it is in (0.2.0 step 5-11, GROUPS.md section 3)
+  groupMemberships   CustomerGroupMember[]
   createdAt          DateTime         @db.Timestamptz(3) @default(now())
   updatedAt          DateTime         @db.Timestamptz(3) @default(now()) @updatedAt
 
@@ -187,6 +198,7 @@ model Customer {
   @@index([companyId, active, channel, name, id])
   @@index([companyId, active, customerType, name, id])
   @@index([companyId, active, ownerId, name, id])
+  // GET /owners?withDues=true's inactive owners still owed money (0.2.0 9d): customers_companyId_ownerId_dues_idx, hand-kept (partial)
   @@index([companyId, priceLevelCode, active]) // Who is at a level (v_price_level_uses)
   // At most one ledger per sister company in a book (PUT /customers/:id/sister-company, 409 SISTER_CUSTOMER_TAKEN); NULLs are
   // distinct, so ordinary customers are unaffected. It also serves the lists' sisterCompany filter
@@ -206,11 +218,13 @@ model Customer {
 }
 
 model CustomerBill {
-  id                String                 @id @default(uuid(7))
+  id                String                 @id @default(uuid(7)) @db.Uuid
   companyId         String                 @default("CTL") // The customer's company, for book-wide ageing and timelines
-  customerId        String
+  customerId        String @db.Uuid
   customer          Customer               @relation(fields: [customerId], references: [id])
-  ref               String
+  // The invoice or opening bill number: shown, and the Agst Ref name in Tally, never the key (0.2.0 piece 13: the bill is keyed
+  // on its order, an opening bill on the number in its file). Nullable: a number may be filled later
+  ref               String?
   opening           Boolean                @default(false) // Posted by the opening balance import; a re-import replaces it
   // The bill's business date, a plain date: the invoice's business date for a sale (the day the due date counts from, D-C1),
   // the file's date for an opening bill
@@ -221,19 +235,23 @@ model CustomerBill {
   dueDate           DateTime               @db.Date
   amount            Decimal                @db.Decimal(12, 2)
   pending           Decimal                @db.Decimal(12, 2)
-  orderId           String?
-  tripId            String?
+  orderId           String? @db.Uuid
+  tripId            String? @db.Uuid
   allocations       BillAllocation[]
   creditAllocations CreditNoteAllocation[]
+  requestedCredits  CreditNoteRequestedAllocation[]
   createdAt         DateTime               @db.Timestamptz(3) @default(now())
 
-  // One invoice per number for a customer, and one opening bill. An old Tally reference may repeat across customers
-  @@unique([companyId, customerId, ref, opening])
+  // tally-sync bring-in's bill by name (tally-receipt.service.ts): a customer's open bills of one reference, the invoice before the
+  // opening bill. Not unique (0.2.0 piece 13): a sale's bill is one per order (orderId below), an opening bill one per customer and
+  // reference (customer_bills_opening_ref_key, init migration's hand-kept part). An old Tally reference may repeat across customers
+  @@index([companyId, customerId, ref, opening])
   @@index([companyId, opening])
   @@index([companyId, billDate(sort: Desc)])
   @@index([customerId, dueDate])
   @@index([customerId, billDate(sort: Desc)])
-  @@index([orderId])
+  // One bill per sale (0.2.0 piece 13): charged_to_account is idempotent on its order, not on the invoice number. Null on an opening bill
+  @@unique([orderId])
   // compliance-einvoice-service's exact and left-anchored (LIKE 'CW-%') invoice number reads, whatever the collation
   @@index([companyId, ref(ops: raw("text_pattern_ops"))], map: "customer_bills_companyId_ref_pattern_idx")
   // Created in the init migration's hand-kept part, which Prisma 5 cannot declare: open bills only, ("companyId",
@@ -245,19 +263,27 @@ model CustomerBill {
 }
 
 model Receipt {
-  id          String             @id @default(uuid(7))
+  id          String             @id @default(uuid(7)) @db.Uuid
   companyId   String             @default("CTL") // The customer's company
-  receiptNo   String // Each company's book numbers its own: CTL and FS can both hold RCT-00001/26-27
-  orderId     String?
-  tripId      String?
-  customerId  String
+  // Each company's book numbers its own: CTL and FS can both hold RCT-00001/26-27. Nullable (0.2.0 piece 13): a number may be filled
+  // later; invoicedAt is the issued state
+  receiptNo   String?
+  orderId     String? @db.Uuid
+  tripId      String? @db.Uuid
+  customerId  String @db.Uuid
   customer    Customer           @relation(fields: [customerId], references: [id])
+  // The customer as the receipt was made for them (0.2.0 C2): what a print shows, never the master as it is today
+  customerSnapshot Json?
   total       Decimal            @db.Decimal(12, 2)
   change      Decimal            @default(0) @db.Decimal(12, 2)
+  // The customer's outstanding just after this receipt (0.2.0 B14): frozen, as the printed and e-mailed receipt shows it
+  outstandingAfter Decimal?      @db.Decimal(12, 2)
   cashAmount  Decimal            @default(0) @db.Decimal(12, 2)
   context     String // COUNTER | DELIVERY | COLLECTION
-  cashCustody String             @default("DESK") // DESK | HELD | HANDED_OVER | OFFICE (brought in from Tally: the cash went straight to office cash)
-  handoverId  String?
+  // DESK | HELD | HANDED_OVER | OFFICE (brought in from Tally: the cash went straight to office cash) | REVERSED (0.2.0 piece 13a: the
+  // receipt was reversed while its cash was still in the drawer, with the collector, or in office cash from Tally; that cash went back)
+  cashCustody String             @default("DESK")
+  handoverId  String? @db.Uuid
   components  PaymentComponent[]
   allocations BillAllocation[]
   createdBy   String
@@ -269,8 +295,52 @@ model Receipt {
   tallyVoucherNo   String?
   tallyBroughtInAt DateTime? @db.Timestamptz(3)
   tallyBroughtInBy String?
+  // D2-40: CHOICE_ERP made in the app, TALLY typed in Tally and brought in (a fixed enum, owner decision: code, no screen). Set
+  // TALLY by POST /receivables/tally-bring-in/receipt, with the voucher id, when and who above
+  origin           RecordOrigin @default(CHOICE_ERP)
 
-  @@unique([companyId, receiptNo])
+  // 0.2.0 piece 12: when the document was last created, made ready, edited or cancelled as Tally sees it (v_tally_* changed_at). Set by the
+  // trigger receipts_tally_changed_at in the init migration, never by the code; tally-sync's scan reads on it (company, changedAt, id)
+  tallyChangedAt DateTime @default(now()) @db.Timestamptz(3)
+  // 0.2.0 piece 13: the Tally view's version (v_tally_* version): 1 when made, one more each time tallyChangedAt moves. Set by the same
+  // trigger, never by the code
+  tallyVersion   Int      @default(1)
+  // 0.2.0 piece 13: when it was issued (v_tally_receipts invoiced_at), set with its number in the same insert. The issued test reads
+  // this, never the number
+  invoicedAt     DateTime @default(now()) @db.Timestamptz(3)
+
+  // 0.2.0 piece 13a: the receipt's undo (POST /receivables/receipts/:id/reverse). ACTIVE, or REVERSED once Tally confirmed the Cancel
+  // (or at once when it never reached Tally): its bills reopened and its cash or bank line reversed, the number kept
+  status        String    @default("ACTIVE")
+  reversedAt    DateTime? @db.Timestamptz(3)
+  reversedBy    String?
+  reverseReason String?
+  // 0.2.0 piece 13a (D2-49 amended): the open Cancel request while the receipt waits for Tally, and the last outcome. v_tally_receipts'
+  // cancelled reads tallyRequest = 'CANCEL'; the trigger receipts_tally_changed_at moves tallyChangedAt with it
+  tallyRequest        String?   // 'CANCEL': the open request, null when none
+  tallyRequestedAt    DateTime? @db.Timestamptz(3)
+  tallyRequestedBy    String?
+  tallyRequestReason  String?
+  tallyRefusal        String?   // The last refusal's reason, shown on the receipt
+  tallyRefusedAt      DateTime? @db.Timestamptz(3)
+  tallyCancelFinal    Boolean   @default(false) // F-c: a Cancel of it was confirmed or sent: never reopened, no new request
+  tallyOutcomeEventId String?   // The last tally-sync outcome event applied (idempotency)
+  // 0.2.0 step 4-3: the voucher.numbered event that gave its number (or read the ERP's own back), and when (tally-numbers.service.ts):
+  // idempotency, and the number's origin. Null while unnumbered, and on a number minted here Tally has not read back yet
+  tallyNumberedEventId String?
+  tallyNumberedAt      DateTime? @db.Timestamptz(3)
+  // REMOVED: its voucher was deleted in Tally, so Tally may give its number again; CANCELLED: cancelled there. Null: neither
+  tallyGone            String?
+
+  // 0.2.0 step 5-2: the financial year (its start year, 2026 for 2026-27) of the date Tally files it under (createdAt), in India time:
+  // set when the receipt is made, by financialYearOf (financial-year.util.ts), never otherwise. The number clash guard below is per
+  // book and year
+  fy Int @db.SmallInt
+
+  // The number clash guard: per book and financial year, never for all time (5-2; a null never clashes), and not of a document gone from
+  // Tally: the migration adds receipts_companyId_receiptNo_fy_key, unique on (companyId, receiptNo, fy) WHERE tallyGone IS NULL, and
+  // receipts_companyId_tallyGone_createdAt_id_idx for the list of those gone
+  @@index([companyId, receiptNo, id]) // The list by number, oldest first
   @@unique([companyId, sourceRequestId])
   // One COUNTER / DELIVERY receipt per order: makes the counter call safe to retry after a timeout
   @@unique([orderId, context])
@@ -289,12 +359,17 @@ model Receipt {
   @@index([receiptNo(ops: raw("gin_trgm_ops"))], type: Gin, map: "receipts_receipt_no_trgm") // Search
   // The trips whose driver still holds cash or cheques, ("companyId", "tripId") WHERE the receipt is HELD, is in the init
   // migration's hand-kept part: Prisma 5 cannot declare a partial index, so edit its DROP INDEX out of generated migrations.
+  // So is receipts_customerId_reversedAt_idx, ("customerId", "reversedAt") WHERE ("reversedAt" IS NOT NULL) IS TRUE (0.2.0 piece 13a): a
+  // customer's reversed receipts, the running ledger's and v_customer_ledger_moves' reversal rows. And (0.2.0 step 4-3)
+  // receipts_companyId_receiptNo_nulls_last_id_idx, ("companyId", "receiptNo" DESC NULLS LAST, "id" DESC): the list by number newest
+  // first with the unnumbered last (Prisma 5 cannot declare NULLS LAST)
+  @@index([companyId, tallyChangedAt, id]) // tally-sync's scan: keyset on (changed_at, id) within a company (0.2.0 piece 12)
   @@map("receipts")
 }
 
 model PaymentComponent {
-  id         String     @id @default(uuid(7))
-  receiptId  String
+  id         String     @id @default(uuid(7)) @db.Uuid
+  receiptId  String @db.Uuid
   receipt    Receipt    @relation(fields: [receiptId], references: [id], onDelete: Cascade)
   mode       TenderMode
   amount     Decimal    @db.Decimal(12, 2)
@@ -308,13 +383,15 @@ model PaymentComponent {
 }
 
 model BillAllocation {
-  id        String       @id @default(uuid(7))
-  receiptId String
+  id        String       @id @default(uuid(7)) @db.Uuid
+  receiptId String @db.Uuid
   receipt   Receipt      @relation(fields: [receiptId], references: [id])
-  billId    String
+  billId    String @db.Uuid
   bill      CustomerBill @relation(fields: [billId], references: [id])
-  ref       String
+  ref       String? // The bill's number as it was (shown; nullable with it, 0.2.0 piece 13). The bill is billId
   amount    Decimal      @db.Decimal(12, 2)
+  // The bill's balance just after this receipt took from it (0.2.0 B14): zero is settled in full, more is part-paid
+  balanceAfter Decimal?   @db.Decimal(12, 2)
 
   @@index([receiptId])
   @@index([billId])
@@ -322,7 +399,7 @@ model BillAllocation {
 }
 
 model CounterOpening {
-  id            String   @id @default(uuid(7))
+  id            String   @id @default(uuid(7)) @db.Uuid
   companyId     String // Each company's book has its own counter day
   date          DateTime @db.Date
   counterId     String   @default("COUNTER-01")
@@ -336,7 +413,7 @@ model CounterOpening {
 }
 
 model CounterClosing {
-  id                 String   @id @default(uuid(7))
+  id                 String   @id @default(uuid(7)) @db.Uuid
   companyId          String // Each company's book has its own counter day
   date               DateTime @db.Date
   counterId          String   @default("COUNTER-01")
@@ -363,13 +440,13 @@ model CounterClosing {
 // A trip's cash: the driver hands it to the trip's collector, who holds it until billing receives it. With no collector
 // the counter receives it in one step. FIELD_COLLECTOR is cash a collector took on old bills.
 model CashHandover {
-  id                String    @id @default(uuid(7))
+  id                String    @id @default(uuid(7)) @db.Uuid
   companyId         String
   sourceType        String // DRIVER_TRIP | FIELD_COLLECTOR
-  tripId            String?   @unique // One handover per trip; null on a field collection
+  tripId            String?   @unique @db.Uuid // One handover per trip; null on a field collection
   tripNumber        String?
-  driverId          String?
-  collectorId       String?
+  driverId          String? @db.Uuid
+  collectorId       String? @db.Uuid
   expected          Decimal?  @db.Decimal(12, 2)
   amount            Decimal   @db.Decimal(12, 2)
   receiptIds        Json? // Array of receipt IDs collected
@@ -391,7 +468,7 @@ model CashHandover {
 // Cash and bank balances at go-live, per company. Replaced whole by each import, and held for the cash book and
 // bank reconciliation. A negative amount is an overdraft.
 model CashBankOpening {
-  id        String       @id @default(uuid(7))
+  id        String       @id @default(uuid(7)) @db.Uuid
   companyId String
   account   String // The Tally ledger name
   kind      CashBankKind
@@ -416,7 +493,7 @@ model OpeningBalanceState {
 
 // One posted opening file: CUSTOMER_BILLS or CASH_BANK. A preview saves nothing.
 model OpeningImportLog {
-  id        String   @id @default(uuid(7))
+  id        String   @id @default(uuid(7)) @db.Uuid
   companyId String
   kind      String // CUSTOMER_BILLS | CASH_BANK
   rowCount  Int
@@ -435,17 +512,17 @@ model OpeningImportLog {
 // Its lists and jobs read partial indexes (the init's hand-kept part): the own rows of a customer and of an item (kind <> RULE),
 // the worked-out rows of a customer and of an item (kind <> FIXED).
 model CustomerPrice {
-  id          String              @id @default(uuid(7))
+  id          String              @id @default(uuid(7)) @db.Uuid
   companyId   String
-  customerId  String
+  customerId  String @db.Uuid
   customer    Customer            @relation(fields: [customerId], references: [id])
-  itemId      String
+  itemId      String @db.Uuid
   kind        CustomerPriceKind   @default(FIXED)
   unitPrice   Decimal?            @db.Decimal(14, 4) // The final price. Null: a percentage whose base has no price now
   baseLevelCode String? // PERCENT and RULE: a level's code, or CUSTOMER_LEVEL
   percent     Decimal?            @db.Decimal(9, 4)
   basePrice   Decimal?            @db.Decimal(14, 4) // The base price unitPrice was worked out from
-  ruleId      String? // RULE: the rule
+  ruleId      String? @db.Uuid // RULE: the rule
   effectiveFrom DateTime          @db.Date
   effectiveTo DateTime?           @db.Date // The last day it holds; null: until it is changed
   calculatedAt DateTime?          @db.Timestamptz(3)
@@ -458,8 +535,10 @@ model CustomerPrice {
   updatedAt   DateTime            @db.Timestamptz(3) @default(now()) @updatedAt
   createdAt   DateTime            @db.Timestamptz(3) @default(now())
 
+  // No index of customerId alone (0.2.0 step 5-16, a proven duplicate): every read names the book as well, and a look-up by
+  // customerId alone (the foreign key's check) is served by this unique key with a skip scan over the two books (EXPLAIN in
+  // test/index-plans-db.ts)
   @@unique([companyId, customerId, itemId])
-  @@index([customerId])
   @@map("customer_prices")
 }
 
@@ -467,12 +546,12 @@ model CustomerPrice {
 // results in customer_prices. Two active rules of one customer and scope never overlap in dates (409 RULE_OVERLAP, checked under the
 // customer's row lock). At most 200 active ones a customer.
 model CustomerPriceRule {
-  id               String         @id @default(uuid(7))
+  id               String         @id @default(uuid(7)) @db.Uuid
   companyId        String
-  customerId       String
+  customerId       String @db.Uuid
   customer         Customer       @relation(fields: [customerId], references: [id])
   scope            PriceRuleScope
-  scopeId          String? // The brand or category of inventory's item_taxa; null for ALL
+  scopeId          String? @db.Uuid // The brand or category of inventory's item_taxa; null for ALL
   scopeName        String? // As it was named when the rule was made
   baseLevelCode    String // A level's code, or CUSTOMER_LEVEL
   percent          Decimal        @db.Decimal(9, 4)
@@ -505,7 +584,7 @@ model CustomerPriceRule {
 // (price_refreshes_open_key, in the init's hand-kept part): asked for again it starts over, so ten changes of an item are one refresh.
 // A refresh is a run of the job runner (runKey = id); its position is here, so that starting over is one update.
 model PriceRefresh {
-  id          String            @id @default(uuid(7))
+  id          String            @id @default(uuid(7)) @db.Uuid
   kind        PriceRefreshKind
   companyId   String
   key         String // ITEM: the item; CUSTOMER: the customer; LEVEL: the level's code
@@ -517,7 +596,7 @@ model PriceRefresh {
   wider       Boolean           @default(false)
   levelCodes  String[]          @default([]) // Of those, only the ones whose rules may stand on these levels; none: all of them
   phase       Int               @default(0)
-  afterKey    String            @default("")
+  afterKey    String            @default(dbgenerated("'00000000-0000-0000-0000-000000000000'::uuid")) @db.Uuid // The last id worked; the nil uuid before the first (D2-22b)
   done        Int               @default(0)
   total       Int? // "400 of 3,000", where it is known
   changed     Int               @default(0)
@@ -540,7 +619,7 @@ model PriceRefresh {
 /// A background job's run (background-jobs.md). Inserting it is the gate: a run keyed once (job, runKey) happens once, however
 /// many copies of the service tick: a daily run (runKey = the business date), a one-time backlog, a never-ending watermark.
 model JobRun {
-  id         String       @id @default(uuid(7))
+  id         String       @id @default(uuid(7)) @db.Uuid
   job        String
   runKey     String
   status     String       @default("RUNNING") // RUNNING or DONE
@@ -561,7 +640,7 @@ model JobRun {
 /// step's writes, so a worker that dies mid-step leaves it where the last commit put it. Five failures in a row park it until
 /// a person resumes it; it is never skipped. A park is alerted at least once: alertedAt is set only after onPark resolves.
 model JobCursor {
-  runId         String
+  runId         String @db.Uuid
   partition     Int
   cursor        Json // the job's position: a key, or a watermark (source, at, id) with its overlap re-read
   rows          Int       @default(0)
@@ -581,7 +660,7 @@ model JobCursor {
 /// and a crashed worker's chunk goes back to the queue. Five failures in a row park it (PARKED) until a person resumes it;
 /// the park is alerted at least once (alertedAt is set only after onPark resolves).
 model JobChunk {
-  runId         String
+  runId         String @db.Uuid
   startKey      String
   endKey        String
   status        String    @default("PENDING") // PENDING, DONE or PARKED
@@ -600,7 +679,7 @@ model JobChunk {
 /// that existed when it started (endKey); a worker that finds no PENDING chunk locks this row, reads the next chunk of keys
 /// after nextKey up to endKey through the source's index, inserts the chunk and moves nextKey, in one short transaction.
 model JobFrontier {
-  runId     String  @id
+  runId     String  @id @db.Uuid
   nextKey   String // the last key already in a chunk ('' before the first)
   endKey    String? // the backlog's last key when the run started; null when there was nothing to do
   exhausted Boolean @default(false) // every key up to endKey is in a chunk
@@ -613,11 +692,11 @@ model JobFrontier {
 
 // Append-only history of customer prices. No relation to Customer: the name is a snapshot.
 model CustomerPriceChange {
-  id            String              @id @default(uuid(7))
+  id            String              @id @default(uuid(7)) @db.Uuid
   companyId     String
-  customerId    String
+  customerId    String @db.Uuid
   customerName  String
-  itemId        String
+  itemId        String @db.Uuid
   oldPrice      Decimal?            @db.Decimal(14, 4) // null = the customer had no price
   newPrice      Decimal?            @db.Decimal(14, 4) // null = removed
   oldKind       CustomerPriceKind? // As they were before and after: FIXED or PERCENT, null = none of the customer's own
@@ -639,11 +718,11 @@ model CustomerPriceChange {
 
 // Append-only trail of channel, collection-owner and customer price changes
 model CustomerAuditLog {
-  id         String   @id @default(uuid(7))
+  id         String   @id @default(uuid(7)) @db.Uuid
   companyId  String
   action     String // CUSTOMER_CHANNEL_CHANGED | CUSTOMER_OWNER_CHANGED | OWNER_STAFF_LINKED | CUSTOMER_PRICE_SET | CUSTOMER_PRICE_REMOVED | OPENING_IMPORTED | GO_LIVE_MARKED | CUSTOMER_CREDIT_TERMS_CHANGED | CUSTOMER_DEACTIVATED | CUSTOMER_REACTIVATED
-  customerId String?
-  ownerId    String?
+  customerId String? @db.Uuid
+  ownerId    String? @db.Uuid
   detail     String
   reason     String?
   actorId    String
@@ -651,11 +730,58 @@ model CustomerAuditLog {
   refs       Json? // What the entry touched: receipt, trip, opening or closing
   createdAt  DateTime @db.Timestamptz(3) @default(now())
 
-  @@index([customerId, createdAt])
+  // A customer's history, newest first by the keyset (createdAt, id): GET /customers/:id/history (0.2.0 step 5-16)
+  @@index([customerId, createdAt(sort: Desc), id(sort: Desc)])
   @@index([ownerId, createdAt])
   @@index([companyId, createdAt])
   @@index([createdAt, id]) // The activity feed polls every company by time from its cursor (v_activity_customer)
   @@map("customer_audit_logs")
+}
+
+// A named set of one book's customers (0.2.0 step 5-11, GROUPS.md section 3, D2-8, D2-27): who a notice or a statement goes to.
+// Per book; a name is unique in its book in any spelling (nameKey), active or not. Data with its own screen and API ("every
+// piece of data has a home"): made, renamed, described, deactivated and brought back, never deleted (a notice names its group).
+// memberCount is kept by the member writes under the group's row lock (CHECK customer_groups_member_count_check, hand-kept:
+// never below nought). notification reads members through v_customer_group_members and the group through v_customer_groups
+model CustomerGroup {
+  id          String   @id @default(uuid(7)) @db.Uuid
+  companyId   String // CTL or FS
+  name        String
+  // The name trimmed, with single spaces, in lower case (nameKeyOf): one group per name in a book (409 CUSTOMER_GROUP_TAKEN)
+  nameKey     String
+  description String   @default("")
+  // False: deactivated. Keeps its members and reaches nobody (the view says inactive for each member) until brought back
+  active      Boolean  @default(true)
+  memberCount Int      @default(0)
+  // Bumped by every change of the group itself (name, description, active); a change names the version it saw (409 VERSION_CONFLICT)
+  version     Int      @default(1)
+  createdBy   String
+  updatedBy   String
+  createdAt   DateTime @db.Timestamptz(3) @default(now())
+  updatedAt   DateTime @db.Timestamptz(3) @default(now()) @updatedAt
+  members     CustomerGroupMember[]
+
+  @@unique([companyId, nameKey])
+  // GET /customers/groups, ACTIVE (the default) or INACTIVE, by name: one range of it, page or cursor on (nameKey, id)
+  @@index([companyId, active, nameKey, id])
+  @@map("customer_groups")
+}
+
+// A customer in a group. A customer taken off is deleted from here (the audit row keeps the history); the group never is
+model CustomerGroupMember {
+  groupId    String        @db.Uuid
+  customerId String        @db.Uuid
+  addedBy    String
+  addedAt    DateTime      @db.Timestamptz(3) @default(now())
+  group      CustomerGroup @relation(fields: [groupId], references: [id])
+  customer   Customer      @relation(fields: [customerId], references: [id])
+
+  // The primary key is notification's keyset (D2-42): v_customer_group_members WHERE group_id = $1 AND customer_id > $2 ORDER BY
+  // customer_id LIMIT 100
+  @@id([groupId, customerId])
+  // GET /customers/groups/:id/members: newest first, by cursor on (addedAt, customerId)
+  @@index([groupId, addedAt(sort: Desc), customerId(sort: Desc)])
+  @@map("customer_group_members")
 }
 
 enum OfficeCashKind {
@@ -696,21 +822,23 @@ model OfficeCashBook {
 // One line of the book, in posting order (at, then seq), even when a closing is backdated: date is the business date,
 // at is when it was posted. A reversal is an opposite line of the same kind and ref, pointing at what it reverses.
 model OfficeCashEntry {
-  id              String           @id @default(uuid(7))
+  id              String           @id @default(uuid(7)) @db.Uuid
   seq             BigInt           @unique @default(autoincrement())
   companyId       String
   at              DateTime         @db.Timestamptz(3) @default(now())
   date            DateTime         @db.Date
   kind            OfficeCashKind
-  ref             String // A closing's date, a voucher number, a credit note number
+  // A closing's date, a voucher number, a credit note number: shown, nullable with the numbers (0.2.0 piece 13). The document is
+  // closingId, voucherId or creditNoteId
+  ref             String?
   cashIn          Decimal          @default(0) @db.Decimal(12, 2)
   cashOut         Decimal          @default(0) @db.Decimal(12, 2)
   narration       String // Bank names are masked here: they can hold account numbers
   actorId         String
-  closingId       String?
-  voucherId       String?
-  creditNoteId    String?
-  reversesEntryId String?          @unique // Unique: a line can be reversed once
+  closingId       String? @db.Uuid
+  voucherId       String? @db.Uuid
+  creditNoteId    String? @db.Uuid
+  reversesEntryId String?          @unique @db.Uuid // Unique: a line can be reversed once
   reverses        OfficeCashEntry? @relation("OfficeCashReversal", fields: [reversesEntryId], references: [id])
   reversedBy      OfficeCashEntry? @relation("OfficeCashReversal")
   // Idempotency key of a FROM_TALLY line posted by POST /office-cash/tally-bring-in/cash-line. Null on every other line
@@ -730,9 +858,9 @@ model OfficeCashEntry {
 
 // Cash handed to the MD: a Payment, Dr the MD's ledger, Cr office cash. The number stays when it is reversed.
 model MdCashVoucher {
-  id                String    @id @default(uuid(7))
+  id                String    @id @default(uuid(7)) @db.Uuid
   companyId         String
-  voucherNo         String
+  voucherNo         String? // Nullable (0.2.0 piece 13): a number may be filled later; invoicedAt is the issued state
   amount            Decimal   @db.Decimal(12, 2)
   note              String?
   debitLedger       String
@@ -749,22 +877,57 @@ model MdCashVoucher {
   tallyVoucherNo    String?
   tallyBroughtInAt  DateTime? @db.Timestamptz(3)
   tallyBroughtInBy  String?
+  // D2-40: CHOICE_ERP made in the app, TALLY typed in Tally and brought in (a fixed enum, owner decision: code, no screen). Set
+  // TALLY by POST /office-cash/tally-bring-in/md, with the voucher id, when and who above
+  origin            RecordOrigin @default(CHOICE_ERP)
 
-  @@unique([companyId, voucherNo])
+  // 0.2.0 piece 12: when the document was last created, made ready, edited or cancelled as Tally sees it (v_tally_* changed_at). Set by the
+  // trigger md_cash_vouchers_tally_changed_at in the init migration, never by the code; tally-sync's scan reads on it (company, changedAt, id)
+  tallyChangedAt DateTime @default(now()) @db.Timestamptz(3)
+  // 0.2.0 piece 13: the Tally view's version (v_tally_* version): 1 when made, one more each time tallyChangedAt moves. Set by the same
+  // trigger, never by the code
+  tallyVersion   Int      @default(1)
+  // 0.2.0 piece 13: when it was issued (v_tally_md_vouchers invoiced_at), set with its number in the same insert
+  invoicedAt     DateTime @default(now()) @db.Timestamptz(3)
+  // 0.2.0 piece 13a (D2-49 amended): the open Cancel request (its reverse) while it waits for Tally, and the last outcome. The view's
+  // cancelled reads tallyRequest = 'CANCEL'; the trigger md_cash_vouchers_tally_changed_at moves tallyChangedAt with it
+  tallyRequest        String?   // 'CANCEL': the open request, null when none
+  tallyRequestedAt    DateTime? @db.Timestamptz(3)
+  tallyRequestedBy    String?
+  tallyRequestReason  String?
+  tallyRefusal        String?   // The last refusal's reason, shown on the voucher
+  tallyRefusedAt      DateTime? @db.Timestamptz(3)
+  tallyCancelFinal    Boolean   @default(false) // F-c: a Cancel of it was confirmed or sent: never reopened, no new request
+  tallyOutcomeEventId String?   // The last tally-sync outcome event applied (idempotency)
+  // 0.2.0 step 4-3: the voucher.numbered event that gave its number (or read the ERP's own back), and when (tally-numbers.service.ts):
+  // idempotency, and the number's origin. Null while unnumbered, and on a number minted here Tally has not read back yet
+  tallyNumberedEventId String?
+  tallyNumberedAt      DateTime? @db.Timestamptz(3)
+  // REMOVED: its voucher was deleted in Tally, so Tally may give its number again; CANCELLED: cancelled there. Null: neither
+  tallyGone            String?
+
+  // 0.2.0 step 5-2: the financial year (its start year, 2026 for 2026-27) of the date Tally files it under (createdAt), in India time:
+  // set when the voucher is made, by financialYearOf (financial-year.util.ts), never otherwise. The number clash guard below is per
+  // book and year
+  fy Int @db.SmallInt
+
+  // The number clash guard: per book and financial year, never for all time (5-2; a null never clashes), and not of a document gone from
+  // Tally: the migration adds md_cash_vouchers_companyId_voucherNo_fy_key, unique on (companyId, voucherNo, fy) WHERE tallyGone IS NULL
   @@unique([companyId, sourceRequestId])
   @@index([companyId, createdAt(sort: Desc), id(sort: Desc)]) // The newest vouchers; tally-sync's scan by (at, doc_id)
+  @@index([companyId, tallyChangedAt, id]) // tally-sync's scan: keyset on (changed_at, id) within a company (0.2.0 piece 12)
   @@map("md_cash_vouchers")
 }
 
 // Cash to or from a bank, or bank to bank (which makes no book line)
 model ContraVoucher {
-  id                String       @id @default(uuid(7))
+  id                String       @id @default(uuid(7)) @db.Uuid
   companyId         String
-  voucherNo         String
+  voucherNo         String? // Nullable (0.2.0 piece 13): a number may be filled later; invoicedAt is the issued state
   type              ContraType
-  fromBankId        String?
+  fromBankId        String? @db.Uuid
   fromBank          BankAccount? @relation("ContraFromBank", fields: [fromBankId], references: [id])
-  toBankId          String?
+  toBankId          String? @db.Uuid
   toBank            BankAccount? @relation("ContraToBank", fields: [toBankId], references: [id])
   amount            Decimal      @db.Decimal(12, 2)
   reference         String?
@@ -781,21 +944,56 @@ model ContraVoucher {
   tallyVoucherNo    String?
   tallyBroughtInAt  DateTime? @db.Timestamptz(3)
   tallyBroughtInBy  String?
+  // D2-40: CHOICE_ERP made in the app, TALLY typed in Tally and brought in (a fixed enum, owner decision: code, no screen). Set
+  // TALLY by POST /office-cash/tally-bring-in/contra, with the voucher id, when and who above
+  origin            RecordOrigin @default(CHOICE_ERP)
 
-  @@unique([companyId, voucherNo])
+  // 0.2.0 piece 12: when the document was last created, made ready, edited or cancelled as Tally sees it (v_tally_* changed_at). Set by the
+  // trigger contra_vouchers_tally_changed_at in the init migration, never by the code; tally-sync's scan reads on it (company, changedAt, id)
+  tallyChangedAt DateTime @default(now()) @db.Timestamptz(3)
+  // 0.2.0 piece 13: the Tally view's version (v_tally_* version): 1 when made, one more each time tallyChangedAt moves. Set by the same
+  // trigger, never by the code
+  tallyVersion   Int      @default(1)
+  // 0.2.0 piece 13: when it was issued (v_tally_contra_vouchers invoiced_at), set with its number in the same insert
+  invoicedAt     DateTime @default(now()) @db.Timestamptz(3)
+  // 0.2.0 piece 13a (D2-49 amended): the open Cancel request (its reverse) while it waits for Tally, and the last outcome. The view's
+  // cancelled reads tallyRequest = 'CANCEL'; the trigger contra_vouchers_tally_changed_at moves tallyChangedAt with it
+  tallyRequest        String?   // 'CANCEL': the open request, null when none
+  tallyRequestedAt    DateTime? @db.Timestamptz(3)
+  tallyRequestedBy    String?
+  tallyRequestReason  String?
+  tallyRefusal        String?   // The last refusal's reason, shown on the voucher
+  tallyRefusedAt      DateTime? @db.Timestamptz(3)
+  tallyCancelFinal    Boolean   @default(false) // F-c: a Cancel of it was confirmed or sent: never reopened, no new request
+  tallyOutcomeEventId String?   // The last tally-sync outcome event applied (idempotency)
+  // 0.2.0 step 4-3: the voucher.numbered event that gave its number (or read the ERP's own back), and when (tally-numbers.service.ts):
+  // idempotency, and the number's origin. Null while unnumbered, and on a number minted here Tally has not read back yet
+  tallyNumberedEventId String?
+  tallyNumberedAt      DateTime? @db.Timestamptz(3)
+  // REMOVED: its voucher was deleted in Tally, so Tally may give its number again; CANCELLED: cancelled there. Null: neither
+  tallyGone            String?
+
+  // 0.2.0 step 5-2: the financial year (its start year, 2026 for 2026-27) of the date Tally files it under (createdAt), in India time:
+  // set when the voucher is made, by financialYearOf (financial-year.util.ts), never otherwise. The number clash guard below is per
+  // book and year
+  fy Int @db.SmallInt
+
+  // The number clash guard: per book and financial year, never for all time (5-2; a null never clashes), and not of a document gone from
+  // Tally: the migration adds contra_vouchers_companyId_voucherNo_fy_key, unique on (companyId, voucherNo, fy) WHERE tallyGone IS NULL
   @@unique([companyId, sourceRequestId])
   @@index([companyId, createdAt(sort: Desc), id(sort: Desc)]) // The newest vouchers; tally-sync's scan by (at, doc_id)
   @@index([fromBankId])
   @@index([toBankId])
+  @@index([companyId, tallyChangedAt, id]) // tally-sync's scan: keyset on (changed_at, id) within a company (0.2.0 piece 12)
   @@map("contra_vouchers")
 }
 
 // Petty cash: paid at once up to the limit, above it waits for the supervisor
 model PettyVoucher {
-  id                String             @id @default(uuid(7))
+  id                String             @id @default(uuid(7)) @db.Uuid
   companyId         String
-  voucherNo         String
-  headId            String
+  voucherNo         String? // Nullable (0.2.0 piece 13): a number may be filled later; invoicedAt is the issued state
+  headId            String @db.Uuid
   head              ExpenseHead        @relation(fields: [headId], references: [id])
   paidTo            String
   amount            Decimal            @db.Decimal(12, 2)
@@ -818,8 +1016,43 @@ model PettyVoucher {
   tallyVoucherNo    String?
   tallyBroughtInAt  DateTime? @db.Timestamptz(3)
   tallyBroughtInBy  String?
+  // D2-40: CHOICE_ERP made in the app, TALLY typed in Tally and brought in (a fixed enum, owner decision: code, no screen). Set
+  // TALLY by POST /office-cash/tally-bring-in/petty, with the voucher id, when and who above
+  origin            RecordOrigin @default(CHOICE_ERP)
 
-  @@unique([companyId, voucherNo])
+  // 0.2.0 piece 12: when the document was last created, made ready, edited or cancelled as Tally sees it (v_tally_* changed_at). Set by the
+  // trigger petty_vouchers_tally_changed_at in the init migration, never by the code; tally-sync's scan reads on it (company, changedAt, id)
+  tallyChangedAt DateTime @default(now()) @db.Timestamptz(3)
+  // 0.2.0 piece 13: the Tally view's version (v_tally_* version): 1 when made, one more each time tallyChangedAt moves. Set by the same
+  // trigger, never by the code
+  tallyVersion   Int      @default(1)
+  // 0.2.0 piece 13: when it was issued (v_tally_petty_vouchers invoiced_at), set with its number in the same insert, waiting or paid:
+  // the number is given when it is raised. Ready (sent to Tally) is still when paid
+  invoicedAt     DateTime @default(now()) @db.Timestamptz(3)
+  // 0.2.0 piece 13a (D2-49 amended): the open Cancel request (its reverse) while it waits for Tally, and the last outcome. The view's
+  // cancelled reads tallyRequest = 'CANCEL'; the trigger petty_vouchers_tally_changed_at moves tallyChangedAt with it
+  tallyRequest        String?   // 'CANCEL': the open request, null when none
+  tallyRequestedAt    DateTime? @db.Timestamptz(3)
+  tallyRequestedBy    String?
+  tallyRequestReason  String?
+  tallyRefusal        String?   // The last refusal's reason, shown on the voucher
+  tallyRefusedAt      DateTime? @db.Timestamptz(3)
+  tallyCancelFinal    Boolean   @default(false) // F-c: a Cancel of it was confirmed or sent: never reopened, no new request
+  tallyOutcomeEventId String?   // The last tally-sync outcome event applied (idempotency)
+  // 0.2.0 step 4-3: the voucher.numbered event that gave its number (or read the ERP's own back), and when (tally-numbers.service.ts):
+  // idempotency, and the number's origin. Null while unnumbered, and on a number minted here Tally has not read back yet
+  tallyNumberedEventId String?
+  tallyNumberedAt      DateTime? @db.Timestamptz(3)
+  // REMOVED: its voucher was deleted in Tally, so Tally may give its number again; CANCELLED: cancelled there. Null: neither
+  tallyGone            String?
+
+  // 0.2.0 step 5-2: the financial year (its start year, 2026 for 2026-27) of the date Tally files it under (paidAt, else createdAt), in
+  // India time: set when it is raised, and again from paidAt when it is paid (before Tally can number it), by financialYearOf
+  // (financial-year.util.ts), never otherwise. The number clash guard below is per book and year
+  fy Int @db.SmallInt
+
+  // The number clash guard: per book and financial year, never for all time (5-2; a null never clashes), and not of a document gone from
+  // Tally: the migration adds petty_vouchers_companyId_voucherNo_fy_key, unique on (companyId, voucherNo, fy) WHERE tallyGone IS NULL
   @@unique([companyId, sourceRequestId])
   @@index([companyId, createdAt(sort: Desc), id(sort: Desc)]) // The newest vouchers
   @@index([companyId, status, createdAt(sort: Desc), id(sort: Desc)]) // The newest waiting ones
@@ -827,13 +1060,14 @@ model PettyVoucher {
   @@index([headId])
   // v_tally_petty_vouchers: ("companyId", COALESCE("paidAt", "createdAt"), id), an expression index created in migration
   // the init migration's hand-kept part. Prisma 5 cannot declare it: edit its DROP INDEX out of generated migrations.
+  @@index([companyId, tallyChangedAt, id]) // tally-sync's scan: keyset on (changed_at, id) within a company (0.2.0 piece 12)
   @@map("petty_vouchers")
 }
 
 // The bank list, per company. A name can hold an account number: mask it in logs, audit text and events.
 // The migration adds a unique index on (companyId, upper(name)).
 model BankAccount {
-  id              String          @id @default(uuid(7))
+  id              String          @id @default(uuid(7)) @db.Uuid
   companyId       String
   name            String
   tallyName       String?
@@ -851,7 +1085,7 @@ model BankAccount {
 
 // Expense heads for petty cash, per company. The migration adds a unique index on (companyId, upper(name)).
 model ExpenseHead {
-  id              String         @id @default(uuid(7))
+  id              String         @id @default(uuid(7)) @db.Uuid
   companyId       String
   name            String
   tallyName       String?
@@ -869,9 +1103,9 @@ model ExpenseHead {
 }
 
 enum CreditNoteKind {
-  GOODS_RETURN
+  GOODS_RETURN // With reference (an invoice), as PRICE_CORRECTION: GST, the e-Invoice credit note, GSTR-1
   PRICE_CORRECTION
-  ON_ACCOUNT
+  ON_ACCOUNT // Without reference (0.2.0 D2-52): reduces the balance only; no lines, no GST, no IRN, not in GSTR-1; a financial note in Tally
 }
 
 enum CreditNoteStatus {
@@ -901,16 +1135,21 @@ enum CreditAllocationSource {
 // A credit note, Tally voucher type Credit Note. The number is minted only at issue, so a rejected note leaves no gap.
 // customer.currentOutstanding = sum of open bills - sum of onAccount. No cost in any column.
 model CreditNote {
-  id                String                 @id @default(uuid(7))
+  id                String                 @id @default(uuid(7)) @db.Uuid
   companyId         String
   cnNo              String? // CTL/CN-281/26-27, null until issued. Not zero-filled
   kind              CreditNoteKind
   status            CreditNoteStatus
-  customerId        String
+  customerId        String @db.Uuid
   customer          Customer               @relation(fields: [customerId], references: [id])
-  orderId           String? // Null on account
+  // The customer as the note was raised for them (0.2.0 C2): what a print shows, never the master as it is today
+  customerSnapshot  Json?
+  settingsVersion   Int? // The company settings version the note was raised under (0.2.0 D2-47, for audit): never recalculated
+  orderId           String? @db.Uuid // Null without reference (ON_ACCOUNT)
   orderNo           String?
   invoiceNo         String?
+  // The original invoice's business date (Rule 53(1A)): set with invoiceNo and always printed beside it (0.2.0 D2-48)
+  invoiceDate       DateTime?              @db.Date
   reason            CreditNoteReason
   note              String? // Required when the reason is OTHER
   isInterState      Boolean
@@ -928,7 +1167,7 @@ model CreditNote {
   approvalReasons   Json // Empty: billing issued it alone
   hasGoods          Boolean                @default(false) // A line has a quantity, so the godown inspects it
   // Copied from choice.inventory.return_inspected and return_flag_acknowledged: the inspection itself is inventory's
-  inspectionId      String?
+  inspectionId      String? @db.Uuid
   inspectedAt       DateTime? @db.Timestamptz(3)
   notReceivedQty    Decimal                @default(0) @db.Decimal(12, 3)
   flagAckAt         DateTime? @db.Timestamptz(3)
@@ -939,6 +1178,8 @@ model CreditNote {
   decidedAt         DateTime? @db.Timestamptz(3)
   decisionNote      String?
   decisionRequestId String? // Idempotency key of the approval or rejection
+  // The issued state (0.2.0 piece 13): set with cnNo and ISSUED in the same update (issue()). v_tally_credit_notes and v_tally_refunds read
+  // it as invoiced_at and in ready, never the number
   issuedAt          DateTime? @db.Timestamptz(3)
   reversedBy        String?
   reversedAt        DateTime? @db.Timestamptz(3)
@@ -950,10 +1191,50 @@ model CreditNote {
   tallyVoucherNo    String?
   tallyBroughtInAt  DateTime? @db.Timestamptz(3)
   tallyBroughtInBy  String?
+  // D2-40: CHOICE_ERP made in the app, TALLY typed in Tally and brought in (a fixed enum, owner decision: code, no screen). Set
+  // TALLY by POST /receivables/credit-notes/tally-bring-in, with the voucher id, when and who above
+  origin            RecordOrigin @default(CHOICE_ERP)
   lines             CreditNoteLine[]
   allocations       CreditNoteAllocation[]
 
-  @@unique([companyId, cnNo])
+  // 0.2.0 piece 12: when the document was last created, made ready, edited or cancelled as Tally sees it (v_tally_* changed_at). Set by the
+  // trigger credit_notes_tally_changed_at in the init migration, never by the code; tally-sync's scan reads on it (company, changedAt, id)
+  tallyChangedAt DateTime @default(now()) @db.Timestamptz(3)
+  // 0.2.0 piece 13: the Tally view's version (v_tally_* version): 1 when made, one more each time tallyChangedAt moves. Set by the same
+  // trigger, never by the code
+  tallyVersion   Int      @default(1)
+  // 0.2.0 piece 13a (D2-49 amended): the open request while the note waits for Tally, and the last outcome. CANCEL is its reverse
+  // (v_tally_credit_notes' cancelled reads it); ALTER is a set-off, its bills held in credit_note_requested_allocations until Tally
+  // confirms (v_tally_credit_note_allocations and the view's key and on_account show them). The trigger credit_notes_tally_changed_at
+  // moves tallyChangedAt with tallyRequest
+  tallyRequest        String?   // 'CANCEL' | 'ALTER': the open request, null when none
+  tallyRequestedAt    DateTime? @db.Timestamptz(3)
+  tallyRequestedBy    String?
+  tallyRequestReason  String?
+  tallyRefusal        String?   // The last refusal's reason, shown on the note
+  tallyRefusedAt      DateTime? @db.Timestamptz(3)
+  tallyCancelFinal    Boolean   @default(false) // F-c: a Cancel of it was confirmed or sent: never reopened, no new request
+  tallyOutcomeEventId String?   // The last tally-sync outcome event applied (idempotency)
+  // 0.2.0 step 4-3: the voucher.numbered event that gave its number (or read the ERP's own back), and when (tally-numbers.service.ts):
+  // idempotency, and the number's origin. Null while unnumbered, and on a number minted here Tally has not read back yet
+  tallyNumberedEventId String?
+  tallyNumberedAt      DateTime? @db.Timestamptz(3)
+  // REMOVED: its voucher was deleted in Tally, so Tally may give its number again; CANCELLED: cancelled there. Null: neither
+  tallyGone            String?
+  // 0.2.0 step 4-3: Tally's number of the cash refund's Payment (CN_REFUND voucher.numbered, docId the note; v_tally_refunds'
+  // tally_number), set once where empty (the first kept), and the event that gave it (idempotency). Null without a cash refund
+  refundTallyNo         String?
+  refundNumberedEventId String?
+  requestedAllocations CreditNoteRequestedAllocation[]
+
+  // 0.2.0 step 5-2: the financial year (its start year, 2026 for 2026-27) of the date Tally files it under (issuedAt, else createdAt),
+  // in India time: set when it is raised, and again from issuedAt when it is issued (with its number), by financialYearOf
+  // (financial-year.util.ts), never otherwise. The number clash guard below is per book and year
+  fy Int @db.SmallInt
+
+  // The number clash guard: per book and financial year, never for all time (5-2; a null never clashes), and not of a document gone from
+  // Tally: the migration adds credit_notes_companyId_cnNo_fy_key, unique on (companyId, cnNo, fy) WHERE tallyGone IS NULL, and
+  // credit_notes_companyId_tallyGone_createdAt_id_idx for the list of those gone
   @@unique([companyId, sourceRequestId])
   @@index([companyId, createdAt(sort: Desc), id(sort: Desc)]) // Credit note list, page or cursor
   // One range per status, per kind, and per status and kind
@@ -982,20 +1263,21 @@ model CreditNote {
   // (credit_notes_issuedAt_id_issued_idx). Prisma 5 cannot declare a partial index: edit its DROP INDEX out of generated migrations.
   // Its reversed-note sweep the same way: ("reversedAt", "id") WHERE "reversedAt" IS NOT NULL (credit_notes_reversedAt_id_reversed_idx),
   // also in the hand-kept part. So are, for one customer, its refunds, its reversed notes, its reversed refunds and its notes with credit still on account.
+  @@index([companyId, tallyChangedAt, id]) // tally-sync's scan: keyset on (changed_at, id) within a company (0.2.0 piece 12)
   @@map("credit_notes")
 }
 
 model CreditNoteLine {
-  id             String     @id @default(uuid(7))
-  creditNoteId   String
+  id             String     @id @default(uuid(7)) @db.Uuid
+  creditNoteId   String @db.Uuid
   creditNote     CreditNote @relation(fields: [creditNoteId], references: [id], onDelete: Cascade)
   lineNo         Int
-  itemId         String // Tally lists an item on every line
+  itemId         String @db.Uuid // Tally lists an item on every line
   sku            String
   itemName       String
   uom            String
   hsnCode        String?
-  orderItemId    String? // The invoice line; null on account
+  orderItemId    String? @db.Uuid // The invoice line; null on account
   qty            Decimal?   @db.Decimal(12, 3) // Null: value only, no stock moves
   rate           Decimal?   @db.Decimal(14, 4) // From the invoice, with its decimals; typed on an on-account note
   gstRate        Decimal    @db.Decimal(5, 2)
@@ -1004,8 +1286,8 @@ model CreditNoteLine {
   sgstAmount     Decimal    @db.Decimal(12, 2)
   igstAmount     Decimal    @db.Decimal(12, 2)
   lineTotal      Decimal    @db.Decimal(12, 2)
-  godownId       String? // Where the goods left from; null on account
-  batchId        String?
+  godownId       String? @db.Uuid // Where the goods left from; null on account
+  batchId        String? @db.Uuid
   goodQty        Decimal?   @db.Decimal(12, 3) // These three are copied from the godown's sign-off
   damagedQty     Decimal?   @db.Decimal(12, 3)
   notReceivedQty Decimal?   @db.Decimal(12, 3)
@@ -1017,12 +1299,12 @@ model CreditNoteLine {
 
 // What a note took off a bill, and what a later set-off or a reversal did. Rows are never changed or deleted.
 model CreditNoteAllocation {
-  id           String                 @id @default(uuid(7))
-  creditNoteId String
+  id           String                 @id @default(uuid(7)) @db.Uuid
+  creditNoteId String @db.Uuid
   creditNote   CreditNote             @relation(fields: [creditNoteId], references: [id], onDelete: Cascade)
-  billId       String
+  billId       String @db.Uuid
   bill         CustomerBill           @relation(fields: [billId], references: [id])
-  ref          String
+  ref          String? // The bill's number as it was (shown; nullable with it, 0.2.0 piece 13). The bill is billId
   amount       Decimal                @db.Decimal(12, 2) // Negative on a reversal
   source       CreditAllocationSource
   requestId    String? // Idempotency key of the set-off that made this row
@@ -1033,6 +1315,26 @@ model CreditNoteAllocation {
   @@index([creditNoteId])
   @@index([billId])
   @@map("credit_note_allocations")
+}
+
+// 0.2.0 piece 13a: a set-off asked for while its note is in Tally or waiting (the note's tallyRequest ALTER). The bills are not
+// touched yet: tally-sync's Alter carries these rows (v_tally_credit_note_allocations, requested true), and Tally's confirmed outcome
+// moves them into credit_note_allocations (SET_OFF) with the bills reduced, in one transaction. A refusal or a withdraw deletes them.
+model CreditNoteRequestedAllocation {
+  id           String     @id @default(uuid(7)) @db.Uuid
+  creditNoteId String     @db.Uuid
+  creditNote   CreditNote @relation(fields: [creditNoteId], references: [id], onDelete: Cascade)
+  billId       String     @db.Uuid
+  bill         CustomerBill @relation(fields: [billId], references: [id])
+  ref          String? // The bill's number as it was when asked (shown)
+  amount       Decimal    @db.Decimal(12, 2)
+  requestId    String // The set-off's idempotency key (sourceRequestId): the SET_OFF rows keep it on confirm
+  createdBy    String
+  createdAt    DateTime   @default(now()) @db.Timestamptz(3)
+
+  @@unique([creditNoteId, billId]) // One row per bill: a note has one open set-off request at a time
+  @@index([billId])
+  @@map("credit_note_requested_allocations")
 }
 
 // Atomic document numbering (e.g. RCT-00044/26-27), one row per series + financial year
@@ -1049,7 +1351,7 @@ model DocumentSequence {
 
 /// Events saved in the same transaction as the change they announce. OutboxRelayService publishes them.
 model OutboxEvent {
-  id            String    @id @default(uuid(7))
+  id            String    @id @default(uuid(7)) @db.Uuid
   seq           BigInt    @unique @default(autoincrement())
   topic         String
   key           String
@@ -1067,4 +1369,83 @@ model OutboxEvent {
   // "publishedAt" IS NULL, and the claim's own order one on (seq), created in the init migration's hand-kept part: Prisma 5 cannot
   // declare them, so edit their DROP INDEX out of any migration `prisma migrate dev` generates.
   @@map("outbox_events")
+}
+
+// Kafka messages a consumer could not handle (0.2.0 part 4 F8, part 5 N1): parked with what is needed to look at them and
+// replay them, so one bad message never stops its stream. Written by infrastructure/messaging/parked-events.ts, once per
+// offset of a consumer group; read, replayed and dismissed through /<prefix>/failed-events. The row is its own trail.
+enum FailedEventKind {
+  REFUSED // a business refusal (4xx): the same on every try
+  INVALID // not JSON, or a company that is not ours
+  FAILED  // still failing after its tries, or an outage longer than the wait
+}
+
+enum FailedEventStatus {
+  PARKED
+  REPLAYED
+  DISMISSED
+}
+
+model FailedEvent {
+  id         String            @id @db.Uuid
+  groupId    String
+  topic      String
+  partition  Int
+  kafkaOffset String // Kafka's offset, a 64-bit number, as text
+  key        String?
+  headers    Json              @default("{}")
+  payload    String? // The message as it came (not parsed: it may not be JSON)
+  kind       FailedEventKind
+  errorCode  String?
+  error      String
+  attempts   Int               @default(0)
+  status     FailedEventStatus @default(PARKED)
+  parkedAt   DateTime          @default(now()) @db.Timestamptz(3)
+  resolvedAt DateTime?         @db.Timestamptz(3)
+  resolvedBy String? // Who replayed or dismissed it (an actor id: text)
+  note       String? // The dismissal's reason, or a note on the replay
+  updatedAt  DateTime          @default(now()) @db.Timestamptz(3)
+
+  @@unique([groupId, topic, partition, kafkaOffset]) // Parked once, however often the message comes again
+  @@index([status, parkedAt(sort: Desc), id(sort: Desc)]) // The list: one status, newest first, by cursor
+  @@index([groupId, topic, status]) // The "events failing" alert: is anything of this group and topic still parked (piece 11)
+  @@map("failed_events")
+}
+
+// Company settings as last known good (0.2.0 D2-47, common/settings/settings-snapshot.ts): one row per company, the only source
+// a request reads. settings is null until a valid version came; knownVersion is the highest version announced, stored or not
+model SettingsSnapshot {
+  companyId    String    @id
+  settings     Json?
+  version      Int       @default(0)
+  checksum     String?
+  fetchedAt    DateTime? @db.Timestamptz(3)
+  verifiedAt   DateTime? @db.Timestamptz(3)
+  knownVersion Int       @default(0)
+  problem      String?
+  updatedAt    DateTime  @default(now()) @db.Timestamptz(3)
+
+  @@map("settings_snapshot")
+}
+
+// The minute's refresh gate: the copy that inserts the minute's row runs it. Kept a day
+model SettingsRefreshRun {
+  minute     DateTime  @id @db.Timestamptz(3)
+  ranBy      String
+  startedAt  DateTime  @db.Timestamptz(3)
+  finishedAt DateTime? @db.Timestamptz(3)
+  outcome    String?
+
+  @@map("settings_refresh_runs")
+}
+
+// The settings alerts raised and not yet resolved (companyId '' for the check-failing alert)
+model SettingsAlert {
+  alert     String
+  companyId String
+  raisedAt  DateTime @db.Timestamptz(3)
+  detail    String
+
+  @@id([alert, companyId])
+  @@map("settings_alerts")
 }

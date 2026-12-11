@@ -7,6 +7,9 @@ import { dec, formatInr, toNumber, ZERO } from '../../common/utils/money.util';
 import { assertSameBringIn, bringInRefused, broughtInNo, BringInResult, NumberHolder, originColumns, runBringIn, tallyRefs, tallyVoucherText, voucherInstant } from '../../common/utils/tally-bring-in.util';import { BOOK_TX_OPTIONS, OfficeCashBookService } from '../office-cash/office-cash-book.service';
 import { BillAllocationPlan, ReceiptLedgerService } from './receipt-ledger.service';
 import { PaymentComponentDto, TallyReceiptDto } from './dto/receivables.dto';
+import { billText, receiptText } from '../../common/utils/voucher-number.util';
+import { financialYearOf } from '../../common/utils/financial-year.util';
+import { toDbDate } from '../../common/utils/date.util';
 
 /** A value a hair above what is open still counts as what is open, as the demo's 0.004. */
 const EPS = new Prisma.Decimal('0.004');
@@ -14,7 +17,8 @@ const EPS = new Prisma.Decimal('0.004');
 /**
  * Stage 3: a receipt entered only in Tally becomes an ERP collection receipt (tally-bring-in-contract.md; demo tally/bringIn.ts
  * bringInReceipt). Agst Ref only: tally-sync refuses a New Ref before calling, and every bill named must be open for the customer
- * with enough pending. The bills and the outstanding fall, the receipt keeps Tally's number (S1-17, broughtInNo), and the cash Tally put in the office
+ * with enough pending. The bills and the outstanding fall, the receipt keeps Tally's number (S1-17, broughtInNo; none when Tally gave it
+ * none, 0.2.0 step 4-4: never minted), its origin is TALLY (D2-40), and the cash Tally put in the office
  * cash ledger lands in office cash as one FROM_TALLY line ("Receipt from X entered in Tally"): it never passed through a drawer,
  * a driver or a collector, so the receipt's custody is OFFICE and the counter closing never expects it.
  */
@@ -63,9 +67,12 @@ export class TallyReceiptService {
         return this.prisma.$transaction(async (tx) => {
           const allocations: BillAllocationPlan[] = [];
           for (const [ref, amount] of byRef) {
-            // An invoice and an opening bill can share a reference: the open one is taken, the invoice before the opening bill
+            // An invoice and an opening bill can share a reference: the open one is taken, the invoice before the opening bill. 0.2.0
+            // step 5-3b: an invoice number is unique only per financial year (CTL's yearly series restart on 1 April) and Tally's Agst
+            // Ref names no year, so a sale's bill dated after the receipt is never taken (Tally lists only the bills open on the voucher's
+            // date); of those left, the oldest first, as before. An opening bill is one per customer and reference: not bounded
             const bill = await tx.customerBill.findFirst({
-              where: { companyId, customerId: customer.id, ref, pending: { gt: 0 } },
+              where: { companyId, customerId: customer.id, ref, pending: { gt: 0 }, OR: [{ opening: true }, { billDate: { lte: toDbDate(dto.tallyOrigin.voucherDate) } }] },
               orderBy: [{ opening: 'asc' }, { billDate: 'asc' }, { id: 'asc' }],
             });
             if (!bill) throw bringInRefused(ERROR_CODES.BILL_NOT_OPEN, `Bill ${ref} is not open for ${customer.name} in the app.`, { billRef: ref });
@@ -85,8 +92,8 @@ export class TallyReceiptService {
           const taken = allocations.reduce((acc, a) => acc.plus(a.amount), ZERO);
           await tx.customer.update({ where: { id: customer.id }, data: { currentOutstanding: { decrement: taken } } });
 
-          // Tally's number, where minting would take the series' lock: before the book
-          const { no: receiptNo, note } = await broughtInNo(tx, dto, this.doc(companyId), (no) => this.holding(tx, companyId, no), () => this.ledger.nextReceiptNo(tx, companyId));
+          // Tally's number (where it is on the series, under the series' lock: before the book), or none when Tally gave it none
+          const { no: receiptNo, note } = await broughtInNo(tx, dto, this.doc(companyId), (no) => this.holding(tx, companyId, no, financialYearOf(dto.tallyOrigin.voucherDate)));
           const receipt = await this.ledger.mint(tx, {
             receiptNo,
             companyId,
@@ -120,7 +127,7 @@ export class TallyReceiptService {
               companyId,
               action: CUSTOMER_AUDIT_ACTIONS.COLLECTION,
               customerId: customer.id,
-              detail: `${receipt.receiptNo}: ${formatInr(taken)} from ${customer.name} against ${allocations.map((a) => `${a.ref} ${formatInr(a.amount)}`).join(', ')}, brought in from ${tallyVoucherText(dto)} (${note})${cashText}`,
+              detail: `${receiptText(receipt.receiptNo, receipt.origin)}: ${formatInr(taken)} from ${customer.name} against ${allocations.map((a) => `${billText(a.ref)} ${formatInr(a.amount)}`).join(', ')}, brought in from ${tallyVoucherText(dto)} (${note})${cashText}`,
               actorId: user.id,
               actorRole: user.roleCode ?? 'UNKNOWN',
               refs: { receiptId: receipt.id, receiptNo: receipt.receiptNo, receiptContext: receipt.context, amount: toNumber(taken), against: allocations.map((a) => a.ref).join(', '), ...tallyRefs(dto) },
@@ -132,7 +139,7 @@ export class TallyReceiptService {
         }, BOOK_TX_OPTIONS);
       },
       (row) => ({ docId: row.id, docNo: row.receiptNo }),
-      { field: 'receiptNo', series: DOCUMENT_SERIES.RECEIPT, label: this.doc(companyId).label, dto, holder: (no) => this.holding(this.prisma, companyId, no) },
+      { field: 'receiptNo', series: DOCUMENT_SERIES.RECEIPT, label: this.doc(companyId).label, dto, holder: (no) => this.holding(this.prisma, companyId, no, financialYearOf(dto.tallyOrigin.voucherDate)) },
     );
   }
 
@@ -140,10 +147,13 @@ export class TallyReceiptService {
     return { series: DOCUMENT_SERIES.RECEIPT, companyId, label: 'receipt' };
   }
 
-  /** The receipt of this book carrying this number, reversed or not: the unique key (companyId, receiptNo), exact. */
-  private async holding(client: Pick<Prisma.TransactionClient, 'receipt'>, companyId: string, no: string): Promise<NumberHolder> {
-    const row = await client.receipt.findUnique({ where: { companyId_receiptNo: { companyId, receiptNo: no } }, select: { receiptNo: true, tallyMasterId: true } });
-    return row && { no: row.receiptNo, tallyMasterId: row.tallyMasterId };
+  /**
+   * The receipt of this book carrying this number in the financial year `fy` (the brought-in voucher's, from its date), reversed or
+   * not: the unique key (companyId, receiptNo, fy), exact. One gone from Tally has given its number up, and the same number in another year is another receipt (0.2.0 step 5-2).
+   */
+  private async holding(client: Pick<Prisma.TransactionClient, 'receipt'>, companyId: string, no: string, fy: number): Promise<NumberHolder> {
+    const row = await client.receipt.findFirst({ where: { companyId, receiptNo: no, fy, tallyGone: null }, select: { receiptNo: true, tallyMasterId: true } });
+    return row && { no, tallyMasterId: row.tallyMasterId }; // Found by the number, so it is this one
   }
 
   /** Cash is the office cash ledger; a bank tender names a bank on the list and carries the Tally voucher as its reference. */

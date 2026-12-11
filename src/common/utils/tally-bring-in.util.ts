@@ -1,5 +1,5 @@
 import { BadRequestException, ConflictException, HttpException } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { Prisma, RecordOrigin } from '@prisma/client';
 import { ERROR_CODES } from '../constants/business.constants';
 import { RequestUser } from '../decorators/current-user.decorator';
 import { TallyBringInDto } from '../dto/tally-bring-in.dto';
@@ -7,14 +7,16 @@ import { BUSINESS_ZONE, businessDateOf, isRealDate } from './date.util';
 import { heldYearlyNo, keepYearlyNo } from './document-sequence.util';
 
 /** What an applied step answers, and what a dry run answers (tally-bring-in-contract.md, Request Shapes). */
-export type BringInResult = { docId: string; docNo: string } | { ok: true; docId?: string; docNo?: string };
+// docNo is Tally's number, or null when the voucher has none in Tally (0.2.0 step 4-4: kept without one, never minted)
+export type BringInResult = { docId: string; docNo: string | null } | { ok: true; docId?: string; docNo?: string | null };
 
-/** The origin columns every brought-in document stores. */
+/** The origin columns every brought-in document stores: the Tally voucher's id, its text, when and who, and origin TALLY (D2-40). */
 export interface TallyOriginColumns {
   tallyMasterId: number;
   tallyVoucherNo: string | null;
   tallyBroughtInAt: Date;
   tallyBroughtInBy: string;
+  origin: RecordOrigin;
 }
 
 /** Thrown at the end of a dry run's transaction, so every rule ran on the real rows and nothing is kept. */
@@ -68,6 +70,7 @@ export function originColumns(dto: TallyBringInDto, user: RequestUser, now: Date
     tallyVoucherNo: dto.tallyOrigin.voucherNo?.trim() || null,
     tallyBroughtInAt: now,
     tallyBroughtInBy: user.id,
+    origin: RecordOrigin.TALLY, // D2-40: typed in Tally and brought in
   };
 }
 
@@ -88,6 +91,9 @@ const isUniqueOn = (err: unknown, field: string) =>
 /** details.reason when Tally's number is already on a document of this book (the code order-sales and procurement use). */
 export const NUMBER_USED = 'NUMBER_USED';
 
+/** The audit line's note for a voucher Tally gave no number (0.2.0 step 4-4), as procurement's and inventory's bring-in say it. */
+export const NO_NUMBER_NOTE = 'Tally gave it no number: kept without one';
+
 /** Tally's number for the voucher, trimmed; null when it has none. */
 export const tallyNumberOf = (dto: TallyBringInDto): string | null => dto.tallyOrigin.voucherNo?.trim() || null;
 
@@ -107,17 +113,18 @@ export function tallyNumberUsed(label: string, no: string, holder: NumberHolder,
  * book's series (RCT, CMD, CTR, PCV) the series moves past it first (keepYearlyNo, under the series row's lock, where minting
  * takes it), then the book is read (`holder`, cancelled and reversed documents too): a number already there is refused
  * (NUMBER_USED), never renumbered. Another format is kept as issued and leaves the series alone. A voucher with no number in
- * Tally takes the book's next number (`mint`), as an app document. `note` says which, for the audit line.
+ * Tally is kept without one (0.2.0 step 4-4): the number column stays null as Tally holds it, and the series is not touched. A
+ * brought-in document is never sent back to Tally, so a number the book minted would only disagree with Tally (a null never
+ * clashes on the unique key). `note` says which, for the audit line.
  */
 export async function broughtInNo(
   tx: Prisma.TransactionClient,
   dto: TallyBringInDto,
   doc: { series: string; companyId: string; label: string },
   holder: (no: string) => Promise<NumberHolder>,
-  mint: () => Promise<string>,
-): Promise<{ no: string; note: string }> {
+): Promise<{ no: string | null; note: string }> {
   const no = tallyNumberOf(dto);
-  if (!no) return { no: await mint(), note: `Tally gave it no number: the book's next ${doc.series} number` };
+  if (!no) return { no: null, note: NO_NUMBER_NOTE };
   // On the series the document holds the series' own spelling, so this one exact look-up finds the number however Tally spelt it
   const kept = await keepYearlyNo(tx, doc.series, doc.companyId, no);
   const held = await holder(kept.no);
@@ -135,7 +142,7 @@ export async function runBringIn<T>(
   dryRun: boolean,
   find: () => Promise<T | null>,
   apply: (endIfDry: () => void) => Promise<T>,
-  doc: (row: T) => { docId: string; docNo: string },
+  doc: (row: T) => { docId: string; docNo: string | null },
   clash?: { field: string; series: string; label: string; dto: TallyBringInDto; holder: (no: string) => Promise<NumberHolder> },
 ): Promise<BringInResult> {
   const answer = (row: T): BringInResult => (dryRun ? { ok: true, ...doc(row) } : doc(row));

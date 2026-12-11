@@ -4,6 +4,8 @@ import { ConfigService } from '@nestjs/config';
 import './pg-types';
 import { Pool } from 'pg';
 import { ERROR_CODES } from '../../common/constants/business.constants';
+import { COUNT_CAP } from '../../common/dto/bounded-list';
+import { noRowForNonUuid } from '../../common/utils/uuidv7.util';
 
 export interface CrewTrip {
   id: string;
@@ -38,6 +40,7 @@ export class LogisticsReaderService implements OnModuleDestroy {
       query_timeout: 3_000,
       application_name: 'customer-receivables-service',
     });
+    noRowForNonUuid(this.pool, this.logger);
     this.pool.on('error', (err) => this.logger.error(`Logistics read pool error: ${err.message}`));
   }
 
@@ -49,16 +52,24 @@ export class LogisticsReaderService implements OnModuleDestroy {
     if (tripIds.length === 0) return new Map();
     const rows = await this.query(
       `SELECT trip_id, company_id, trip_number, status, route_name, vehicle_reg, driver_id, collector_id, closed_at
-         FROM v_crew_trips WHERE company_id = $1 AND trip_id = ANY($2::text[])`,
+         FROM v_crew_trips WHERE company_id = $1 AND trip_id = ANY($2::uuid[])`,
       [companyId, tripIds],
     );
     return new Map(rows.map((r) => [r.trip_id, this.toTrip(r)]));
   }
 
-  /** How many trips name this person as their collector. */
-  async countCollectorTrips(companyId: string, userId: string): Promise<number> {
-    const rows = await this.query(`SELECT COUNT(*) AS n FROM v_crew_trips WHERE company_id = $1 AND collector_id = $2`, [companyId, userId]);
-    return Number(rows[0]?.n ?? 0);
+  /**
+   * How many trips name this person as their collector, counted to COUNT_CAP at most (0.2.0 Q10): `count` stops at 1,000 and `capped`
+   * says there are more. LIMIT 1001 in the subquery, so no more than that many index entries are read, on logistics' index
+   * delivery_trips (companyId, collectorId).
+   */
+  async countCollectorTrips(companyId: string, userId: string): Promise<{ count: number; capped: boolean }> {
+    const rows = await this.query(
+      `SELECT COUNT(*)::int AS n FROM (SELECT 1 FROM v_crew_trips WHERE company_id = $1 AND collector_id = $2 LIMIT ${COUNT_CAP + 1}) t`,
+      [companyId, userId],
+    );
+    const n = Number(rows[0]?.n ?? 0);
+    return { count: Math.min(n, COUNT_CAP), capped: n > COUNT_CAP };
   }
 
   private toTrip(r: any): CrewTrip {

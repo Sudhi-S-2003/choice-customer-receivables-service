@@ -27,12 +27,12 @@ export async function requestPrices(tx: Raw, kind: PriceRefreshKind, companyId: 
   await tx.$executeRaw`
     INSERT INTO price_refreshes (id, kind, "companyId", key, cause, why, wider, "levelCodes", "requestedBy")
     SELECT k.id, ${kind}::"PriceRefreshKind", ${companyId}, k.key, ${cause}::"PriceRefreshCause", ${why}, ${wider !== false}, ${levels}::text[], ${by}
-      FROM unnest(${unique.map(() => uuidv7())}::text[], ${unique}::text[]) AS k(id, key) ORDER BY k.key
+      FROM unnest(${unique.map(() => uuidv7())}::uuid[], ${unique}::text[]) AS k(id, key) ORDER BY k.key
     ON CONFLICT (kind, "companyId", key) WHERE state <> 'DONE' DO UPDATE
       SET wider = price_refreshes.wider OR EXCLUDED.wider,
           "levelCodes" = CASE WHEN (price_refreshes.wider AND price_refreshes."levelCodes" = '{}') OR (EXCLUDED.wider AND EXCLUDED."levelCodes" = '{}') THEN '{}'
                               ELSE ARRAY(SELECT DISTINCT unnest(price_refreshes."levelCodes" || EXCLUDED."levelCodes") ORDER BY 1) END,
-          phase = 0, "afterKey" = '', done = 0, total = NULL, checks = 0, cause = EXCLUDED.cause, why = EXCLUDED.why, "requestedBy" = EXCLUDED."requestedBy"`;
+          phase = 0, "afterKey" = '00000000-0000-0000-0000-000000000000', done = 0, total = NULL, checks = 0, cause = EXCLUDED.cause, why = EXCLUDED.why, "requestedBy" = EXCLUDED."requestedBy"`;
 }
 
 /** What a set of items stands on, in one company: read before a transaction, or by a job's step. */
@@ -75,9 +75,13 @@ export function toPriceRow(p: CustomerPrice): CustomerPriceRow {
   return p.kind === 'RULE' ? { ...dates, ...on, kind: 'RULE', ruleId: p.ruleId } : { ...dates, ...on, kind: 'PERCENT' };
 }
 
-/** A customer's active rules, whatever their dates. */
-export function activeRules(db: Pick<Prisma.TransactionClient, 'customerPriceRule'>, companyId: string, customerId: string): Promise<RuleRow[]> {
-  return db.customerPriceRule.findMany({ where: { companyId, customerId, active: true }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: MAX_ACTIVE_RULES });
+/** A customer's active rules, whatever their dates; `except` leaves one out (the rule being changed), in the query. */
+export function activeRules(db: Pick<Prisma.TransactionClient, 'customerPriceRule'>, companyId: string, customerId: string, except?: string): Promise<RuleRow[]> {
+  return db.customerPriceRule.findMany({
+    where: { companyId, customerId, active: true, ...(except ? { id: { not: except } } : {}) },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    take: MAX_ACTIVE_RULES,
+  });
 }
 
 export interface Pair {
@@ -229,13 +233,13 @@ export async function reconcile(tx: Prisma.TransactionClient, companyId: string,
   if (updates.length) {
     const written = await tx.$queryRaw<{ id: string }[]>`
       UPDATE customer_prices c SET "unitPrice" = v.price, "basePrice" = v.base, "calculatedAt" = now()
-        FROM jsonb_to_recordset(${JSON.stringify(updates)}::jsonb) AS v(id text, version int, price numeric, base numeric)
+        FROM jsonb_to_recordset(${JSON.stringify(updates)}::jsonb) AS v(id uuid, version int, price numeric, base numeric)
        WHERE c.id = v.id AND c.kind = 'PERCENT' AND c.version = v.version
       RETURNING c.id`;
     const data = written.flatMap((w) => lines.get(w.id) ?? []);
     if (data.length) await tx.customerPriceChange.createMany({ data });
   }
-  if (removals.length) await tx.$executeRaw`DELETE FROM customer_prices WHERE id = ANY(${removals}::text[]) AND kind = 'RULE'`;
+  if (removals.length) await tx.$executeRaw`DELETE FROM customer_prices WHERE id = ANY(${removals}::uuid[]) AND kind = 'RULE'`;
   if (upserts.length) {
     await tx.$executeRaw`
       INSERT INTO customer_prices (id, "companyId", "customerId", "itemId", kind, "unitPrice", "basePrice", "baseLevelCode", percent, "ruleId",
@@ -243,7 +247,7 @@ export async function reconcile(tx: Prisma.TransactionClient, companyId: string,
       SELECT v.id, ${companyId}, v."customerId", v."itemId", 'RULE'::"CustomerPriceKind", v."unitPrice", v."basePrice", v."baseLevelCode", v.percent, v."ruleId",
              v."effectiveFrom", v."effectiveTo", 'RULE'::"CustomerPriceSource", now(), now()
         FROM jsonb_to_recordset(${JSON.stringify(upserts)}::jsonb)
-          AS v(id text, "customerId" text, "itemId" text, "unitPrice" numeric, "basePrice" numeric, "baseLevelCode" text, percent numeric, "ruleId" text, "effectiveFrom" date, "effectiveTo" date)
+          AS v(id uuid, "customerId" uuid, "itemId" uuid, "unitPrice" numeric, "basePrice" numeric, "baseLevelCode" text, percent numeric, "ruleId" uuid, "effectiveFrom" date, "effectiveTo" date)
        ORDER BY v."customerId", v."itemId"
       ON CONFLICT ("companyId", "customerId", "itemId") DO UPDATE
         SET "unitPrice" = EXCLUDED."unitPrice", "basePrice" = EXCLUDED."basePrice", "baseLevelCode" = EXCLUDED."baseLevelCode", percent = EXCLUDED.percent,

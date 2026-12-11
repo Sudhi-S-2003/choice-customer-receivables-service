@@ -2,7 +2,6 @@ import { applyDecorators } from '@nestjs/common';
 import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
-  ArrayMinSize,
   ArrayUnique,
   IsArray,
   IsBoolean,
@@ -35,23 +34,20 @@ const Quantity = () => applyDecorators(IsOptional(), Type(() => Number), IsNumbe
 
 export const MAX_CREDIT_NOTE_LINES = 200;
 
+/**
+ * A line of a note WITH reference: always an invoice line (0.2.0 D2-52). A note without reference has no lines: an item, a
+ * quantity or a rate typed with no invoice is gone, because goods and GST must name their invoice.
+ */
 export class CreditNoteLineDto {
-  // Against an invoice: the invoice line
+  // The invoice line
   @FilterId()
   orderItemId?: string;
 
-  // On account: the item, because Tally lists one even on a value-only line
-  @FilterId()
-  itemId?: string;
-
-  // Goods returned. Rate comes from the invoice; on account it is typed
+  // Goods returned; the rate is the invoice's
   @Quantity()
   qty?: number;
 
-  @Rate()
-  rate?: number;
-
-  // A value-only line: the taxable value, before GST
+  // A value-only line (price correction): the taxable value, before GST
   @Money()
   value?: number;
 }
@@ -72,21 +68,25 @@ export class CreditNotePreviewDto {
   @FilterId()
   orderId?: string;
 
-  // ON_ACCOUNT
+  // ON_ACCOUNT (without reference)
   @FilterId()
   customerId?: string;
+
+  // ON_ACCOUNT (without reference): the amount taken off the customer's balance. No GST is added to it
+  @Money()
+  amount?: number;
 
   @IsOptional()
   @IsBoolean()
   refundCash?: boolean;
 
-  @IsDefined()
+  // GOODS_RETURN, PRICE_CORRECTION: at least one invoice line (buildNote, 400 LINE_REQUIRED). ON_ACCOUNT: none (409 GOODS_NEED_INVOICE)
+  @IsOptional()
   @IsArray()
-  @ArrayMinSize(1)
   @ArrayMaxSize(MAX_CREDIT_NOTE_LINES)
   @ValidateNested({ each: true })
   @Type(() => CreditNoteLineDto)
-  lines: CreditNoteLineDto[];
+  lines?: CreditNoteLineDto[];
 }
 
 export class RaiseCreditNoteDto extends CreditNotePreviewDto {
@@ -172,6 +172,11 @@ export class ListCreditNotesQueryDto extends PaginationQueryDto {
 
   @FilterId()
   orderId?: string;
+
+  // Where Tally has it: there with its number, cancelled there, or deleted there (REMOVED)
+  @IsOptional()
+  @IsIn(['IN_TALLY', 'CANCELLED', 'REMOVED'])
+  tally?: 'IN_TALLY' | 'CANCELLED' | 'REMOVED';
 
   // The supervisor's queue: flag=OPEN lists goods credited but neither received nor acknowledged (CREDIT_NOTE_FLAGS)
   @IsOptional()
@@ -260,9 +265,10 @@ export class TallyCreditNoteDto extends TallyBringInDto {
   @MaxLength(100)
   invoiceNo: string | null;
 
+  // Item lines. None at all: a financial note in Tally (party against a ledger), brought in as a note without reference when
+  // it names no invoice (0.2.0 D2-52); item lines with no invoice are refused, as goods and GST must name their invoice
   @IsDefined()
   @IsArray()
-  @ArrayMinSize(1)
   @ArrayMaxSize(MAX_CREDIT_NOTE_LINES)
   @ValidateNested({ each: true })
   @Type(() => TallyCreditNoteLineDto)

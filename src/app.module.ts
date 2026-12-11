@@ -1,3 +1,4 @@
+import { DocumentsModule } from './modules/documents/documents.module';
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { LoggerModule } from 'nestjs-pino';
@@ -12,7 +13,9 @@ import { ReceivablesModule } from './modules/receivables/receivables.module';
 import { OpeningModule } from './modules/opening/opening.module';
 import { OfficeCashModule } from './modules/office-cash/office-cash.module';
 import { CreditNotesModule } from './modules/credit-notes/credit-notes.module';
+import { TallyOutcomesModule } from './modules/tally-outcomes/tally-outcomes.module';
 import { HealthModule } from './modules/health/health.module';
+import { ExitAfterShutdown } from './infrastructure/shutdown/exit-after-shutdown.service';
 
 @Module({
   imports: [
@@ -29,7 +32,11 @@ import { HealthModule } from './modules/health/health.module';
     OpeningModule,
     OfficeCashModule,
     CreditNotesModule,
+    TallyOutcomesModule,
+    DocumentsModule,
     HealthModule,
   ],
+  // Ends the process once shutdown has run, if a library still holds it open (0.2.0 piece 11a)
+  providers: [ExitAfterShutdown],
 })
 export class AppModule {}

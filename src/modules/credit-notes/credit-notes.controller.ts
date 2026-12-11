@@ -9,6 +9,7 @@ import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../../common/guards/permissions.guard';
 import { SafeIdPipe } from '../../common/pipes/safe-id.pipe';
 import { CreditNotesService } from './credit-notes.service';
+import { WithdrawTallyRequestDto } from '../../common/dto/tally-request.dto';
 import {
   ApproveCreditNoteDto,
   CreditableInvoicesQueryDto,
@@ -64,6 +65,13 @@ export class CreditNotesController {
     return this.creditNotes.invoices(companyId, query);
   }
 
+  // One invoice that can take a note, with what is left on each line (0.2.0 A8): the lines a picker reads on demand
+  @Get('invoices/:orderId')
+  @RequirePermissions(PERMISSIONS.CREDIT_NOTE_VIEW)
+  invoice(@CompanyId() companyId: string, @Param('orderId', SafeIdPipe) orderId: string) {
+    return this.creditNotes.invoice(companyId, orderId);
+  }
+
   @Get(':id')
   @RequirePermissions(PERMISSIONS.CREDIT_NOTE_VIEW)
   get(@CompanyId() companyId: string, @Param('id', SafeIdPipe) id: string) {
@@ -96,5 +104,14 @@ export class CreditNotesController {
   @RequirePermissions(PERMISSIONS.CREDIT_NOTE_REVERSE)
   reverse(@CurrentUser() user: RequestUser, @AccessToken() token: string, @CompanyId() companyId: string, @Param('id', SafeIdPipe) id: string, @Body() dto: ReverseCreditNoteDto) {
     return this.creditNotes.reverse(user, token, companyId, id, dto);
+  }
+
+  // 0.2.0 piece 13a: takes back a reversal or set-off that waits for Tally and was not sent. The permission of the request itself:
+  // customer:credit_note_reverse for a reversal, customer:credit_note_set_off for a set-off (checked against the open request)
+  @Post(':id/tally-request/withdraw')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(PERMISSIONS.CREDIT_NOTE_REVERSE, PERMISSIONS.CREDIT_NOTE_SET_OFF)
+  withdrawTallyRequest(@CurrentUser() user: RequestUser, @CompanyId() companyId: string, @Param('id', SafeIdPipe) id: string, @Body() dto: WithdrawTallyRequestDto) {
+    return this.creditNotes.withdrawRequest(user, companyId, id, dto);
   }
 }

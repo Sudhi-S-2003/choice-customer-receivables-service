@@ -120,15 +120,6 @@ export class PriceDto {
   version?: number | null;
 }
 
-/** PUT /customers/:id/prices/:itemId */
-export class SetCustomerPriceDto extends PriceDto {
-  @Transform(trimmed)
-  @IsString()
-  @MinLength(3, { message: 'reason must be at least 3 characters' })
-  @MaxLength(500)
-  reason: string;
-}
-
 export class SavePriceRowDto extends PriceDto {
   @IsString()
   @MaxLength(64)

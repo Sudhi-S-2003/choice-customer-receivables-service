@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
   UnprocessableEntityException,
@@ -9,7 +10,8 @@ import { Prisma, TenderMode } from '@prisma/client';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { OrderReaderService } from '../../infrastructure/readers/order-reader.service';
 import { StaffReaderService } from '../../infrastructure/readers/staff-reader.service';
-import { agedOpen, assessCredit, CreditStandingService, standingOf } from '../customers/credit-standing.service';
+import { TallyNumberReaderService } from '../../infrastructure/readers/tally-number-reader.service';
+import { agedOpen, assessCredit, CreditStandingService, MOST_OVERDUE_SHOWN, standingOf } from '../customers/credit-standing.service';
 import { CustomersService } from '../customers/customers.service';
 import { AGE_BUCKETS, AgeBucket } from '../customers/ageing.util';
 import { ReceiptLedgerService, MintedReceipt } from './receipt-ledger.service';
@@ -20,7 +22,7 @@ import {
   ReceivablesOverviewQueryDto,
   PaymentComponentDto,
 } from './dto/receivables.dto';
-import { assertShallow, boundedList, boundedMeta } from '../../common/dto/bounded-list';
+import { assertShallow, boundedList, boundedMeta, COUNT_CAP } from '../../common/dto/bounded-list';
 import { cursorPage, decodeCursor } from '../../common/dto/cursor';
 import { assertCursorValue, assertSortServed } from '../../common/dto/list-plan';
 import { dateRange, escapeLike, searchAcross } from '../../common/dto/list-query';
@@ -29,19 +31,26 @@ import { PERMISSIONS } from '../../common/constants/permissions.constant';
 import {
   CASH_CUSTODY,
   CUSTOMER_AUDIT_ACTIONS,
+  DOCUMENT_SERIES,
   ERROR_CODES,
   RECEIPT_CONTEXT,
+  TALLY_SALES_KIND,
   UNASSIGNED_OWNER,
 } from '../../common/constants/business.constants';
+import { frozenCustomer } from '../../common/utils/customer-snapshot';
 import { dec, formatInr, toNumber, ZERO } from '../../common/utils/money.util';
 import { addDays, businessDateOf, businessToday, parseBusinessDate, parseInstant, toDbDate } from '../../common/utils/date.util';
+import { holdOpenCounterDay } from '../counter/counter-day';
+import { billText, receiptText, seriesNumberedBy } from '../../common/utils/voucher-number.util';
+import { TallyNumberingReaderService } from '../../infrastructure/readers/tally-numbering-reader.service';
 
 export interface ChargedToAccountEvent {
   orderId: string;
   orderNo?: string;
   companyId: string;
   customerId: string;
-  invoiceNo: string;
+  // Null while the sale waits for its number from Tally (0.2.0 step 4-1/4-2): the bill takes it later (TallyNumbersService.fillSaleCopies)
+  invoiceNo: string | null;
   amount: number;
   // When the invoice was raised, RFC 3339 in UTC
   billedAt: string;
@@ -98,7 +107,18 @@ export class ReceivablesService {
     private readonly customers: CustomersService,
     private readonly orders: OrderReaderService,
     private readonly staff: StaffReaderService,
+    // Who numbers the RCT series (0.2.0 step 4-3, tally-sync's v_tally_numbering), read once before each transaction that mints. A test
+    // that builds the service by hand may leave it out: the series is then UNKNOWN and receipts are saved unnumbered (the safe side)
+    private readonly numbering?: TallyNumberingReaderService,
+    // Tally's number of a sale whose bill is charged after its voucher.numbered went by and before order-sales stored it (0.2.0 step
+    // 5-3, tally-sync's v_tally_document_states). A test that builds the service by hand may leave it out
+    private readonly tallyNumbers?: TallyNumberReaderService,
   ) {}
+
+  /** Who numbers this book's receipts now: read before the transaction (another database). Only 'ERP' mints. */
+  private receiptNumbering(companyId: string) {
+    return seriesNumberedBy(this.numbering, companyId, DOCUMENT_SERIES.RECEIPT);
+  }
 
   /**
    * The book's open bills by age, in the demo's buckets (not due, 0-7, 8-15, 16-30, over 30 days overdue), as one statement.
@@ -138,7 +158,7 @@ export class ReceivablesService {
     if (query.customerType) parts.push(Prisma.sql`c."customerType" = ${query.customerType}::"CustomerType"`);
     if (query.channel) parts.push(Prisma.sql`c.channel = ${query.channel}::"CustomerChannel"`);
     if (query.ownerId === UNASSIGNED_OWNER) parts.push(Prisma.sql`c."ownerId" IS NULL AND c."sisterCompany" IS NULL`);
-    else if (query.ownerId) parts.push(Prisma.sql`c."ownerId" = ${query.ownerId}`);
+    else if (query.ownerId) parts.push(Prisma.sql`c."ownerId" = ${query.ownerId}::uuid`);
     if (query.search) {
       const pattern = `%${escapeLike(query.search)}%`;
       parts.push(Prisma.sql`(c.name ILIKE ${pattern} OR c.code ILIKE ${pattern})`);
@@ -229,10 +249,12 @@ export class ReceivablesService {
 
   /**
    * Every customer with what it owes, aged by the demo's buckets, largest outstanding first. Filters (search, type, channel,
-   * owner, age bucket, overdue) run in the database, and the page is ordered and cut there, by cursor or a shallow page number. A
-   * numbered page carries summary, the whole book's figures, and filtered, the same for the customers the filters select, so its
-   * customers count is the page's exact total: they read every customer the filters select and every open bill of the book, on each
-   * such page. The cursor path reads its own rows only: summary and filtered are null, and there is no total.
+   * owner, age bucket, overdue) run in the database, and the page is ordered and cut there, by cursor or a shallow page number.
+   * Page 1 (no cursor, page 1) carries summary, the whole book's figures, and filtered, the same for the customers the filters select,
+   * whose customers count gives the page's total, capped at COUNT_CAP (totalCapped): they read every customer the filters select and
+   * every open bill of the book. Any later page, by cursor or (since step 2a-2, 0.2.0 Q3) by number, reads its own rows only: summary and
+   * filtered are null and it counts no total (the web keeps page 1's). A row's figures are PostgreSQL's sums over the customer's open
+   * bills (loadOpenBills): no bill is read for a row, and its customer's standing carries none (A1).
    */
   async getOverview(companyId: string, query: ReceivablesOverviewQueryDto) {
     const today = businessToday();
@@ -253,19 +275,21 @@ export class ReceivablesService {
       assertCursorValue(query, sortBy, sortOrder, byName ? 'text' : 'number');
       const position = decodeCursor(query.cursor!, sortBy, sortOrder);
       const value = byName ? Prisma.sql`${String(position.value)}` : Prisma.sql`${String(position.value)}::numeric`;
-      after = Prisma.sql`AND (${sortColumn}, c.id) ${sortOrder === 'asc' ? Prisma.sql`>` : Prisma.sql`<`} (${value}, ${position.id})`;
+      after = Prisma.sql`AND (${sortColumn}, c.id) ${sortOrder === 'asc' ? Prisma.sql`>` : Prisma.sql`<`} (${value}, ${position.id}::uuid)`;
     } else {
       assertShallow(query);
     }
 
+    // The summaries and the total on page 1 only: a later page, by cursor or by number, reads its own rows (Q3, step 2a-2)
+    const firstPage = !byCursor && query.page <= 1;
     const [keys, filtered, summary] = await Promise.all([
       this.prisma.$queryRaw<{ id: string; value: string | Prisma.Decimal }[]>`
         SELECT c.id, ${sortColumn} AS value FROM customers c
          WHERE ${filter} ${after}
          ORDER BY ${sortColumn} ${direction}, c.id ${direction}
          LIMIT ${query.limit + 1} OFFSET ${byCursor ? 0 : query.skip}`,
-      byCursor ? null : this.filteredSummary(companyId, filter, today),
-      byCursor ? null : this.bookSummary(companyId, today),
+      firstPage ? this.filteredSummary(companyId, filter, today) : null,
+      firstPage ? this.bookSummary(companyId, today) : null,
     ]);
     const page = cursorPage(keys, query.limit, sortBy, sortOrder, (r) => String(r.value));
     const ids = page.items.map((r) => r.id);
@@ -274,15 +298,16 @@ export class ReceivablesService {
 
     const [bills, rules, lastReceipts, credits] = await Promise.all([
       this.creditStanding.loadOpenBills(ids),
-      this.creditStanding.rules(companyId),
-      // One index entry a customer
+      this.creditStanding.displayRules(companyId),
+      // One index entry a customer (a reversed receipt, 0.2.0 piece 13a, was no payment: the newest that stands, the status a filter on
+      // the few entries read)
       this.prisma.$queryRaw<{ customerId: string; at: Date }[]>`
-        SELECT c.id AS "customerId", r."createdAt" AS at FROM unnest(${ids}::text[]) AS c(id)
-         CROSS JOIN LATERAL (SELECT "createdAt" FROM receipts WHERE "companyId" = ${companyId} AND "customerId" = c.id ORDER BY "createdAt" DESC, id DESC LIMIT 1) r`,
+        SELECT c.id AS "customerId", r."createdAt" AS at FROM unnest(${ids}::uuid[]) AS c(id)
+         CROSS JOIN LATERAL (SELECT "createdAt" FROM receipts WHERE "companyId" = ${companyId} AND "customerId" = c.id AND status <> 'REVERSED' ORDER BY "createdAt" DESC, id DESC LIMIT 1) r`,
       // The partial index of the notes with credit on account (its condition written out)
       this.prisma.$queryRaw<{ customerId: string; amount: Prisma.Decimal }[]>`
         SELECT "customerId", SUM("onAccount") AS amount FROM credit_notes
-         WHERE "companyId" = ${companyId} AND "customerId" = ANY(${ids}::text[]) AND status = 'ISSUED' AND "onAccount" > 0
+         WHERE "companyId" = ${companyId} AND "customerId" = ANY(${ids}::uuid[]) AND status = 'ISSUED' AND "onAccount" > 0
          GROUP BY "customerId"`,
     ]);
     const onAccount = new Map(credits.map((c) => [c.customerId, c.amount]));
@@ -293,7 +318,7 @@ export class ReceivablesService {
       const standing = standingOf(c, open, rules);
       const { totals } = agedOpen(open);
       return {
-        customer: this.customers.toCustomerView(c, bills, rules),
+        customer: this.customers.toCustomerView(c, bills, rules, true),
         customerId: c.id,
         code: c.code,
         name: c.name,
@@ -320,7 +345,13 @@ export class ReceivablesService {
       summary,
       filtered,
       items,
-      pagination: filtered ? boundedMeta(query, { total: filtered.customers, capped: false }) : page.pagination,
+      // The total capped as every list's (0.2.0 Q3): COUNT_CAP and totalCapped
+      // A later numbered page counts nothing it has not read: the rows seen so far, and one more ("at least") while more follow
+      pagination: filtered
+        ? boundedMeta(query, { total: Math.min(filtered.customers, COUNT_CAP), capped: filtered.customers > COUNT_CAP })
+        : byCursor
+          ? page.pagination
+          : boundedMeta(query, { total: query.skip + Math.min(keys.length, query.limit + 1), capped: keys.length > query.limit }),
       nextCursor: page.nextCursor,
     };
   }
@@ -348,10 +379,66 @@ export class ReceivablesService {
     const cashCustody = cash.gt(0) && !isDesk ? CASH_CUSTODY.HELD : CASH_CUSTODY.DESK;
 
     // Reads before the transaction: they reach another database
-    const rules = await this.creditStanding.rules(companyId);
-    const before = standingOf(customer, (await this.creditStanding.loadOpenBills([customer.id])).get(customer.id) ?? [], rules).stage;
+    const rules = await this.creditStanding.displayRules(companyId);
+    // The answer shows the most overdue bills (0.2.0 A4); the stage before needs the figures only
+    const standingNow = async (shown = MOST_OVERDUE_SHOWN) => standingOf(customer, (await this.creditStanding.loadOpenBills([customer.id], this.prisma, shown)).get(customer.id) ?? [], rules);
+    const before = (await standingNow(0)).stage;
 
-    const { receipt, standing } = await this.prisma.$transaction(async (tx) => {
+    // The form's id for this payment (0.2.0 F7): a repeat after a lost reply answers the receipt already made, even once the
+    // counter has closed since; the same id on another payment is a client fault
+    const key = dto.sourceRequestId ? `desk:${dto.sourceRequestId}` : null;
+    const repeatOf = async () => {
+      if (!key) return null;
+      const made = await this.prisma.receipt.findUnique({ where: { companyId_sourceRequestId: { companyId, sourceRequestId: key } }, include: { components: true, allocations: true } });
+      if (!made) return null;
+      if (made.customerId !== customer.id || made.context !== RECEIPT_CONTEXT.COLLECTION || !dec(made.total).equals(total)) {
+        throw new ConflictException({ error: ERROR_CODES.REQUEST_KEY_REUSED, message: 'This sourceRequestId was already used for a different payment', details: { receiptNo: made.receiptNo } });
+      }
+      return { receipt: this.ledger.toReceiptView(made), standing: await standingNow(), change: toNumber(made.change) };
+    };
+    const repeat = await repeatOf();
+    if (repeat) return repeat;
+
+    // Who numbers the receipt (0.2.0 step 4-3): read once, before the transaction, as the rules above
+    const numberedBy = await this.receiptNumbering(companyId);
+    let made: { receipt: MintedReceipt; standing: ReturnType<typeof standingOf> };
+    try {
+      made = await this.collectionTransaction(user, companyId, dto, { customer, components, total, cash, change, cashCustody, rules, before, key, numberedBy });
+    } catch (err) {
+      // Two at once with one id: the first made it, and the second answers it, whether it lost on the id or on a bill the first
+      // had already settled
+      if (key) {
+        const winner = await repeatOf();
+        if (winner) return winner;
+      }
+      throw err;
+    }
+    return { receipt: this.ledger.toReceiptView(made.receipt), standing: made.standing, change: toNumber(change) };
+  }
+
+  private async collectionTransaction(
+    user: RequestUser,
+    companyId: string,
+    dto: RecordCollectionDto,
+    c: {
+      customer: { id: string; name: string };
+      components: PaymentComponentDto[];
+      total: Prisma.Decimal;
+      cash: Prisma.Decimal;
+      change: Prisma.Decimal;
+      cashCustody: string;
+      rules: Awaited<ReturnType<CreditStandingService['rules']>>;
+      before: string;
+      key: string | null;
+      numberedBy: Awaited<ReturnType<ReceivablesService['receiptNumbering']>>;
+    },
+  ) {
+    const { customer, components, total, cash, change, cashCustody, rules, before } = c;
+    return this.prisma.$transaction(async (tx) => {
+      // Cash into the drawer only while today's counter is open, never across its close (0.2.0 F11)
+      if (cash.gt(0) && cashCustody === CASH_CUSTODY.DESK) {
+        await holdOpenCounterDay(tx, companyId, "Today's counter is already closed; take this payment by UPI, card or cheque, or the cash tomorrow at the counter.");
+      }
       const allocations = await this.ledger.allocate(tx, {
         customerId: customer.id,
         amount: total,
@@ -368,15 +455,17 @@ export class ReceivablesService {
         createdBy: user.id,
         components,
         allocations,
+        sourceRequestId: c.key ?? undefined,
+        numberedBy: c.numberedBy,
       });
       const after = await tx.customer.findUniqueOrThrow({ where: { id: customer.id } });
-      const standingNow = standingOf(after, (await this.creditStanding.loadOpenBills([customer.id], tx)).get(customer.id) ?? [], rules);
+      const standingNow = standingOf(after, (await this.creditStanding.loadOpenBills([customer.id], tx, MOST_OVERDUE_SHOWN)).get(customer.id) ?? [], rules);
       await tx.customerAuditLog.create({
         data: {
           companyId,
           action: CUSTOMER_AUDIT_ACTIONS.COLLECTION,
           customerId: customer.id,
-          detail: `${minted.receiptNo}: ${formatInr(total)} from ${customer.name} against ${allocations.map((a) => `${a.ref} ${formatInr(a.amount)}`).join(', ')}${
+          detail: `${receiptText(minted.receiptNo)}: ${formatInr(total)} from ${customer.name} against ${allocations.map((a) => `${billText(a.ref)} ${formatInr(a.amount)}`).join(', ')}${
             before !== standingNow.stage ? `; credit standing ${before} → ${standingNow.stage}` : ''
           }`,
           actorId: user.id,
@@ -387,8 +476,6 @@ export class ReceivablesService {
       await this.ledger.publishMinted(tx, minted);
       return { receipt: minted, standing: standingNow };
     });
-
-    return { receipt: this.ledger.toReceiptView(receipt), standing, change: toNumber(change) };
   }
 
   /**
@@ -437,9 +524,16 @@ export class ReceivablesService {
       });
     }
 
+    // Who numbers the receipt (0.2.0 step 4-3), read before the transaction. Unnumbered, the answer carries receiptNo null: order-sales
+    // takes it so and stores Tally's number from voucher.numbered RECEIPT on its own
+    const numberedBy = await this.receiptNumbering(companyId);
     let receipt: MintedReceipt;
     try {
       receipt = await this.prisma.$transaction(async (tx) => {
+        // The cash kept goes into the drawer: only while today's counter is open, never across its close (0.2.0 F11)
+        if (cash.minus(change).gt(0)) {
+          await holdOpenCounterDay(tx, companyId, "Today's counter is already closed; take this sale's payment by UPI, card or cheque.");
+        }
         const created = await this.ledger.mint(tx, {
           companyId,
           customerId: dto.customerId,
@@ -451,6 +545,7 @@ export class ReceivablesService {
           createdBy: user.id,
           components: this.withoutChange(components, change),
           allocations: [],
+          numberedBy,
         });
         await this.ledger.publishMinted(tx, created);
         return created;
@@ -495,10 +590,12 @@ export class ReceivablesService {
     assertSortServed(sortBy, {
       customerId: { ...created, set: !!query.customerId },
       context: { ...created, set: contexts.length > 0 },
+      tally: { ...created, set: !!query.tally },
       'from and to': { ...created, set: !!createdAt },
       search: { ...created, set: !!query.search },
     });
-    if (sortBy === 'receiptNo') assertCursorValue(query, sortBy, sortOrder, 'text');
+    // A cursor in the unnumbered block (value null, 0.2.0 step 4-3) continues there; any other value must be a text
+    if (sortBy === 'receiptNo' && !(query.cursor !== undefined && decodeCursor(query.cursor, sortBy, sortOrder).value === null)) assertCursorValue(query, sortBy, sortOrder, 'text');
     const search = await this.receiptSearch(companyId, query);
     // Several contexts are read one at a time, each on its own index range, of a customer too; an order's or a trip's receipts are few,
     // and so are a search's matches
@@ -510,6 +607,7 @@ export class ReceivablesService {
       ...(query.orderId ? { orderId: query.orderId } : {}),
       ...(query.tripId ? { tripId: query.tripId } : {}),
       ...(contexts.length === 1 ? { context: contexts[0] } : contexts.length && !branched ? { context: { in: contexts } } : {}),
+      ...(query.tally ? (query.tally === 'IN_TALLY' ? { receiptNo: { not: null }, tallyGone: null } : { tallyGone: query.tally }) : {}),
       ...(createdAt ? { createdAt } : {}),
       ...search.where,
     };
@@ -517,7 +615,9 @@ export class ReceivablesService {
     // page or cursor on (sortBy, id); createdAt is served by [companyId, createdAt desc, id desc] (AGENT.md §3.3)
     const { rows: receipts, pagination, nextCursor } = await boundedList(
       query,
-      { sortBy, sortOrder, date: sortBy === 'createdAt' },
+      // By number the unnumbered (waiting for Tally's number, 0.2.0 step 4-3) come last both ways: receipts_companyId_receiptNo_nulls_last_id_idx
+      // newest first, receipts_companyId_receiptNo_id_idx oldest first
+      { sortBy, sortOrder, date: sortBy === 'createdAt', nullable: sortBy === 'receiptNo' },
       where,
       (args) => this.prisma.receipt.findMany({ ...args, include: RECEIPT_ROW_INCLUDE }),
       (args) => this.prisma.receipt.count(args),
@@ -540,7 +640,9 @@ export class ReceivablesService {
     if (query.customerId || query.orderId || query.tripId) return { each: null, where: within };
     const found = await this.prisma.customer.findMany({ where: { companyId, ...customer }, select: { id: true }, take: MAX_SEARCH_CUSTOMERS + 1 });
     if (found.length === 0) return { each: null, where: { OR: or } };
-    if (found.length <= MAX_SEARCH_CUSTOMERS) return { each: [{ OR: or }, ...found.map((c) => ({ customerId: c.id, NOT: or }))], where: {} };
+    // A customer's other receipts: those whose number does not hold the search, and the unnumbered (0.2.0 step 4-3), which NOT alone
+    // would leave out (NOT of a null comparison is null)
+    if (found.length <= MAX_SEARCH_CUSTOMERS) return { each: [{ OR: or }, ...found.map((c) => ({ customerId: c.id, OR: [{ receiptNo: null }, { NOT: or }] }))], where: {} };
     if (query.from) return { each: null, where: within };
     throw new BadRequestException({
       error: ERROR_CODES.SEARCH_TOO_BROAD,
@@ -569,7 +671,8 @@ export class ReceivablesService {
       const name = names.get(r.createdBy);
       return {
         ...this.ledger.toReceiptView(r),
-        customer: r.customer,
+        // The customer as the receipt was made for them (0.2.0 C2)
+        customer: frozenCustomer(r.customer, r.customerSnapshot),
         // Null for collections against old bills: see allocations
         order: order ? { id: order.orderId, orderNo: order.orderNo, invoiceNo: order.invoiceNo, grandTotal: toNumber(order.grandTotal) } : null,
         user: name ? { id: r.createdBy, fullName: name } : null,
@@ -580,33 +683,42 @@ export class ReceivablesService {
   /**
    * choice.order.charged_to_account: a new bill-wise entry for what went on account, due on the event's dueDate (computed once
    * by order-sales from the customer's terms; a later terms change never moves it). Cash on delivery never reaches here: it is
-   * not on account. Idempotent on the customer's invoice number (opening bills apart).
+   * not on account. Idempotent on the order (0.2.0 piece 13: one bill per sale, customer_bills_orderId_key), never on the invoice
+   * number, which is the bill's ref: shown, and its name in Tally.
+   *
+   * 0.2.0 step 4-3: the event's invoiceNo is null while the sale waits for Tally's number. The bill then takes the number the order
+   * already holds (order-sales stores it from voucher.numbered SALES), read before the transaction, else none: voucher.numbered SALES
+   * fills it where it is still empty (TallyNumbersService.fillSaleCopies). The bill is only ever created here, never updated, so a later
+   * delivery of this event never overwrites a ref filled meanwhile.
    */
   async handleChargedToAccount(event: ChargedToAccountEvent) {
     const customer = await this.prisma.customer.findUnique({ where: { id: event.customerId } });
     if (!customer) {
-      this.logger.warn(`charged_to_account: unknown customer ${event.customerId}, skipping ${event.invoiceNo}`);
+      this.logger.warn(`charged_to_account: unknown customer ${event.customerId}, skipping ${billText(event.invoiceNo)} of order ${event.orderId}`);
       return;
     }
-    const existing = await this.prisma.customerBill.findUnique({
-      where: {
-        companyId_customerId_ref_opening: { companyId: customer.companyId, customerId: customer.id, ref: event.invoiceNo, opening: false },
-      },
-    });
+    const existing = await this.prisma.customerBill.findUnique({ where: { orderId: event.orderId }, select: { id: true } });
     if (existing) return;
+    // Tally may have numbered the sale before this event was handled (a consumer that lagged): the order has the number by then, or,
+    // while order-sales has not stored it yet, tally-sync's view does (0.2.0 step 5-3); else none, and voucher.numbered or the catch-up fills it
+    const ref =
+      event.invoiceNo ||
+      (await this.orders.ordersOf([event.orderId])).get(event.orderId)?.invoiceNo ||
+      (await this.tallyNumbers?.numberOf(customer.companyId, TALLY_SALES_KIND, event.orderId)) ||
+      null;
 
     const amount = dec(event.amount);
     const billedAt = parseInstant(event.billedAt);
     const billDate = event.invoiceDate ? parseBusinessDate(event.invoiceDate) : businessDateOf(billedAt);
     // Read before the transaction opens: it reaches another database
-    const rules = await this.creditStanding.rules(customer.companyId);
+    const rules = await this.creditStanding.displayRules(customer.companyId);
     try {
       await this.prisma.$transaction(async (tx) => {
         await tx.customerBill.create({
           data: {
             companyId: customer.companyId,
             customerId: customer.id,
-            ref: event.invoiceNo,
+            ref,
             // A DATE, the invoice's business date; billedAt the moment it was raised
             billDate: toDbDate(billDate),
             billedAt,
@@ -663,6 +775,8 @@ export class ReceivablesService {
     // HELD is what the driver has to hand over, cash or a cheque. A trip of UPI and cards alone has nothing to hand over and is never
     // received, so its receipts would stay HELD for good, and what a counter day reads of them would only grow
     const toHandOver = components.some((c) => c.mode === TenderMode.CASH || c.mode === TenderMode.CHEQUE);
+    // Who numbers the receipt (0.2.0 step 4-3), read before the transaction
+    const numberedBy = await this.receiptNumbering(order.companyId);
     await this.prisma.$transaction(async (tx) => {
       const receipt = await this.ledger.mint(tx, {
         companyId: order.companyId,
@@ -675,6 +789,7 @@ export class ReceivablesService {
         createdBy: event.deliveredByDriverId,
         components,
         allocations: [],
+        numberedBy,
       });
       await this.ledger.publishMinted(tx, receipt);
     });

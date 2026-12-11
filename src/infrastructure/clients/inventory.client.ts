@@ -28,7 +28,7 @@ export class InventoryClient {
     token: string,
     companyId: string,
     creditNoteId: string,
-    body: { cnNo: string; customerId: string; customerName: string; reason: string },
+    body: { cnNo: string | null; customerId: string; customerName: string; reason: string },
   ): Promise<ReturnReversalResult> {
     return callDownstream<ReturnReversalResult>({
       service: 'inventory-godown-service',

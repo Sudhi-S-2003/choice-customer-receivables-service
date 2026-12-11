@@ -98,8 +98,8 @@ export class JwtAuthGuard implements CanActivate {
     return true;
   }
 
-  // AGENT.md 3.8: no human and no session to revoke, so it is short-lived and carries an explicit list. Today only
-  // tally-sync-service calls here this way (POST /internal/customers/:id/tally-group-synced)
+  // AGENT.md 3.8: no human and no session to revoke, so it is short-lived and carries an explicit list. tally-sync-service
+  // (POST /internal/customers/:id/tally-group-synced) and notification-email-service (the receipt and statement PDFs, 0.2.0 D2-48)
   private acceptServiceToken(request: any, token: string): boolean {
     let decoded: any;
     try {

@@ -8,7 +8,10 @@ import {
   ListReceiptsQueryDto,
   ReceivablesOverviewQueryDto,
   TallyReceiptDto,
+  ReverseReceiptDto,
 } from './dto/receivables.dto';
+import { ReceiptReversalService } from './receipt-reversal.service';
+import { WithdrawTallyRequestDto } from '../../common/dto/tally-request.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../../common/guards/permissions.guard';
 import { RequirePermissions } from '../../common/decorators/permissions.decorator';
@@ -25,6 +28,7 @@ export class ReceivablesController {
   constructor(
     private readonly receivablesService: ReceivablesService,
     private readonly tallyReceipts: TallyReceiptService,
+    private readonly receiptReversal: ReceiptReversalService,
   ) {}
 
   // Receivables overview: totals, aging buckets and customers with outstanding (paginated)
@@ -68,5 +72,22 @@ export class ReceivablesController {
   @RequirePermissions(PERMISSIONS.CUSTOMER_LEDGER_VIEW, PERMISSIONS.RECEIVABLES_COLLECT)
   async getReceipt(@CompanyId() companyId: string, @Param('id', SafeIdPipe) id: string) {
     return this.receivablesService.getReceipt(companyId, id);
+  }
+
+  // 0.2.0 piece 13a: the receipt's undo. At once when it never reached Tally; else a Cancel request that Tally's outcome applies.
+  // Answers the receipt as GET receipts/:id does (status, tallyRequest, ...)
+  @Post('receipts/:id/reverse')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(PERMISSIONS.RECEIPT_REVERSE)
+  async reverseReceipt(@CurrentUser() user: RequestUser, @CompanyId() companyId: string, @Param('id', SafeIdPipe) id: string, @Body() dto: ReverseReceiptDto) {
+    return this.receiptReversal.reverse(user, companyId, id, dto);
+  }
+
+  // Takes back a reversal that waits for Tally and was not sent (409 TALLY_REQUEST_SENT, 503 TALLY_STATE_UNAVAILABLE)
+  @Post('receipts/:id/tally-request/withdraw')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(PERMISSIONS.RECEIPT_REVERSE)
+  async withdrawReceiptRequest(@CurrentUser() user: RequestUser, @CompanyId() companyId: string, @Param('id', SafeIdPipe) id: string, @Body() dto: WithdrawTallyRequestDto) {
+    return this.receiptReversal.withdrawRequest(user, companyId, id, dto);
   }
 }

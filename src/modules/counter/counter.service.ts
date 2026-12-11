@@ -34,13 +34,17 @@ import {
 import { PERMISSIONS } from '../../common/constants/permissions.constant';
 import { RequestUser } from '../../common/decorators/current-user.decorator';
 import { dec, formatInr, sumDenominations, toNumber, ZERO } from '../../common/utils/money.util';
+import { NUMBER_PENDING_TEXT } from '../../common/utils/voucher-number.util';
 import { addDays, businessToday, fromDbDate, startOfBusinessDay, toDbDate } from '../../common/utils/date.util';
+import { holdOpenCounterDay, lockCounterDayForClose } from './counter-day';
 import { ComplianceSettingsReaderService } from '../../infrastructure/readers/compliance-settings-reader.service';
 import { BOOK_TX_OPTIONS, OfficeCashBookService } from '../office-cash/office-cash-book.service';
 import { countOf } from '../../common/utils/plural.util';
 import { inChunks } from '../../common/dto/bounded-list';
 
 const COUNTER_ID = COUNTER_RULES.DEFAULT_COUNTER_ID;
+// Cash a handover brings to the drawer once today's counter is closed (assertNotClosedToday, holdOpenCounterDay)
+const CLOSED_FOR_HANDOVER = "Today's counter is already closed; receive this cash in tomorrow's drawer.";
 const HISTORY_DAYS = 14;
 const PETTY_TODAY_ROWS = 200;
 const TRIP_CLOSED = 'TRIP_CLOSED';
@@ -54,7 +58,7 @@ interface DayTotals {
 
 export interface TripCheque {
   receiptId: string;
-  receiptNo: string;
+  receiptNo: string | null; // Nullable with the number column (0.2.0 piece 13); still minted at save
   orderId: string | null;
   number: string;
   bankName: string;
@@ -178,8 +182,11 @@ export class CounterService {
       this.computeDayTotals(companyId, day),
       this.supplierCashLines(companyId, day),
       this.prisma.receipt.findMany({
-        // A receipt brought in from Tally (custody OFFICE) put its cash straight into office cash, never into the drawer
-        where: { companyId, context: { not: RECEIPT_CONTEXT.DELIVERY }, cashCustody: { not: CASH_CUSTODY.OFFICE }, cashAmount: { gt: 0 }, createdAt: { gte: start, lt: end } },
+        // A receipt brought in from Tally (custody OFFICE) put its cash straight into office cash, never into the drawer. One reversed
+        // while its cash was in the drawer or with the collector (custody REVERSED, 0.2.0 piece 13a) gave it back: out of the day's
+        // figures, so out of the receipts counted beside them. Reversed after its day closed, it keeps its custody and stays, as the
+        // closing counted it (its cash came back out of office cash)
+        where: { companyId, context: { not: RECEIPT_CONTEXT.DELIVERY }, cashCustody: { notIn: [CASH_CUSTODY.OFFICE, CASH_CUSTODY.REVERSED] }, cashAmount: { gt: 0 }, createdAt: { gte: start, lt: end } },
         include: { customer: { select: { id: true, name: true } } },
         orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
         take: DAY_ROWS,
@@ -395,6 +402,8 @@ export class CounterService {
 
     try {
       const handover = await this.prisma.$transaction(async (tx) => {
+        // Cash into the drawer only while today's counter is open, never across its close (0.2.0 F11)
+        if (counter) await holdOpenCounterDay(tx, companyId, CLOSED_FOR_HANDOVER);
         const row = await tx.cashHandover.create({
           data: {
             companyId,
@@ -469,6 +478,7 @@ export class CounterService {
     const driver = shortName(names.get(h.driverId ?? ''), h.driverId ?? 'the driver');
 
     const updated = await this.prisma.$transaction(async (tx) => {
+      await holdOpenCounterDay(tx, companyId, CLOSED_FOR_HANDOVER);
       const res = await tx.cashHandover.updateMany({
         where: { id: h.id, billingAt: null },
         data: { billingAmount: amount, billingNote: note, billingReceivedBy: user.id, billingAt: new Date() },
@@ -497,10 +507,12 @@ export class CounterService {
     const amount = dec(dto.amount);
     const note = dto.note?.trim() || null;
     return this.prisma.$transaction(async (tx) => {
+      await holdOpenCounterDay(tx, companyId, CLOSED_FOR_HANDOVER);
       // Up to 5,000 receipts (CollectorHandoverDto): MAX_BINDS of them a statement
       const receipts = await inChunks(receiptIds, (ids) =>
         tx.receipt.findMany({
-          where: { id: { in: ids }, companyId, createdBy: collectorId, cashCustody: CASH_CUSTODY.HELD },
+          // A receipt whose reversal waits for Tally (0.2.0 piece 13a) stays with the collector until Tally answers
+          where: { id: { in: ids }, companyId, createdBy: collectorId, cashCustody: CASH_CUSTODY.HELD, tallyRequest: null },
           select: { id: true, cashAmount: true },
           take: ids.length,
         }),
@@ -536,7 +548,7 @@ export class CounterService {
       // Guarded on custody so a concurrent handover of the same receipts cannot double-count
       const updated = await inChunks(receiptIds, async (ids) => [
         await tx.receipt.updateMany({
-          where: { id: { in: ids }, cashCustody: CASH_CUSTODY.HELD },
+          where: { id: { in: ids }, cashCustody: CASH_CUSTODY.HELD, tallyRequest: null },
           data: { cashCustody: CASH_CUSTODY.HANDED_OVER, handoverId: handover.id },
         }),
       ]);
@@ -589,7 +601,9 @@ export class CounterService {
       toReceive: mine.filter((t) => t.status === TRIP_CLOSED).map(viewOf),
       onRoad: mine.filter((t) => t.status === OUT_FOR_DELIVERY).map(viewOf),
       holding: holding.map((h) => this.handoverView(h, holdingTrips, names)),
-      trips,
+      // The trips naming the caller as collector, counted to 1,000 at most (0.2.0 Q10); tripsCapped: there are more
+      trips: trips.count,
+      tripsCapped: trips.capped,
       unhandedAmount: toNumber(summary._sum.cashAmount),
       receiptCount: summary._count._all,
       receipts: receipts.map((r) => r.id),
@@ -708,25 +722,31 @@ export class CounterService {
       });
     }
 
-    const [totals, supplierLines] = await Promise.all([this.computeDayTotals(companyId, day), this.supplierCashLines(companyId, day)]);
-    // The day's cash supplier payments left the drawer: lines the closing adds, labelled with their vouchers.
-    // Other expenses are petty cash vouchers, paid from office cash, so they are not on the closing.
-    const expenses = supplierLines;
+    // Read before the transaction: procurement's database. The day's cash supplier payments left the drawer: lines the closing
+    // adds, labelled with their vouchers. Other expenses are petty cash vouchers, paid from office cash, so they are not on it.
+    const expenses = await this.supplierCashLines(companyId, day);
     const supplierCash = expenses.reduce((acc, e) => acc.plus(dec(e.amount)), ZERO);
-    const expectedCash = totals.salesCash.plus(totals.collectionsCash).plus(totals.driverCash).minus(supplierCash);
     const countedCash = sumDenominations(dto.denominations);
-    const variance = countedCash.minus(expectedCash);
     const notes = dto.notes?.trim() || null;
-    if (!variance.isZero() && !notes) {
-      throw new BadRequestException({
-        error: ERROR_CODES.NOTE_REQUIRED,
-        message: `Collected cash is ${variance.lt(0) ? 'short' : 'in excess'} by ${formatInr(variance.abs())}; add a closing note before submitting.`,
-      });
-    }
 
     let closing;
     try {
       closing = await this.prisma.$transaction(async (tx) => {
+        // The day alone (0.2.0 F11): cash being recorded commits first and is summed here; cash after this waits, then is
+        // refused. So the day is summed inside this transaction, never before it
+        await lockCounterDayForClose(tx, companyId, day);
+        if (await tx.counterClosing.findUnique({ where: key, select: { id: true } })) {
+          throw new ConflictException({ error: ERROR_CODES.COUNTER_ALREADY_CLOSED, message: `The counter for ${day} is already closed.` });
+        }
+        const totals = await this.computeDayTotals(companyId, day, tx);
+        const expectedCash = totals.salesCash.plus(totals.collectionsCash).plus(totals.driverCash).minus(supplierCash);
+        const variance = countedCash.minus(expectedCash);
+        if (!variance.isZero() && !notes) {
+          throw new BadRequestException({
+            error: ERROR_CODES.NOTE_REQUIRED,
+            message: `Collected cash is ${variance.lt(0) ? 'short' : 'in excess'} by ${formatInr(variance.abs())}; add a closing note before submitting.`,
+          });
+        }
         const created = await tx.counterClosing.create({
           data: {
             companyId,
@@ -808,8 +828,8 @@ export class CounterService {
       throw err;
     }
 
-    if (!variance.isZero()) {
-      this.logger.warn(`Counter ${day} of ${companyId} closed with variance ${formatInr(variance)} by ${user.id}`);
+    if (!dec(closing.variance).isZero()) {
+      this.logger.warn(`Counter ${day} of ${companyId} closed with variance ${formatInr(dec(closing.variance))} by ${user.id}`);
     }
     return this.closingView(closing, day);
   }
@@ -883,7 +903,7 @@ export class CounterService {
     if (closed) {
       throw new ConflictException({
         error: ERROR_CODES.COUNTER_ALREADY_CLOSED,
-        message: "Today's counter is already closed; receive this cash in tomorrow's drawer.",
+        message: CLOSED_FOR_HANDOVER,
       });
     }
   }
@@ -906,12 +926,12 @@ export class CounterService {
     const [cash, cheques] = await Promise.all([
       inChunks(ids, (some) => this.prisma.$queryRaw<{ tripId: string; cash: Prisma.Decimal }[]>`
         SELECT r."tripId", SUM(r."cashAmount") AS cash FROM receipts r
-         WHERE r."tripId" = ANY(${some}::text[]) AND r."companyId" = ${companyId} AND r.context = 'DELIVERY'
+         WHERE r."tripId" = ANY(${some}::uuid[]) AND r."companyId" = ${companyId} AND r.context = 'DELIVERY'
          GROUP BY r."tripId"`),
       inChunks(ids, (some) => this.prisma.$queryRaw<(Pick<Receipt, 'receiptNo' | 'orderId'> & Pick<PaymentComponent, 'reference' | 'bankName' | 'chequeDate' | 'amount' | 'photoUrl'> & { tripId: string; receiptId: string })[]>`
         SELECT r."tripId", r.id AS "receiptId", r."receiptNo", r."orderId", p.reference, p."bankName", p."chequeDate", p.amount, p."photoUrl"
           FROM receipts r JOIN payment_components p ON p."receiptId" = r.id AND p.mode = 'CHEQUE'
-         WHERE r."tripId" = ANY(${some}::text[]) AND r."companyId" = ${companyId} AND r.context = 'DELIVERY'
+         WHERE r."tripId" = ANY(${some}::uuid[]) AND r."companyId" = ${companyId} AND r.context = 'DELIVERY'
          ORDER BY r."createdAt", r.id, p.id`),
     ]);
     for (const t of cash) takings.get(t.tripId)!.cash = t.cash;
@@ -1009,32 +1029,32 @@ export class CounterService {
   /** The day's cash supplier payments as counter expense lines, labelled with the PAY voucher. */
   private async supplierCashLines(companyId: string, day: string) {
     const payments = await this.procurement.counterPayments(companyId, day);
-    return payments.map((p) => ({ note: `Supplier payment ${p.voucherNo} · ${p.supplierName}`, amount: toNumber(p.amount), paymentId: p.paymentId }));
+    return payments.map((p) => ({ note: `Supplier payment ${p.voucherNo ?? NUMBER_PENDING_TEXT} · ${p.supplierName}`, amount: toNumber(p.amount), paymentId: p.paymentId }));
   }
 
   /**
    * Cash that reached the drawer during a business day. The change float is never included, and neither is cash a driver
    * or collector still holds. Receipts carry the cash kept, change already out of it.
    */
-  private async computeDayTotals(companyId: string, day: string): Promise<DayTotals> {
+  private async computeDayTotals(companyId: string, day: string, db: Prisma.TransactionClient = this.prisma): Promise<DayTotals> {
     const start = startOfBusinessDay(day);
     const end = startOfBusinessDay(addDays(day, 1));
     const createdAt = { gte: start, lt: end };
 
     const [sales, deskCollections, collectorHandovers, driverHandovers] = await Promise.all([
-      this.prisma.receipt.aggregate({
+      db.receipt.aggregate({
         where: { companyId, context: RECEIPT_CONTEXT.COUNTER, createdAt },
         _sum: { cashAmount: true },
       }),
-      this.prisma.receipt.aggregate({
+      db.receipt.aggregate({
         where: { companyId, context: RECEIPT_CONTEXT.COLLECTION, cashCustody: CASH_CUSTODY.DESK, createdAt },
         _sum: { cashAmount: true },
       }),
-      this.prisma.cashHandover.aggregate({
+      db.cashHandover.aggregate({
         where: { companyId, sourceType: HANDOVER_SOURCE.FIELD_COLLECTOR, billingAt: createdAt },
         _sum: { billingAmount: true },
       }),
-      this.prisma.cashHandover.aggregate({
+      db.cashHandover.aggregate({
         where: { companyId, sourceType: HANDOVER_SOURCE.DRIVER_TRIP, billingAt: createdAt },
         _sum: { billingAmount: true },
       }),

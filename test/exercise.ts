@@ -11,16 +11,17 @@ import { spawnSync } from 'child_process';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { ForbiddenException, HttpException, Logger, ValidationPipe } from '@nestjs/common';
+import { ForbiddenException, HttpException, Logger, ValidationPipe, ServiceUnavailableException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { CashBankKind, Prisma } from '@prisma/client';
 import { dec, ZERO } from '../src/common/utils/money.util';
 import { lineAmounts } from '../src/common/utils/gst-calc.util';
 import { addDays, businessDateOf, businessToday, toDbDate } from '../src/common/utils/date.util';
 import { documentNumberYear, onCreditNoteSeries, onYearlySeries } from '../src/common/utils/document-sequence.util';
-import { broughtInNo, NUMBER_USED } from '../src/common/utils/tally-bring-in.util';
+import { broughtInNo, NUMBER_USED, originColumns } from '../src/common/utils/tally-bring-in.util';
+import { receiptText, voucherText } from '../src/common/utils/voucher-number.util';
 import { maskBankName } from '../src/common/utils/mask.util';
-import { CASH_RULES, ERROR_CODES, KAFKA_EVENTS } from '../src/common/constants/business.constants';
+import { ERROR_CODES, KAFKA_EVENTS } from '../src/common/constants/business.constants';
 import { PERMISSIONS } from '../src/common/constants/permissions.constant';
 import { PERMISSIONS_KEY } from '../src/common/decorators/permissions.decorator';
 import { RequestUser } from '../src/common/decorators/current-user.decorator';
@@ -51,6 +52,9 @@ import { ListReceiptsQueryDto, ReceivablesOverviewQueryDto } from '../src/module
 import { ReceiptLedgerService } from '../src/modules/receivables/receipt-ledger.service';
 import { bucketBounds, ReceivablesService } from '../src/modules/receivables/receivables.service';
 import { SERVICE_METADATA } from '../src/common/constants/service.constant';
+
+// Who numbers each series (0.2.0 step 4-3): the ERP, so receipts, credit notes and office cash vouchers are minted as before
+const ERP_NUMBERING: any = { numberedBy: async () => 'ERP' };
 
 Logger.overrideLogger(false);
 
@@ -93,6 +97,7 @@ function matches(row: Row, where: Row = {}): boolean {
     return Object.entries(want as Row).every(([op, value]) => {
       if (op === 'not') return !same(row[key], value);
       if (op === 'in') return (value as any[]).some((x) => same(row[key], x));
+      if (op === 'notIn') return !(value as any[]).some((x) => same(row[key], x));
       if (row[key] === null || row[key] === undefined) return false;
       if (op === 'gt') return compare(row[key], value) > 0;
       if (op === 'gte') return compare(row[key], value) >= 0;
@@ -236,6 +241,8 @@ class FakeDb {
 }
 
 function bookSql(db: FakeDb, sql: string, values: any[]): any {
+  // The counter day's hold (0.2.0 F11): one process, one request at a time here, so the lock has nothing to wait for
+  if (sql.includes('pg_advisory_xact_lock')) return [{}];
   const book = (companyId: string) => db.rows('officeCashBook').find((b) => b.companyId === companyId);
   if (sql.includes('INSERT INTO document_sequences')) {
     const key = values[0] as string;
@@ -368,17 +375,23 @@ const SETTINGS = { warnPct: 80, overdueGraceDays: 30, changeFloat: dec(4000), cr
 
 let keySeq = 0;
 const key = () => `req-${++keySeq}`;
+// The core columns every Tally voucher view ends with (0.2.0 piece 13), after changed_at: erp_ref, voucher_kind, version, invoiced_at,
+// tally_number (the number: minted on an ERP series, else empty until Tally's comes, 0.2.0 step 4-3), and cancelled on a view that had none (a receipt's: reversed, or its
+// Cancel requested, 0.2.0 piece 13a)
+const coreTail = (alias: string) =>
+  `(?:\\s*--[^\\n]*)*\\s+'choice-erp:' \\|\\| ${alias}\\."companyId" \\|\\| ':[A-Z_]+:' \\|\\| ${alias}\\.id::text AS erp_ref,\\s+'[A-Z_]+'::text\\s+AS voucher_kind,` +
+  `\\s+${alias}\\."tallyVersion"\\s+AS version,\\s+${alias}\\."(?:invoicedAt|issuedAt)"\\s+AS invoiced_at,\\s+(?:${alias}\\."(?:receiptNo|cnNo|voucherNo|refundTallyNo)"|NULL::text)\\s+AS tally_number(?:,\\s+(?:FALSE|\\(${alias}\\.status = 'REVERSED' OR ${alias}\\."tallyRequest" IS NOT DISTINCT FROM 'CANCEL'\\))\\s+AS cancelled)?`;
 
 function world(opening = 10000) {
   const prisma = fakePrisma();
   const db: FakeDb = prisma.db;
-  const settings: any = { getSettings: async () => SETTINGS };
+  const settings: any = { getSettings: async () => SETTINGS, creditRulesForDisplay: async () => SETTINGS };
   const staff: any = { namesOf: async (ids: string[]) => new Map(ids.filter(Boolean).map((id) => [id, `${id} (Role)`])) };
   const book = new OfficeCashBookService(new OutboxService());
-  const office = new OfficeCashService(prisma, book, settings, staff, new OutboxService());
+  const office = new OfficeCashService(prisma, book, settings, staff, new OutboxService(), undefined, ERP_NUMBERING);
   const supplierPayments: any[] = [];
   const procurement: any = { counterPayments: async () => supplierPayments };
-  const logistics: any = { tripsOf: async () => new Map(), countCollectorTrips: async () => 0 };
+  const logistics: any = { tripsOf: async () => new Map(), countCollectorTrips: async () => ({ count: 0, capped: false }) };
   const orders: any = { ordersOf: async () => new Map() };
   const counter = new CounterService(prisma, new OutboxService(), settings, logistics, orders, procurement, staff, book);
   const openingService = new OpeningService(prisma, book);
@@ -805,7 +818,7 @@ async function main() {
     const w = world();
     const v: any = await w.cashToMd(1000);
     await w.office.reverse('CTL', ARUN, v.id, { sourceRequestId: key(), reason: 'One' });
-    await refuses(() => w.office.reverse('CTL', ARUN, v.id, { sourceRequestId: key(), reason: 'Two' }), 409, ERROR_CODES.ALREADY_REVERSED);
+    await refuses(() => w.office.reverse('CTL', ARUN, v.id, { sourceRequestId: key(), reason: 'Two' }), 409, ERROR_CODES.CANCEL_FINAL);
     assert.strictEqual(w.balance(), 10000);
     const waiting: any = await w.petty(3000);
     await refuses(() => w.office.reverse('CTL', ARUN, waiting.id, { sourceRequestId: key(), reason: 'No' }), 409, ERROR_CODES.INVALID_STATE);
@@ -905,7 +918,7 @@ async function main() {
     assert.ok(/AS customer_id, COALESCE\(b\."billedAt", b\."billDate"::timestamp AT TIME ZONE business_time_zone\(\)\) AS at, b\.amount AS amount,\s+b\.ref AS ref, CASE WHEN b\.opening THEN 'OPENING_BILL' ELSE 'INVOICE' END AS kind/.test(ledger), 'existing columns keep their order');
     for (const kind of ['RECEIPT', 'CREDIT_NOTE', 'CASH_REFUND', 'CREDIT_NOTE_REVERSAL']) assert.ok(ledger.includes(`'${kind}'`), kind);
     assert.ok(/GRANT SELECT ON v_customer_bills TO choice_customer_reader/.test(sql));
-    assert.ok(/r\."createdAt"  AS created_at,\s+c\.reference    AS reference\s+FROM payment_components/.test(sql), 'reference is appended last');
+    assert.ok(/r\."createdAt"  AS created_at,\s+c\.reference    AS reference,\s+r\.status       AS status\s+FROM payment_components/.test(sql), 'reference keeps its place, status (piece 13a follow-up) is appended after it');
   });
 
   await check('Stage 3: FROM_TALLY is labelled, in the init migration, and the five scanned views end with tally_master_id, then tally_brought_in_by', async () => {
@@ -917,12 +930,19 @@ async function main() {
     for (const table of ['receipts', 'credit_notes', 'md_cash_vouchers', 'contra_vouchers', 'petty_vouchers']) {
       assert.match(migration, new RegExp(`CREATE TABLE "${table}" \\([^;]*"tallyMasterId" INTEGER,[^;]*"tallyVoucherNo" TEXT,`), table);
     }
+    // 0.2.0 step 4-4 (D2-40): origin on the five documents and on customers, CHOICE_ERP unless a bring-in sets TALLY; no view shows it
+    assert.match(migration, /CREATE TYPE "RecordOrigin" AS ENUM \('CHOICE_ERP', 'TALLY'\);/);
+    for (const table of ['receipts', 'credit_notes', 'md_cash_vouchers', 'contra_vouchers', 'petty_vouchers', 'customers']) {
+      assert.match(migration, new RegExp(`CREATE TABLE "${table}" \\([^;]*"origin" "RecordOrigin" NOT NULL DEFAULT 'CHOICE_ERP',`), table);
+    }
     const sql = readFileSync(join(__dirname, '../prisma/sql/contract-views.sql'), 'utf8');
+    assert.ok(!sql.includes('"origin"'), 'the contract views do not carry origin (no reader needs it)');
     for (const [view, table] of [['v_tally_receipts', 'receipts'], ['v_tally_credit_notes', 'credit_notes'], ['v_tally_md_vouchers', 'md_cash_vouchers'], ['v_tally_contra_vouchers', 'contra_vouchers'], ['v_tally_petty_vouchers', 'petty_vouchers']]) {
       const start = sql.indexOf(`CREATE OR REPLACE VIEW ${view} AS`);
       const body = sql.slice(start, sql.indexOf(';', start));
       // Who brought it in (for the linked Tally job) is appended after tally_master_id: no column moves
-      assert.ok(new RegExp(`AS tally_master_id,\\s+[a-z]\\."tallyBroughtInBy"\\s+AS tally_brought_in_by\\s+FROM ${table} [a-z]$`).test(body.trim()), `${view} ends with tally_master_id, then tally_brought_in_by`);
+      // and changed_at after it (0.2.0 piece 12, tally-sync's scan), then the core columns (0.2.0 piece 13)
+      assert.ok(new RegExp(`AS tally_master_id,\\s+[a-z]\\."tallyBroughtInBy"\\s+AS tally_brought_in_by,(?:\\s*--[^\\n]*)?\\s+[a-z]\\."tallyChangedAt"\\s+AS changed_at,${coreTail('[a-z]')}\\s+FROM ${table} [a-z]$`).test(body.trim()), `${view} ends with tally_master_id, then tally_brought_in_by, then changed_at, then the core columns`);
     }
     // v_customer_bills keeps its regex anchors: the expressions of customer_bills_ref_serial_idx
     assert.ok(sql.includes(`substring(b.ref FROM '^([^-/]+)-[0-9]+/[^/]+$') AS ref_prefix`));
@@ -1126,25 +1146,65 @@ async function main() {
     assert.strictEqual(after.items.at(-1).balance, 10000);
   });
 
-  await check('the fallback constants are there when v_system_settings is down', async () => {
-    assert.strictEqual(CASH_RULES.PETTY_CASH_LIMIT, 2000);
-    assert.strictEqual(CASH_RULES.CREDIT_NOTE_LIMIT, 5000);
-    assert.strictEqual(CASH_RULES.OFFICE_CASH_LEDGER, 'CASH IN HAND - OFFICE');
-    assert.strictEqual(CASH_RULES.MD_CASH_LEDGER, 'CASH TAKEN BY MD');
-    const reader = new ComplianceSettingsReaderService({ get: (_: string, d?: string) => d } as any);
-    (reader as any).pool = { query: async () => { throw new Error('down'); }, end: async () => undefined };
-    const s = await reader.getSettings('CTL');
-    assert.ok(s.pettyCashLimit.equals(2000));
-    assert.ok(s.creditNoteLimit.equals(5000));
-    assert.strictEqual(s.mdCashLedger, 'CASH TAKEN BY MD');
-    (reader as any).pool = {
-      query: async () => ({ rows: [{ credit_warn_pct: 70, overdue_grace_days: 5, change_float: '3000', credit_note_limit: '100.50', petty_cash_limit: '250', office_cash_ledger: 'OFFICE', md_cash_ledger: 'MD' }] }),
-      end: async () => undefined,
-    };
+  await check('D2-47: settings come from the snapshot only (last known good); refused there is 503 SETTINGS_UNAVAILABLE, never a constant, display too', async () => {
+    const values = { companyId: 'CTL', companyName: 'X', companyPhone: '', companyStateCode: '32', businessTimeZone: 'Asia/Kolkata', creditWarnPct: 70, overdueGraceDays: 5, ewayThreshold: '0.00', nearExpiryDays: 30, rateAlertPct: 12, changeFloat: '3000.00', poApprovalLimit: '50000.00', creditNoteLimit: '100.50', pettyCashLimit: '250.00', officeCashLedger: 'OFFICE', mdCashLedger: 'MD' };
+    let answer: () => Promise<any> = async () => ({ version: 7, settings: values });
+    const reader = new ComplianceSettingsReaderService({ get: (_: string, d?: string) => d } as any, { current: () => answer() } as any);
+    (reader as any).pool = { query: async () => { throw new Error('compliance is never read for settings'); }, end: async () => undefined };
     const live = await reader.getSettings('CTL');
     assert.ok(live.pettyCashLimit.equals(250));
     assert.ok(live.creditNoteLimit.equals('100.50'));
-    assert.strictEqual(live.officeCashLedger, 'OFFICE');
+    assert.deepStrictEqual([live.officeCashLedger, live.companyStateCode, live.settingsVersion, await reader.rateAlertPct('CTL')], ['OFFICE', '32', 7, 12]);
+    assert.deepStrictEqual(await reader.creditRulesForDisplay('CTL'), { warnPct: 70, overdueGraceDays: 5 });
+    const refused = new ServiceUnavailableException({ error: 'SETTINGS_UNAVAILABLE', message: 'not confirmed for 12 hours' });
+    answer = async () => { throw refused; };
+    for (const call of [() => reader.getSettings('CTL'), () => reader.creditRulesForDisplay('CTL'), () => reader.rateAlertPct('CTL')]) {
+      await assert.rejects(call(), (e: any) => e === refused);
+    }
+  });
+
+  // ----------------------------------------------------------------
+  // Credit notes: the invoice's date and the place of supply (0.2.0 D2-48)
+  // ----------------------------------------------------------------
+  await check('Credit note rules (D2-48): a note names its invoice with that invoice\'s business date, none is 409; a note without reference is a value with no GST (D2-52)', async () => {
+    const { buildNote, invoiceDateOf } = await import('../src/modules/credit-notes/credit-note.rules');
+    // Midnight IST starting 2 Apr 2026 is 18:30 UTC on 1 Apr: the note holds the business date, never the UTC one
+    const late = new Date('2026-04-01T18:30:00.000Z');
+    assert.strictEqual(businessDateOf(late), '2026-04-02');
+    assert.strictEqual(invoiceDateOf({ invoiceNo: 'CW-00001/26-27', invoicedAt: late }).toISOString(), toDbDate('2026-04-02').toISOString());
+    await refuses(() => invoiceDateOf({ invoiceNo: 'CW-00001/26-27', invoicedAt: null }), 409, ERROR_CODES.ORIGINAL_INVOICE_DATE_MISSING, /CW-00001\/26-27 has no invoice date in the app/);
+
+    const line = { lineId: 'l1', itemId: 'i1', sku: 'MILK', itemName: 'UHT Milk', uom: 'Nos', hsnCode: '0401', godownId: null, batchId: null, qty: dec(10), unitPrice: dec(100), gstRate: dec(5), taxableAmount: dec(1000) };
+    const order: any = {
+      orderId: 'o1', orderNo: 'ORD-1', invoiceNo: 'CW-00001/26-27', invoicedAt: late, companyId: 'CTL', customerId: 'c1', customerName: 'c1', status: 'DELIVERED', creditable: true,
+      placeOfSupply: '32', isInterState: false, subtotal: dec(1000), discountAmount: ZERO, grandTotal: dec(1050), creditAmount: dec(1050), lines: [line],
+    };
+    const earlier = { byLine: new Map(), total: ZERO, refunds: ZERO };
+    const facts = (over: Record<string, unknown> = {}): any => ({ creditNoteLimit: dec(5000), companyStateCode: '32', customerStateCode: '32', customerId: 'c1', order, earlier, cashReceived: ZERO, ...over });
+    const goods: any = { kind: 'GOODS_RETURN', orderId: 'o1', reason: 'GOODS_RETURNED', lines: [{ orderItemId: 'l1', qty: 1 }] };
+    assert.strictEqual(buildNote(goods, facts()).invoiceDate?.toISOString(), toDbDate('2026-04-02').toISOString());
+    await refuses(() => buildNote(goods, facts({ order: { ...order, invoicedAt: null } })), 409, ERROR_CODES.ORIGINAL_INVOICE_DATE_MISSING);
+
+    // A note without reference (0.2.0 D2-52): the value alone, no lines, no GST; the customer's state kept for the record, never refused
+    const plain: any = { kind: 'ON_ACCOUNT', customerId: 'c1', reason: 'SCHEME', amount: 100.1 };
+    const across = buildNote(plain, facts({ order: null, customerStateCode: '29' }));
+    assert.deepStrictEqual(
+      [across.placeOfSupply, across.isInterState, across.invoiceDate, across.lines.length, across.hasGoods],
+      ['29', true, null, 0, false],
+    );
+    assert.deepStrictEqual(
+      [across.totals.subtotal, across.totals.cgstAmount, across.totals.sgstAmount, across.totals.igstAmount, across.totals.roundOff, across.totals.grandTotal].map(Number),
+      [100.1, 0, 0, 0, 0, 100.1],
+    );
+    for (const customerStateCode of ['', '  ', undefined]) assert.strictEqual(buildNote(plain, facts({ order: null, customerStateCode })).placeOfSupply, null);
+    await refuses(() => buildNote({ ...plain, lines: [{ value: 100 }] }, facts({ order: null })), 409, ERROR_CODES.GOODS_NEED_INVOICE, /must name the invoice/);
+    await refuses(() => buildNote({ ...plain, amount: 0 }, facts({ order: null })), 400, ERROR_CODES.VALUE_REQUIRED);
+    await refuses(() => buildNote({ ...plain, refundCash: true }, facts({ order: null })), 400, ERROR_CODES.REFUND_INVOICE);
+    assert.deepStrictEqual(buildNote({ ...plain, amount: 6000 }, facts({ order: null })).approvalReasons, ["Above billing's ₹5,000.00 limit"]);
+    // With reference: unchanged, GST on the invoice line
+    const back = buildNote(goods, facts());
+    assert.deepStrictEqual([back.totals.subtotal, back.totals.cgstAmount, back.totals.sgstAmount, back.totals.grandTotal].map(Number), [100, 2.5, 2.5, 105]);
+    await refuses(() => buildNote({ ...goods, lines: [] }, facts()), 400, ERROR_CODES.LINE_REQUIRED);
   });
 
   // ----------------------------------------------------------------
@@ -1194,15 +1254,17 @@ async function main() {
     assert.match(overview, /FROM customer_bills\s+WHERE "companyId" = \$\{companyId\} AND pending > 0/);
     assert.doesNotMatch(overview, /customerBill\.aggregate/);
     const standing = readFileSync(join(process.cwd(), 'src', 'modules', 'customers', 'credit-standing.service.ts'), 'utf8');
-    assert.match(standing, /WHERE "customerId" >= c\.id AND "customerId" <= c\.id AND pending > 0 ORDER BY "customerId", "billDate", id LIMIT/);
-    assert.match(standing, /WHERE "customerId" = ANY\(\$\{ids\}::text\[\]\) AND pending > 0/);
+    // 0.2.0 A4: the most overdue bills of a customer by due date; the ledger's oldest by bill date; the figures of all of them summed (A1)
+    assert.match(standing, /WHERE "customerId" >= c\.id AND "customerId" <= c\.id AND pending > 0 ORDER BY "customerId", "dueDate", id LIMIT/);
+    assert.match(standing, /WHERE "customerId" >= \$\{customerId\}::uuid AND "customerId" <= \$\{customerId\}::uuid AND pending > 0\s+ORDER BY "customerId", "billDate", id LIMIT/);
+    assert.match(standing, /WHERE "customerId" = ANY\(\$\{ids\}::uuid\[\]\) AND pending > 0/);
   });
 
   await check('views: each v_tally_* view with tally_master_id appends tally_brought_in_by after it, no column moved', async () => {
     const views = readFileSync(join(process.cwd(), 'prisma', 'sql', 'contract-views.sql'), 'utf8');
     for (const [view, alias, table] of [['v_tally_receipts', 'r', 'receipts'], ['v_tally_credit_notes', 'n', 'credit_notes'], ['v_tally_md_vouchers', 'v', 'md_cash_vouchers'], ['v_tally_contra_vouchers', 'v', 'contra_vouchers'], ['v_tally_petty_vouchers', 'v', 'petty_vouchers']]) {
       const body = new RegExp(`CREATE OR REPLACE VIEW ${view} AS([\\s\\S]*?);`).exec(views)![1];
-      assert.match(body, new RegExp(`${alias}\\."tallyMasterId"\\s+AS tally_master_id,\\s+${alias}\\."tallyBroughtInBy"\\s+AS tally_brought_in_by\\s+FROM ${table} ${alias}$`), view);
+      assert.match(body, new RegExp(`${alias}\\."tallyMasterId"\\s+AS tally_master_id,\\s+${alias}\\."tallyBroughtInBy"\\s+AS tally_brought_in_by,(?:\\s*--[^\\n]*)?\\s+${alias}\\."tallyChangedAt"\\s+AS changed_at,${coreTail(alias)}\\s+FROM ${table} ${alias}$`), view);
     }
   });
 
@@ -1263,18 +1325,19 @@ async function main() {
     assert.match(importer, /CUSTOMER_AUDIT_ACTIONS\.CUSTOMERS_IMPORTED/);
   });
 
-  // Every GST rate the business uses (the owner, 18 Nov 2026), worked out by hand on one ₹10.10 line (credit notes and
+  // Every GST rate the business uses (the owner, 18 Nov 2026; 3% added 2 Dec 2026, D2-52), worked out by hand on one ₹10.10 line (credit notes and
   // counter sales split tax with this util)
-  await check('every GST rate, 0, 5, 12, 18, 28 and 40%, splits into CGST and SGST or IGST to the paisa', () => {
+  await check('every GST rate, 0, 3, 5, 12, 18, 28 and 40%, splits into CGST and SGST or IGST to the paisa', () => {
     const expected: Record<number, { half: string; igst: string }> = {
       0: { half: '0.00', igst: '0.00' },
+      3: { half: '0.15', igst: '0.30' },
       5: { half: '0.25', igst: '0.51' },
       12: { half: '0.61', igst: '1.21' },
       18: { half: '0.91', igst: '1.82' },
       28: { half: '1.41', igst: '2.83' },
       40: { half: '2.02', igst: '4.04' },
     };
-    for (const rate of [0, 5, 12, 18, 28, 40]) {
+    for (const rate of [0, 3, 5, 12, 18, 28, 40]) {
       const within = lineAmounts(1, '10.10', rate, false);
       assert.deepStrictEqual([within.cgstAmount.toFixed(2), within.sgstAmount.toFixed(2), within.igstAmount.toFixed(2)], [expected[rate].half, expected[rate].half, '0.00'], `${rate}% within the state`);
       const across = lineAmounts(1, '10.10', rate, true);
@@ -1494,10 +1557,10 @@ async function main() {
     assert.match(view, /^\s+n\."issuedAt"\s+AS issued_at,$/m);
     assert.match(view, /^\s+n\."reversedAt"\s+AS reversed_at,$/m);
     assert.ok(views.includes('--   WHERE (issued_at, credit_note_id) > ($1, $2) AND issued_at IS NOT NULL ORDER BY issued_at, credit_note_id LIMIT 100\n'));
-    // Its volume suite is a script of its own, outside the in-process zone runs
+    // Its plan check is in the database suite, a script of its own, outside the in-process zone runs
     const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-    assert.strictEqual(pkg.scripts['test:credit-note-sweep-db'], 'ts-node test/credit-note-sweep-volume.ts');
-    assert.ok(!readFileSync(join(root, 'test', 'run-zones.js'), 'utf8').includes("'test/credit-note-sweep-volume.ts'"));
+    assert.strictEqual(pkg.scripts['test:index-plans-db'], 'ts-node test/index-plans-db.ts');
+    assert.ok(!readFileSync(join(root, 'test', 'run-zones.js'), 'utf8').includes("'test/index-plans-db.ts'"));
   });
 
   await check('Issue 28 and Issue 3: the real version everywhere', () => {
@@ -1627,7 +1690,7 @@ Module._load = function (request, ...rest) {
   });
 
   // ---------------------------------------------------------------- the paging audit (24 Nov 2026)
-  // What each list reads is proved on PostgreSQL at 500,000 rows in test/paging-volume.ts; these are the parts that need none.
+  // Which index each list reads is proved on PostgreSQL in test/index-plans-db.ts; these are the parts that need none.
 
   /** A table the services list: every findMany, count and aggregate they send is kept, and `rows` answers each findMany. */
   function listed(rows: (args: any) => any[] = () => []) {
@@ -1646,9 +1709,9 @@ Module._load = function (request, ...rest) {
     };
   }
   const page = (type: new () => object, over: object): any => Object.assign(new type(), over);
-  const standingStub: any = { loadOpenBills: async () => new Map(), rules: async () => ({ warnPct: 80, overdueGraceDays: 30 }) };
+  const standingStub: any = { loadOpenBills: async () => new Map(), rules: async () => ({ warnPct: 80, overdueGraceDays: 30 }), displayRules: async () => ({ warnPct: 80, overdueGraceDays: 30 }) };
   const noNames: any = { namesOf: async () => new Map(), ordersOf: async () => new Map(), creditNoteDocuments: async () => new Map() };
-  const noteRow = (n: number) => ({ id: `cn-${n}`, customerId: 'cust-1', customer: {}, lines: [], allocations: [], status: 'ISSUED', kind: 'GOODS_RETURN', reason: 'OTHER', createdAt: new Date(Date.UTC(2026, 0, 1) - n * 1000), createdBy: 'u', onAccount: ZERO, cashRefunded: ZERO, subtotal: ZERO, cgstAmount: ZERO, sgstAmount: ZERO, igstAmount: ZERO, discountAmount: ZERO, roundOff: ZERO, total: dec(10), notReceivedQty: ZERO, cnNo: null });
+  const noteRow = (n: number) => ({ id: `cn-${n}`, customerId: 'cust-1', customer: {}, lines: [], allocations: [], requestedAllocations: [], status: 'ISSUED', kind: 'GOODS_RETURN', reason: 'OTHER', createdAt: new Date(Date.UTC(2026, 0, 1) - n * 1000), createdBy: 'u', onAccount: ZERO, cashRefunded: ZERO, subtotal: ZERO, cgstAmount: ZERO, sgstAmount: ZERO, igstAmount: ZERO, discountAmount: ZERO, roundOff: ZERO, total: dec(10), notReceivedQty: ZERO, cnNo: null });
   const notesOver = (rows: (args: any) => any[] = () => []) => {
     const { calls, table } = listed(rows);
     const prisma: any = { creditNote: table, $queryRaw: async () => [] };
@@ -1778,14 +1841,14 @@ Module._load = function (request, ...rest) {
   await check('a delivery with cash or a cheque is HELD by the driver; one of UPI and cards alone has nothing to hand over, and is never open work', async () => {
     for (const [modes, custody] of [[['CASH'], 'HELD'], [['CHEQUE'], 'HELD'], [['UPI', 'CASH'], 'HELD'], [['UPI'], 'DESK'], [['UPI', 'CARD'], 'DESK']] as [string[], string][]) {
       const made: any[] = [];
-      const tx: any = { $queryRaw: async () => [{ issued: 1 }], receipt: { create: async ({ data }: any) => (made.push(data), { ...data, id: 'r', components: [], allocations: [], createdAt: new Date() }) } };
+      const tx: any = { $queryRaw: async () => [{ issued: 1 }], customer: { findUnique: async () => ({ code: 'C1', name: 'Customer' }) }, receipt: { create: async ({ data }: any) => (made.push(data), { ...data, id: 'r', components: [], allocations: [], createdAt: new Date() }) } };
       const svc = new ReceivablesService({ receipt: { findFirst: async () => null }, $transaction: async (run: any) => run(tx) } as any, new ReceiptLedgerService({ add: async () => undefined } as any), standingStub, {} as any, { ordersOf: async () => new Map([['o', { orderId: 'o', companyId: 'CTL', customerId: 'c' }]]) } as any, noNames);
       await svc.handleDelivered({ tripId: 't', orderId: 'o', deliveredByDriverId: 'd', collection: modes.map((mode) => ({ mode, amount: 10, reference: 'x' })) as any });
       assert.deepStrictEqual(made.map((m) => m.cashCustody), [custody], modes.join());
     }
   });
 
-  await check("S1-17: a brought-in receipt or office cash voucher keeps Tally's number; only the book's own series moves, never backwards", async () => {
+  await check("S1-17: a brought-in receipt or office cash voucher keeps Tally's number; only the book's own series moves, never backwards; no number in Tally stays none (step 4-4)", async () => {
     assert.deepStrictEqual(onYearlySeries('RCT', ' rct-7/26-27 '), { value: 7, fy: '26-27' });
     assert.strictEqual(onYearlySeries('RCT', 'R-12'), null);
     assert.strictEqual(onYearlySeries('CMD', 'CTR-00001/26-27'), null);
@@ -1798,15 +1861,19 @@ Module._load = function (request, ...rest) {
     const doc = { series: 'RCT', companyId: 'CTL', label: 'receipt' };
     const none = async () => null;
     // On the series the receipt holds the series' own spelling: Tally's text stays in tallyVoucherNo
-    assert.deepStrictEqual(await broughtInNo(tx, dto(`rct-7/26-27`), doc, none, async () => 'MINTED'), { no: 'RCT-00007/26-27', note: "Tally's number kept, the RCT series moved past it" });
+    assert.deepStrictEqual(await broughtInNo(tx, dto(`rct-7/26-27`), doc, none), { no: 'RCT-00007/26-27', note: "Tally's number kept, the RCT series moved past it" });
     assert.deepStrictEqual(seen, [['RCT:CTL:26-27', 7, 7]]);
-    assert.deepStrictEqual(await broughtInNo(tx, dto('R-12'), doc, none, async () => 'MINTED'), { no: 'R-12', note: "Tally's number kept as issued (not on the RCT series)" });
-    assert.deepStrictEqual(await broughtInNo(tx, dto(null), doc, none, async () => 'MINTED'), { no: 'MINTED', note: "Tally gave it no number: the book's next RCT number" });
+    assert.deepStrictEqual(await broughtInNo(tx, dto('R-12'), doc, none), { no: 'R-12', note: "Tally's number kept as issued (not on the RCT series)" });
+    // No number in Tally (0.2.0 step 4-4): kept without one, never minted (there is no mint to call), the series untouched
+    assert.deepStrictEqual(await broughtInNo(tx, dto(null), doc, none), { no: null, note: 'Tally gave it no number: kept without one' });
+    // Its text says so (not "pending", never "null"), and every brought-in document is origin TALLY (D2-40)
+    assert.deepStrictEqual([receiptText(null, 'TALLY'), voucherText(null, 'TALLY'), voucherText(null, 'CHOICE_ERP'), voucherText('CMD-00001/26-27', 'TALLY')], ['Receipt (no number in Tally)', 'Voucher (no number in Tally)', 'Voucher (number pending from Tally)', 'CMD-00001/26-27']);
+    assert.deepStrictEqual(originColumns(dto(null) as any, { id: 'u-1' } as any, new Date(0)), { tallyMasterId: 7, tallyVoucherNo: null, tallyBroughtInAt: new Date(0), tallyBroughtInBy: 'u-1', origin: 'TALLY' });
     assert.strictEqual(seen.length, 1, 'neither another format nor a missing number touches the series by keeping');
     // The same number padded or cased otherwise is one exact look-up of the series' spelling, and refused
     const asked: string[] = [];
     await assert.rejects(
-      broughtInNo(tx, dto('Rct-0007/26-27'), doc, async (s) => (asked.push(s), { no: 'RCT-00007/26-27', tallyMasterId: 9 }), async () => 'MINTED'),
+      broughtInNo(tx, dto('Rct-0007/26-27'), doc, async (s) => (asked.push(s), { no: 'RCT-00007/26-27', tallyMasterId: 9 })),
       (err: any) => err.getStatus() === 409 && err.getResponse().details.reason === NUMBER_USED && /already has receipt Rct-0007\/26-27 \(as RCT-00007\/26-27\)\./.test(err.getResponse().message),
     );
     assert.deepStrictEqual(asked, ['RCT-00007/26-27']);

@@ -65,7 +65,8 @@ async function bootstrap() {
   app.useGlobalInterceptors(new TransformInterceptor());
   app.enableShutdownHooks();
 
-  if (process.env.NODE_ENV !== 'production') {
+  // The API description at /docs only when SWAGGER_ENABLED=true (0.2.0 piece 12): off by default, in every environment
+  if (process.env.SWAGGER_ENABLED === 'true') {
     const config = new DocumentBuilder()
       .setTitle('Choice ERP: Customer & Receivables Service')
       .setDescription('Customer master, credit standing, bill-wise ledger, collections, receipts and counter cash desk APIs')

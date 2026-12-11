@@ -23,6 +23,9 @@ import { CounterService } from '../src/modules/counter/counter.service';
 import { OfficeCashBookService } from '../src/modules/office-cash/office-cash-book.service';
 import { OfficeCashService } from '../src/modules/office-cash/office-cash.service';
 
+// Who numbers each series (0.2.0 step 4-3): the ERP, so receipts, credit notes and office cash vouchers are minted as before
+const ERP_NUMBERING: any = { numberedBy: async () => 'ERP' };
+
 Logger.overrideLogger(false);
 
 const url = process.env.OFFICE_CASH_TEST_DATABASE_URL;
@@ -68,7 +71,7 @@ async function main() {
   const settings: any = { getSettings: async () => SETTINGS };
   const staff: any = { namesOf: async () => new Map() };
   const book = new OfficeCashBookService(new OutboxService());
-  const office = new OfficeCashService(prisma as any, book, settings, staff, new OutboxService());
+  const office = new OfficeCashService(prisma as any, book, settings, staff, new OutboxService(), undefined, ERP_NUMBERING);
   const run = Date.now().toString(36);
   const fy = documentNumberYear();
   const companies: string[] = [];
@@ -162,7 +165,7 @@ async function main() {
     const v = await office.cashToMd(companyId, BILLING, { sourceRequestId: key(), amount: 400 });
     const { ok, refused } = await settle(Array.from({ length: 20 }, () => () => office.reverse(companyId, SUPERVISOR, v.id, { sourceRequestId: key(), reason: 'Test' })));
     assert.strictEqual(ok.length, 1);
-    for (const err of refused) assert.strictEqual(codeOf(err), ERROR_CODES.ALREADY_REVERSED, String(err));
+    for (const err of refused) assert.strictEqual(codeOf(err), ERROR_CODES.CANCEL_FINAL, String(err));
     const stored = await reconcile(companyId);
     assert.ok(stored.equals(1000));
   });

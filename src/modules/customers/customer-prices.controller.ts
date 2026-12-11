@@ -1,4 +1,4 @@
-import { Body, ConflictException, Controller, Delete, Get, HttpCode, HttpStatus, NotFoundException, Param, Post, Put, Query, Res, UseGuards } from '@nestjs/common';
+import { Body, ConflictException, Controller, Get, HttpCode, HttpStatus, NotFoundException, Param, Post, Put, Query, Res, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import { IsInt, IsOptional, Max, Min } from 'class-validator';
@@ -27,7 +27,6 @@ import {
   PriceRulesQueryDto,
   RemoveCustomerPriceDto,
   SaveCustomerPricesDto,
-  SetCustomerPriceDto,
   UpdatePriceRuleDto,
 } from './dto/customer-price.dto';
 
@@ -87,19 +86,8 @@ export class CustomerPricesController {
     return this.prices.importCsv(user, companyId, id, dto);
   }
 
-  // One item's own price: typed, or a percentage (audited)
-  @Put(':id/prices/:itemId')
-  @RequirePermissions(PERMISSIONS.CUSTOMER_PRICING_MANAGE)
-  async set(@CurrentUser() user: RequestUser, @CompanyId() companyId: string, @Param('id', SafeIdPipe) id: string, @Param('itemId', SafeIdPipe) itemId: string, @Body() dto: SetCustomerPriceDto) {
-    return this.prices.set(user, companyId, id, itemId, dto);
-  }
-
-  // Takes the customer's own price off, so its rule or level applies again (audited)
-  @Delete(':id/prices/:itemId')
-  @RequirePermissions(PERMISSIONS.CUSTOMER_PRICING_MANAGE)
-  async remove(@CurrentUser() user: RequestUser, @CompanyId() companyId: string, @Param('id', SafeIdPipe) id: string, @Param('itemId', SafeIdPipe) itemId: string, @Body() dto: RemoveCustomerPriceDto) {
-    return this.prices.remove(user, companyId, id, itemId, dto);
-  }
+  // PUT and DELETE /customers/:id/prices/:itemId, one item's price set or taken off, were removed in 0.2.0 step 5-13
+  // (API-CLEANUP section 2): PUT /customers/:id/prices does both (action SET or REMOVE)
 
   // Who set what, when, from and to
   @Get(':id/price-history')

@@ -1,6 +1,6 @@
 // npm run test:zones (P9, choice-doc plans/DATES-AND-TIME.md sections 8 and 12): the in-process suites under the five process
 // zones. Every suite must pass in every zone, with the same count everywhere. Left out: test/credit-notes-exercise.ts,
-// test/office-cash-concurrency.ts, test/credit-note-sweep-volume.ts, test/master-data-db.ts and test/paging-volume.ts (they need a
+// test/office-cash-concurrency.ts and test/index-plans-db.ts (they need a
 // PostgreSQL; run them as their headers say, with TZ set).
 const { spawnSync } = require('child_process');
 

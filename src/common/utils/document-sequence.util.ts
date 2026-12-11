@@ -13,10 +13,12 @@ export function documentNumberYear(at: InstantLike = new Date(), zone: string = 
 /**
  * Issues the next number of a yearly series for one company, e.g. CMD-00004/26-27, on the document_sequences row. The
  * statement takes the row's lock until the transaction ends, so a rollback leaves no gap. Take it before the office cash
- * book's lock, always in that order, so two transactions can never wait on each other.
+ * book's lock, always in that order, so two transactions can never wait on each other. `at` is the instant whose business date gives
+ * the financial year (now; a test passes 31 March 23:59 IST and 1 April 00:00 IST for the rollover). Called only where the series is the
+ * ERP's (a Manual or None voucher type in Tally, 0.2.0 step 4-3): where Tally numbers it the voucher is saved unnumbered.
  */
-export async function nextYearlyNo(tx: Prisma.TransactionClient, series: string, companyId: string): Promise<string> {
-  const fy = documentNumberYear();
+export async function nextYearlyNo(tx: Prisma.TransactionClient, series: string, companyId: string, at: Date = new Date()): Promise<string> {
+  const fy = documentNumberYear(at);
   const key = `${series}:${companyId}:${fy}`;
   const rows = await tx.$queryRaw<{ issued: number }[]>`
     INSERT INTO document_sequences (key, "lastValue", "highestIssued", "updatedAt")
@@ -86,7 +88,8 @@ export const creditNoteNoText = (companyId: string, value: number, fy: string) =
 
 /**
  * The next credit note number, e.g. CTL/CN-281/26-27: yearly per company and never zero-filled, on the same row-locked counter,
- * so a transaction that fails leaves no gap. Called only when a note is issued. Take it before the bills and the book. A number
+ * so a transaction that fails leaves no gap. Called only when a note is issued, and only where the CN series is the ERP's (0.2.0 step 4-3:
+ * where Tally numbers it the note is issued unnumbered and takes Tally's number). Take it before the bills and the book. A number
  * past the 16 characters of Rule 46(b) is refused here, because the IRP and the return would refuse it anyway: the note keeps waiting.
  */
 export async function nextCreditNoteNo(tx: Prisma.TransactionClient, companyId: string, at: Date = new Date()): Promise<string> {

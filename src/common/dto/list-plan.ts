@@ -61,7 +61,7 @@ function past(list: RawList, position: CursorPosition): Prisma.Sql {
   const at = cursorInstant(position.value);
   if (!at) throw invalidCursor();
   const value = list.type === 'date' ? Prisma.sql`${fromDbDate(at)}::date` : Prisma.sql`${at.toISOString()}::timestamptz`;
-  return Prisma.sql`AND (${list.column}, ${list.id}) ${list.sortOrder === 'desc' ? Prisma.sql`<` : Prisma.sql`>`} (${value}, ${position.id}::text)`;
+  return Prisma.sql`AND (${list.column}, ${list.id}) ${list.sortOrder === 'desc' ? Prisma.sql`<` : Prisma.sql`>`} (${value}, ${position.id}::uuid)`;
 }
 
 /** How many rows the list has, up to `take`, and what they come to in `amount`, in the list's own order. */

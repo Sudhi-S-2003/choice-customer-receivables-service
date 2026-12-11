@@ -6,6 +6,7 @@ import { Pool } from 'pg';
 import { Prisma } from '@prisma/client';
 import { ERROR_CODES } from '../../common/constants/business.constants';
 import { PriceLevelFact } from '../../common/utils/customer-price.util';
+import { noRowForNonUuid } from '../../common/utils/uuidv7.util';
 
 export interface CatalogItem {
   id: string;
@@ -85,6 +86,7 @@ export class InventoryReaderService implements OnModuleDestroy {
       query_timeout: 3_000,
       application_name: 'customer-receivables-service',
     });
+    noRowForNonUuid(this.pool, this.logger);
     this.pool.on('error', (err) => this.logger.error(`Inventory read pool error: ${err.message}`));
   }
 
@@ -95,7 +97,7 @@ export class InventoryReaderService implements OnModuleDestroy {
   async findCatalogItems(itemIds: string[]): Promise<Map<string, CatalogItem>> {
     if (itemIds.length === 0) return new Map();
     const rows = await this.query(
-      `SELECT ${CATALOG_COLUMNS} FROM v_catalog_items WHERE item_id = ANY($1::text[])`,
+      `SELECT ${CATALOG_COLUMNS} FROM v_catalog_items WHERE item_id = ANY($1::uuid[])`,
       [itemIds],
     );
     return new Map(rows.map((r) => [r.item_id, toCatalogItem(r)]));
@@ -142,14 +144,14 @@ export class InventoryReaderService implements OnModuleDestroy {
   /** Brands and categories by id, as they are now. */
   async taxa(ids: string[]): Promise<Map<string, TaxonRow>> {
     if (ids.length === 0) return new Map();
-    const rows = await this.query(`SELECT taxon_id, kind, name, active, merged_into_id FROM v_item_taxa WHERE taxon_id = ANY($1::text[])`, [ids]);
+    const rows = await this.query(`SELECT taxon_id, kind, name, active, merged_into_id FROM v_item_taxa WHERE taxon_id = ANY($1::uuid[])`, [ids]);
     return new Map(rows.map((r) => [r.taxon_id, { id: r.taxon_id, kind: r.kind, name: r.name, active: r.active === true, mergedInto: r.merged_into_id ?? null }]));
   }
 
   /** The brands and categories that were merged into these, so that a rule on one of them is a rule on its survivor. */
   async aliasesOf(ids: string[]): Promise<string[]> {
     if (ids.length === 0) return [];
-    const rows = await this.query(`SELECT taxon_id FROM v_item_taxa WHERE merged_into_id = ANY($1::text[])`, [ids]);
+    const rows = await this.query(`SELECT taxon_id FROM v_item_taxa WHERE merged_into_id = ANY($1::uuid[])`, [ids]);
     return rows.map((r) => r.taxon_id as string);
   }
 
@@ -165,7 +167,7 @@ export class InventoryReaderService implements OnModuleDestroy {
   /** The list prices in force today, per item and level code, in this company's lists. */
   async itemPrices(companyId: string, itemIds: string[]): Promise<Map<string, Record<string, Prisma.Decimal>>> {
     if (itemIds.length === 0) return new Map();
-    const rows = await this.query(`SELECT item_id, price_level, unit_price FROM v_item_prices WHERE company_id = $1 AND item_id = ANY($2::text[])`, [companyId, itemIds]);
+    const rows = await this.query(`SELECT item_id, price_level, unit_price FROM v_item_prices WHERE company_id = $1 AND item_id = ANY($2::uuid[])`, [companyId, itemIds]);
     const byItem = new Map<string, Record<string, Prisma.Decimal>>();
     for (const r of rows) byItem.set(r.item_id, { ...byItem.get(r.item_id), [r.price_level]: new Prisma.Decimal(r.unit_price) });
     return byItem;
@@ -175,7 +177,7 @@ export class InventoryReaderService implements OnModuleDestroy {
   async priceStarts(companyId: string, from: string, to: string, after: { date: string; itemId: string } | null, limit: number): Promise<{ date: string; itemId: string; levelCodes: string[] }[]> {
     const rows = await this.query(
       `SELECT effective_from, item_id, array_agg(level_code) AS level_codes FROM v_item_price_starts
-        WHERE company_id = $1 AND effective_from > $2::date AND effective_from <= $3::date ${after ? 'AND (effective_from, item_id) > ($5::date, $6)' : ''}
+        WHERE company_id = $1 AND effective_from > $2::date AND effective_from <= $3::date ${after ? 'AND (effective_from, item_id) > ($5::date, $6::uuid)' : ''}
         GROUP BY effective_from, item_id
         ORDER BY effective_from, item_id
         LIMIT $4`,
@@ -187,7 +189,7 @@ export class InventoryReaderService implements OnModuleDestroy {
   async creditItemFacts(itemIds: string[]): Promise<Map<string, CreditItemFacts>> {
     if (itemIds.length === 0) return new Map();
     const rows = await this.query(
-      `SELECT item_id, sku, name, primary_uom, hsn_code, gst_rate FROM v_catalog_items WHERE item_id = ANY($1::text[])`,
+      `SELECT item_id, sku, name, primary_uom, hsn_code, gst_rate FROM v_catalog_items WHERE item_id = ANY($1::uuid[])`,
       [itemIds],
     );
     return new Map(

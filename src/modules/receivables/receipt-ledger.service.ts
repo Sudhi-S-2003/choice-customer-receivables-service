@@ -1,5 +1,6 @@
+import { customerSnapshot } from '../../common/utils/customer-snapshot';
 import { BadRequestException, Injectable, ConflictException } from '@nestjs/common';
-import { Prisma, TenderMode } from '@prisma/client';
+import { Prisma, RecordOrigin, TenderMode } from '@prisma/client';
 import {
   DOCUMENT_SERIES,
   ERROR_CODES,
@@ -10,17 +11,23 @@ import { OutboxService } from '../../infrastructure/messaging/outbox.service';
 import { dec, formatInr, toNumber, ZERO } from '../../common/utils/money.util';
 import { fromDbDate, toDbDate } from '../../common/utils/date.util';
 import { documentNumberYear } from '../../common/utils/document-sequence.util';
+import { financialYearOf } from '../../common/utils/financial-year.util';
+import { tallyRequestView } from '../../common/utils/tally-request.util';
+import type { TallyOriginColumns } from '../../common/utils/tally-bring-in.util';
+import { billText } from '../../common/utils/voucher-number.util';
+import type { NumberedBy } from '../../infrastructure/readers/tally-numbering-reader.service';
 import { PaymentComponentDto } from './dto/receivables.dto';
 
 type Tx = Prisma.TransactionClient;
 
 const OVERPAYMENT_EPS = new Prisma.Decimal('0.004');
 /** An open bill a payment can take from. */
-type OpenBill = { id: string; ref: string; billDate: Date; pending: Prisma.Decimal };
+// ref is the bill's number, shown only (nullable, 0.2.0 piece 13): the bill is its id
+type OpenBill = { id: string; ref: string | null; billDate: Date; pending: Prisma.Decimal };
 
 export interface BillAllocationPlan {
   billId: string;
-  ref: string;
+  ref: string | null;
   amount: Prisma.Decimal;
 }
 
@@ -46,9 +53,15 @@ export interface MintReceiptInput {
   /** A Tally bring-in only: when it happened (the voucher's date), its key and its Tally origin. */
   createdAt?: Date;
   sourceRequestId?: string;
-  tally?: { tallyMasterId: number; tallyVoucherNo: string | null; tallyBroughtInAt: Date; tallyBroughtInBy: string };
-  /** A Tally bring-in only: the number already settled (Tally's, kept by broughtInNo); otherwise the series' next is taken. */
-  receiptNo?: string;
+  tally?: TallyOriginColumns;
+  /** A Tally bring-in only: the number already settled (Tally's, kept by broughtInNo), or null when Tally gave it none (0.2.0 step 4-4: never minted). */
+  receiptNo?: string | null;
+  /**
+   * Who numbers the RCT series of this company, read by the caller before its transaction (seriesNumberedBy, 0.2.0 step 4-3): 'ERP'
+   * takes the series' next number; TALLY, UNKNOWN or absent saves the receipt unnumbered (receiptNo null, everything else as usual), and
+   * voucher.numbered brings Tally's number (TallyNumbersService). Ignored when receiptNo is given (null included: a bring-in).
+   */
+  numberedBy?: NumberedBy;
 }
 
 export type MintedReceipt = Prisma.ReceiptGetPayload<{
@@ -131,7 +144,7 @@ export class ReceiptLedgerService {
       if (res.count !== 1) {
         throw new ConflictException({
           error: ERROR_CODES.COLLECTION_CONFLICT,
-          message: `Bill ${a.ref} was settled concurrently; retry the collection`,
+          message: `${billText(a.ref)} was settled concurrently; retry the collection`,
         });
       }
     }
@@ -147,7 +160,7 @@ export class ReceiptLedgerService {
   private selectedBills(tx: Tx, customerId: string, billIds: string[]): Promise<OpenBill[]> {
     return tx.$queryRaw<OpenBill[]>`
       SELECT id, ref, "billDate", pending FROM customer_bills
-       WHERE id = ANY(${billIds}::text[]) AND "customerId" = ${customerId} AND pending > 0
+       WHERE id = ANY(${billIds}::uuid[]) AND "customerId" = ${customerId}::uuid AND pending > 0
        ORDER BY "billDate", ref, id LIMIT ${billIds.length}`;
   }
 
@@ -160,16 +173,17 @@ export class ReceiptLedgerService {
     return tx.$queryRaw<OpenBill[]>`
       SELECT id, ref, "billDate", pending
         FROM (SELECT id, ref, "billDate", pending, SUM(pending) OVER (ORDER BY "billDate", ref, id) - pending AS before
-                FROM customer_bills WHERE "customerId" = ${customerId} AND pending > 0) open
+                FROM customer_bills WHERE "customerId" = ${customerId}::uuid AND pending > 0) open
        WHERE before < ${amount.toFixed(2)}::numeric
        ORDER BY "billDate", ref, id`;
   }
 
   /**
-   * Atomically issues the next receipt number of this company's book for the current financial year, e.g. RCT-00044/26-27.
+   * Atomically issues the next receipt number of this company's book for the financial year of `at` (now; a test passes the 1 April
+   * rollover), e.g. RCT-00044/26-27. Only where the RCT series is the ERP's, or for a bring-in's number on the series (broughtInNo).
    */
-  async nextReceiptNo(tx: Tx, companyId: string): Promise<string> {
-    const fy = documentNumberYear();
+  async nextReceiptNo(tx: Tx, companyId: string, at: Date = new Date()): Promise<string> {
+    const fy = documentNumberYear(at);
     const key = `${DOCUMENT_SERIES.RECEIPT}:${companyId}:${fy}`;
     const rows = await tx.$queryRaw<{ issued: number }[]>`
       INSERT INTO document_sequences (key, "lastValue", "highestIssued", "updatedAt")
@@ -183,12 +197,27 @@ export class ReceiptLedgerService {
   }
 
   async mint(tx: Tx, input: MintReceiptInput): Promise<MintedReceipt> {
-    const receiptNo = input.receiptNo ?? (await this.nextReceiptNo(tx, input.companyId));
+    // Its moment, one instant for its number's year, its createdAt (the date Tally files it under) and its financial year (0.2.0 step
+    // 5-2: the number is unique per book and financial year), so the three never straddle a 1 April midnight
+    const at = input.createdAt ?? new Date();
+    // Numbered here only on an ERP series (0.2.0 step 4-3); otherwise unnumbered until Tally's number comes (invoicedAt is the issued state)
+    const receiptNo = input.receiptNo !== undefined ? input.receiptNo : input.numberedBy === 'ERP' ? await this.nextReceiptNo(tx, input.companyId, at) : null;
+    // What the receipt shows as after it (0.2.0 B14), read inside the transaction that took the money: the bills and the
+    // customer it decremented are locked by it, so these are exactly the balances it left
+    const billIds = [...new Set(input.allocations.map((a) => a.billId))];
+    const [bills, customer] = await Promise.all([
+      billIds.length ? tx.customerBill.findMany({ where: { id: { in: billIds } }, select: { id: true, pending: true }, take: billIds.length }) : Promise.resolve([]),
+      tx.customer.findUnique({ where: { id: input.customerId }, select: { currentOutstanding: true } }),
+    ]);
+    const pendingOf = new Map(bills.map((b) => [b.id, b.pending]));
     return tx.receipt.create({
       data: {
         receiptNo,
         companyId: input.companyId,
         customerId: input.customerId,
+        // What its print shows, frozen now (0.2.0 C2, B14)
+        customerSnapshot: await customerSnapshot(tx, input.customerId),
+        outstandingAfter: customer?.currentOutstanding ?? null,
         orderId: input.orderId ?? null,
         tripId: input.tripId ?? null,
         context: input.context,
@@ -197,7 +226,8 @@ export class ReceiptLedgerService {
         cashAmount: this.sumCash(input.components),
         cashCustody: input.cashCustody,
         createdBy: input.createdBy,
-        ...(input.createdAt ? { createdAt: input.createdAt } : {}),
+        createdAt: at,
+        fy: financialYearOf(at),
         sourceRequestId: input.sourceRequestId ?? null,
         ...(input.tally ?? {}),
         components: {
@@ -216,6 +246,7 @@ export class ReceiptLedgerService {
             billId: a.billId,
             ref: a.ref,
             amount: a.amount,
+            balanceAfter: pendingOf.get(a.billId) ?? null,
           })),
         },
       },
@@ -248,7 +279,7 @@ export class ReceiptLedgerService {
         })),
         againstRefs: receipt.allocations.map((a) => a.ref),
         // Entered only in Tally and brought in: already in Tally, so nothing is posted back
-        fromTally: receipt.tallyMasterId !== null,
+        fromTally: receipt.origin === RecordOrigin.TALLY,
         tallyMasterId: receipt.tallyMasterId,
         timestamp: receipt.createdAt.toISOString(),
       },
@@ -264,6 +295,8 @@ export class ReceiptLedgerService {
       tripId: receipt.tripId,
       total: toNumber(receipt.total),
       change: toNumber(receipt.change),
+      // The customer's outstanding just after this receipt (0.2.0 B14); null on a receipt from before 0.2.0
+      outstandingAfter: receipt.outstandingAfter === null ? null : toNumber(receipt.outstandingAfter),
       context: receipt.context,
       components: receipt.components.map((c) => ({
         mode: c.mode,
@@ -277,12 +310,24 @@ export class ReceiptLedgerService {
         billId: a.billId,
         ref: a.ref,
         amount: toNumber(a.amount),
+        // The bill's balance just after (0.2.0 B14): 0 is settled in full
+        balanceAfter: a.balanceAfter === null ? null : toNumber(a.balanceAfter),
       })),
       createdBy: receipt.createdBy,
       createdAt: receipt.createdAt.toISOString(),
-      fromTally: receipt.tallyMasterId !== null,
+      // D2-40: CHOICE_ERP made in the app, TALLY typed in Tally and brought in (fromTally kept for the web and notification)
+      origin: receipt.origin,
+      fromTally: receipt.origin === RecordOrigin.TALLY,
       tallyMasterId: receipt.tallyMasterId,
       tallyVoucherNo: receipt.tallyVoucherNo,
+      // 0.2.0 piece 13a: the receipt's undo (ACTIVE or REVERSED, who, when, why; the number kept), where its cash is, and its Tally
+      // request (a reversal waiting for Tally) with the last refusal
+      status: receipt.status ?? 'ACTIVE',
+      reversedAt: receipt.reversedAt?.toISOString() ?? null,
+      reversedBy: receipt.reversedBy ?? null,
+      reverseReason: receipt.reverseReason ?? null,
+      cashCustody: receipt.cashCustody,
+      ...tallyRequestView({ ...receipt, tallyCancelFinal: receipt.tallyCancelFinal ?? false }),
     };
   }
 }

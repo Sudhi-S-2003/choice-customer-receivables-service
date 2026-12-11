@@ -14,8 +14,8 @@ export const BOOK_TX_OPTIONS = { maxWait: 10_000, timeout: 20_000 } as const;
 export interface BookLine {
   companyId: string;
   kind: OfficeCashKind;
-  /** A closing's date, a voucher number, a credit note number. A reversal keeps the number it reverses. */
-  ref: string;
+  /** A closing's date, a voucher number, a credit note number. A reversal keeps the number it reverses. Shown only, nullable (0.2.0 piece 13). */
+  ref: string | null;
   /** Always above zero: draw and receive decide the direction. */
   amount: Prisma.Decimal | number;
   /** Stored and shown on reports. Mask a bank name before it goes in. */
@@ -69,7 +69,7 @@ export class OfficeCashBookService {
          SET balance = balance - ${value}::numeric, "updatedAt" = now()
        WHERE "companyId" = ${line.companyId} AND balance >= ${value}::numeric
       RETURNING balance, clock_timestamp() AS at`;
-    if (rows.length === 0) throw this.shortOf(await this.balance(tx, line.companyId), amount, what ?? line.ref);
+    if (rows.length === 0) throw this.shortOf(await this.balance(tx, line.companyId), amount, what ?? line.ref ?? line.kind);
     return this.post(tx, line, ZERO, amount, rows[0]);
   }
 

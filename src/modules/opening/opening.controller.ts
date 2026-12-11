@@ -68,11 +68,8 @@ export class OpeningController {
     return this.opening.postCashBank(companyId, user, dto);
   }
 
-  @Get('status')
-  @RequirePermissions(PERMISSIONS.SETTINGS_MANAGE)
-  async status(@CompanyId() companyId: string) {
-    return this.opening.status(companyId);
-  }
+  // GET /customers/opening/status was removed in 0.2.0 step 5-13 (API-CLEANUP section 2): GET /inventory/opening/status answers
+  // for every kind, from this service's contract views
 
   // Idempotent, so inventory-godown-service's go-live can call it again after a timeout
   @Post('lock')

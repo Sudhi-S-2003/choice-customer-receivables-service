@@ -8,6 +8,7 @@ import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { KafkaConsumerService, RetryingConsumer } from '../../infrastructure/messaging/kafka-consumer.service';
 import { InventoryReaderService } from '../../infrastructure/readers/inventory-reader.service';
 import { bring, requestPrices } from './customer-price-work';
+import { NIL_UUID } from '../../common/utils/uuidv7.util';
 
 /** The items, or taxa, one event names at most. */
 const MAX_NAMED = 1_000;
@@ -96,10 +97,10 @@ export class CustomerPriceEventsConsumer implements OnApplicationBootstrap, OnMo
     for (const companyId of COMPANIES) await requestPrices(this.prisma, 'ITEM', companyId, itemIds, 'ITEM', 'item changed', 'system', true);
     if (!taxonIds.length) return;
     // A merge is one person's act, now and then: the customers with a rule on it, a page at a time
-    for (let after = ''; ; ) {
+    for (let after = NIL_UUID; ; ) {
       const rows = await this.prisma.$queryRaw<{ companyId: string; customerId: string }[]>`
         SELECT DISTINCT r."companyId", r."customerId" FROM customer_price_rules r
-         WHERE r."scopeId" = ANY(${taxonIds}::text[]) AND r.active AND r."customerId" > ${after} ORDER BY 2, 1 LIMIT ${MAX_NAMED}`;
+         WHERE r."scopeId" = ANY(${taxonIds}::uuid[]) AND r.active AND r."customerId" > ${after}::uuid ORDER BY 2, 1 LIMIT ${MAX_NAMED}`;
       for (const companyId of COMPANIES) {
         await requestPrices(this.prisma, 'CUSTOMER', companyId, rows.filter((r) => r.companyId === companyId).map((r) => r.customerId), 'ITEM', 'a brand or category was merged', 'system');
       }

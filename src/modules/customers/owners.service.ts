@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, UnprocessableEntityException } from '@nestjs/common';
 import { CollectionOwner, Prisma } from '@prisma/client';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { StaffReaderService } from '../../infrastructure/readers/staff-reader.service';
@@ -11,6 +11,11 @@ import { addDays, businessToday } from '../../common/utils/date.util';
 import { dec, toNumber, ZERO } from '../../common/utils/money.util';
 import { nameKeyOf, tallyGroupKeyOf } from '../../common/utils/name-key.util';
 import { countOf, plural } from '../../common/utils/plural.util';
+import { CsvCell, toCsv } from '../../common/utils/csv.util';
+
+/** The owners CSV reads the list in pages of this size, at most this many pages (1,000 owners; a book has a few dozen). */
+const OWNER_EXPORT_PAGE = 100;
+const OWNER_EXPORT_PAGES = 10;
 
 type Tx = Prisma.TransactionClient;
 
@@ -29,8 +34,8 @@ interface BillBuckets {
 export async function lockOwner(tx: Tx, companyId: string, ownerId: string, how: 'UPDATE' | 'SHARE'): Promise<CollectionOwner> {
   const locked =
     how === 'UPDATE'
-      ? await tx.$queryRaw<{ id: string }[]>`SELECT id FROM collection_owners WHERE id = ${ownerId} AND "companyId" = ${companyId} FOR UPDATE`
-      : await tx.$queryRaw<{ id: string }[]>`SELECT id FROM collection_owners WHERE id = ${ownerId} AND "companyId" = ${companyId} FOR SHARE`;
+      ? await tx.$queryRaw<{ id: string }[]>`SELECT id FROM collection_owners WHERE id = ${ownerId}::uuid AND "companyId" = ${companyId} FOR UPDATE`
+      : await tx.$queryRaw<{ id: string }[]>`SELECT id FROM collection_owners WHERE id = ${ownerId}::uuid AND "companyId" = ${companyId} FOR SHARE`;
   if (!locked.length) {
     throw new NotFoundException({ error: ERROR_CODES.OWNER_NOT_FOUND, message: `Collection owner ${ownerId} does not exist in ${companyId}` });
   }
@@ -67,10 +72,51 @@ export class OwnersService {
     private readonly staff: StaffReaderService,
   ) {}
 
+  /**
+   * "Receivables by collection owner" as a CSV (0.2.0 9c): every owner of the book, inactive ones included and marked, with the
+   * same totals the list gives (it reads them page by page through listOwners, so the file and the screen never disagree), then
+   * Unassigned. The web built it from the pages it had loaded; a file holds every row. Owners are a short master: past
+   * OWNER_EXPORT_PAGES pages it is refused, not cut.
+   */
+  async exportCsv(companyId: string): Promise<{ fileName: string; csv: string }> {
+    const rows: CsvCell[][] = [];
+    const line = (name: string, active: boolean, view: { customerCount: number; totals: { customers: number; outstanding: number; overdue: number; buckets: number[] } }): CsvCell[] => [
+      name,
+      active ? 'Yes' : 'No',
+      String(view.totals.customers),
+      view.totals.outstanding.toFixed(2),
+      view.totals.overdue.toFixed(2),
+      ...view.totals.buckets.map((b) => b.toFixed(2)),
+    ];
+    let unassigned: Awaited<ReturnType<OwnersService['listOwners']>>['unassigned'] | null = null;
+    for (let page = 1; ; page += 1) {
+      if (page > OWNER_EXPORT_PAGES) {
+        throw new UnprocessableEntityException({ error: ERROR_CODES.RANGE_TOO_LARGE, message: `The book has more than ${OWNER_EXPORT_PAGES * OWNER_EXPORT_PAGE} collection owners, which is more than one file holds.` });
+      }
+      const result = await this.listOwners(companyId, Object.assign(new ListOwnersQueryDto(), { page, limit: OWNER_EXPORT_PAGE, includeInactive: true }));
+      for (const o of result.items) rows.push(line(o.title ? `${o.name} · ${o.title}` : o.name, o.active, o));
+      unassigned = result.unassigned;
+      if (!result.pagination.hasNextPage) break;
+    }
+    if (unassigned) rows.push(line('Unassigned', true, unassigned));
+    const header = ['Collection owner', 'Active', 'Customers with dues', 'Outstanding', 'Overdue', 'Not yet due', '0-7 days past due', '8-15 days past due', '16-30 days past due', '30+ days past due'];
+    return { fileName: `receivables-by-collection-owner_${companyId}_${businessToday()}.csv`, csv: toCsv(header, rows) };
+  }
+
   async listOwners(companyId: string, query: ListOwnersQueryDto) {
     const where: Prisma.CollectionOwnerWhereInput = { companyId };
-    // Deactivated owners (P6 M1) only when asked for: [companyId, active, name, id] and [companyId, active, tallyGroup, id]
-    if (!query.includeInactive) where.active = true;
+    if (query.id) {
+      // One owner by its key, active or not (0.2.0 9d)
+      where.id = query.id;
+    } else if (query.withDues && !query.includeInactive) {
+      // 0.2.0 9d: the active owners and the inactive ones still owed money, on [companyId, name, id]. The inactive ones with dues are
+      // a few (an owner is a person who chases dues), found first by raw SQL on customers_companyId_ownerId_dues_idx
+      const owed = await this.inactiveOwnersWithDues(companyId);
+      where.AND = [{ OR: [{ active: true }, { id: { in: owed } }] }];
+    } else if (!query.includeInactive) {
+      // Deactivated owners (P6 M1) only when asked for: [companyId, active, name, id] and [companyId, active, tallyGroup, id]
+      where.active = true;
+    }
     if (query.staffUserId) where.staffUserId = query.staffUserId;
     const or = searchAcross(query.search, ['name', 'tallyGroup']);
     if (or) where.OR = or;
@@ -309,6 +355,19 @@ export class OwnersService {
    * Open bills per owner, aged as not yet due / 0-7 / 8-15 / 16-30 / 30+ days past due. "dueDate" is a DATE, compared with
    * business dates, so the boundaries agree with daysOverdue(): due today is not yet due, due yesterday is 1 day past.
    */
+  /**
+   * The book's inactive owners with a customer that still has a balance (owed, or in credit), the sister company's ledger aside:
+   * GET /owners?withDues=true lists them beside the active ones. The owners on [companyId, active, name, id], each one's customers
+   * probed on the partial customers_companyId_ownerId_dues_idx, whose condition is written out here (a parameter cannot prove it).
+   */
+  private async inactiveOwnersWithDues(companyId: string): Promise<string[]> {
+    const rows = await this.prisma.$queryRaw<{ id: string }[]>`
+      SELECT o.id FROM collection_owners o
+      WHERE o."companyId" = ${companyId} AND o.active = false
+        AND EXISTS (SELECT 1 FROM customers c WHERE c."companyId" = o."companyId" AND c."ownerId" = o.id AND c."sisterCompany" IS NULL AND c."currentOutstanding" <> 0)`;
+    return rows.map((r) => r.id);
+  }
+
   private loadBuckets(companyId: string, ownerIds: string[]): Promise<BillBuckets[]> {
     const today = businessToday();
     const d7 = addDays(today, -7);
@@ -328,7 +387,7 @@ export class OwnersService {
       WHERE b.pending > 0
         AND b."companyId" = ${companyId}
         AND c."sisterCompany" IS NULL
-        AND (c."ownerId" = ANY(${ownerIds}) OR c."ownerId" IS NULL)
+        AND (c."ownerId" = ANY(${ownerIds}::uuid[]) OR c."ownerId" IS NULL)
       GROUP BY c."ownerId"`;
   }
 
@@ -373,7 +432,7 @@ export class OwnersService {
     }
     // collection_owners_companyId_tallyGroup_ci
     const [other] = await tx.$queryRaw<{ id: string; name: string; active: boolean }[]>`
-      SELECT id, name, active FROM collection_owners WHERE "companyId" = ${companyId} AND upper("tallyGroup") = upper(${tallyGroup}) AND id <> ${exceptId ?? ''} LIMIT 1`;
+      SELECT id, name, active FROM collection_owners WHERE "companyId" = ${companyId} AND upper("tallyGroup") = upper(${tallyGroup}) AND id IS DISTINCT FROM ${exceptId}::uuid LIMIT 1`;
     if (other) {
       throw new ConflictException({
         error: ERROR_CODES.TALLY_GROUP_TAKEN,
@@ -392,7 +451,7 @@ export class OwnersService {
     const [{ moved }] = await tx.$queryRaw<{ moved: bigint }[]>`
       WITH target AS (
         SELECT id, CASE WHEN COALESCE("tallyGroup", ${UNASSIGNED_GROUP}::text) = ${group}::text THEN NULL ELSE ${group}::text END AS pending
-          FROM customers WHERE "companyId" = ${companyId} AND "ownerId" = ${ownerId} AND "sisterCompany" IS NULL
+          FROM customers WHERE "companyId" = ${companyId} AND "ownerId" = ${ownerId}::uuid AND "sisterCompany" IS NULL
       ), changed AS (
         UPDATE customers c SET "tallyGroupPending" = t.pending, "updatedAt" = now()
           FROM target t WHERE c.id = t.id AND c."tallyGroupPending" IS DISTINCT FROM t.pending

@@ -4,6 +4,7 @@ import { ConfigService } from '@nestjs/config';
 import './pg-types';
 import { Pool } from 'pg';
 import { ERROR_CODES } from '../../common/constants/business.constants';
+import { noRowForNonUuid, isUuid } from '../../common/utils/uuidv7.util';
 
 /**
  * Direct read-only access to choice_auth_db (AGENT.md 3.5): the published contract view v_staff_directory, as the
@@ -25,6 +26,7 @@ export class StaffReaderService implements OnModuleDestroy {
       query_timeout: 3_000,
       application_name: 'customer-receivables-service',
     });
+    noRowForNonUuid(this.pool, this.logger);
     this.pool.on('error', (err) => this.logger.error(`Staff read pool error: ${err.message}`));
   }
 
@@ -34,10 +36,10 @@ export class StaffReaderService implements OnModuleDestroy {
 
   /** Names by staff id. An id that is not staff, such as "system", is simply absent. A failed read is a 503. */
   async namesOf(ids: string[]): Promise<Map<string, string>> {
-    const unique = [...new Set(ids.filter(Boolean))];
+    const unique = [...new Set(ids.filter(isUuid))];
     if (unique.length === 0) return new Map();
     try {
-      const { rows } = await this.pool.query(`SELECT user_id, name FROM v_staff_directory WHERE user_id = ANY($1::text[])`, [unique]);
+      const { rows } = await this.pool.query(`SELECT user_id, name FROM v_staff_directory WHERE user_id = ANY($1::uuid[])`, [unique]);
       return new Map(rows.map((r) => [r.user_id, r.name]));
     } catch (err: any) {
       this.logger.error(`choice_auth_db read failed: ${err.message}`);

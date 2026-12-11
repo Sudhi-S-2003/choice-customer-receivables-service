@@ -14,12 +14,14 @@ import {
   Max,
   ArrayMaxSize,
   MaxLength,
+  Matches,
+  MinLength,
 } from 'class-validator';
 import { Transform, Type } from 'class-transformer';
 import { AGE_BUCKETS, AgeBucket } from '../../customers/ageing.util';
 import { CustomerChannel, CustomerType, TenderMode } from '@prisma/client';
 import { PaginationQueryDto } from '../../../common/dto/pagination.dto';
-import { BusinessDate, CsvIn, Cursor, FilterId, SearchText, SortBy, SortOrder } from '../../../common/dto/list-query';
+import { BusinessDate, CsvIn, Cursor, FilterId, SAFE_ID, SearchText, SortBy, SortOrder } from '../../../common/dto/list-query';
 import { RECEIPT_CONTEXT } from '../../../common/constants/business.constants';
 import { TallyAmount, TallyBringInDto, TallyId } from '../../../common/dto/tally-bring-in.dto';
 
@@ -53,6 +55,13 @@ export class PaymentComponentDto {
 }
 
 export class RecordCollectionDto {
+  // The form's own id for this payment (0.2.0 F7): a repeat after a lost reply returns the receipt already made, never a second
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  @Matches(SAFE_ID, { message: 'sourceRequestId contains invalid characters' })
+  sourceRequestId?: string;
+
   @IsString()
   @IsNotEmpty()
   customerId: string;
@@ -113,7 +122,7 @@ export const RECEIVABLES_SORT_COLUMNS = ['currentOutstanding', 'name'] as const;
 
 /**
  * Every filter goes with createdAt (the default). receiptNo sorts the whole list, an order's receipts or a trip's: with a customerId,
- * a context, a search or dates it is 400 SORT_NOT_SUPPORTED (the numbers follow the time anyway).
+ * a context, tally, a search or dates it is 400 SORT_NOT_SUPPORTED (the numbers follow the time anyway).
  */
 export class ListReceiptsQueryDto extends PaginationQueryDto {
   // Over the receipt's number and its customer's name and code. One that matches many customers also needs a customerId, an orderId, a
@@ -133,6 +142,11 @@ export class ListReceiptsQueryDto extends PaginationQueryDto {
   // One value or a comma-separated list
   @CsvIn(Object.values(RECEIPT_CONTEXT))
   context?: string[];
+
+  // Where Tally has it: there with its number, cancelled there, or deleted there (REMOVED)
+  @IsOptional()
+  @IsIn(['IN_TALLY', 'CANCELLED', 'REMOVED'])
+  tally?: 'IN_TALLY' | 'CANCELLED' | 'REMOVED';
 
   // Business dates on createdAt
   @BusinessDate()
@@ -251,4 +265,13 @@ export class TallyReceiptDto extends TallyBringInDto {
   @ValidateNested({ each: true })
   @Type(() => TallyReceiptTenderDto)
   tenders: TallyReceiptTenderDto[];
+}
+
+/** POST /receivables/receipts/:id/reverse (0.2.0 piece 13a): the receipt's undo, with its reason (the number is kept). */
+export class ReverseReceiptDto {
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString()
+  @MinLength(3)
+  @MaxLength(500)
+  reason: string;
 }

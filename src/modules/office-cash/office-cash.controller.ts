@@ -6,8 +6,6 @@ import {
   CashToMdDto,
   ContraDto,
   OfficeCashEntriesQueryDto,
-  OfficeCashVouchersQueryDto,
-  PettyVouchersQueryDto,
   RaisePettyDto,
   RejectPettyDto,
   ReverseVoucherDto,
@@ -25,6 +23,7 @@ import { CurrentUser, RequestUser } from '../../common/decorators/current-user.d
 import { CompanyId } from '../../common/decorators/company-id.decorator';
 import { PERMISSIONS } from '../../common/constants/permissions.constant';
 import { SafeIdPipe } from '../../common/pipes/safe-id.pipe';
+import { WithdrawTallyRequestDto } from '../../common/dto/tally-request.dto';
 
 @ApiTags('Office Cash')
 @ApiBearerAuth()
@@ -46,23 +45,14 @@ export class OfficeCashController {
     return this.officeCash.entries(companyId, query);
   }
 
-  // Every voucher of a kind, by page or cursor: the ones older than the overview's latest 100
-  @Get('petty')
-  @RequirePermissions(PERMISSIONS.OFFICE_CASH_VIEW)
-  pettyVouchers(@CompanyId() companyId: string, @Query() query: PettyVouchersQueryDto) {
-    return this.officeCash.pettyVouchers(companyId, query);
-  }
+  // GET /office-cash/petty, /cash-to-md and /contra, every voucher of a kind by page, were removed in 0.2.0 step 5-13 (API-CLEANUP
+  // section 4, D2-51): the web reads the overview and /entries; the badge's waiting count stays
 
-  @Get('cash-to-md')
+  // The petty vouchers awaiting approval, for the menu's badge: { count, capped }, counted to 1,000 at most (0.2.0)
+  @Get('petty/waiting-count')
   @RequirePermissions(PERMISSIONS.OFFICE_CASH_VIEW)
-  mdVouchers(@CompanyId() companyId: string, @Query() query: OfficeCashVouchersQueryDto) {
-    return this.officeCash.mdVouchers(companyId, query);
-  }
-
-  @Get('contra')
-  @RequirePermissions(PERMISSIONS.OFFICE_CASH_VIEW)
-  contraVouchers(@CompanyId() companyId: string, @Query() query: OfficeCashVouchersQueryDto) {
-    return this.officeCash.contraVouchers(companyId, query);
+  pettyWaitingCount(@CompanyId() companyId: string) {
+    return this.officeCash.pettyWaitingCount(companyId);
   }
 
   // What the voucher forms choose from, so whoever can raise one can read it
@@ -140,6 +130,14 @@ export class OfficeCashController {
   @RequirePermissions(PERMISSIONS.OFFICE_CASH_REVERSE)
   reverse(@CurrentUser() user: RequestUser, @CompanyId() companyId: string, @Param('id', SafeIdPipe) id: string, @Body() dto: ReverseVoucherDto) {
     return this.officeCash.reverse(companyId, user, id, dto);
+  }
+
+  // 0.2.0 piece 13a: takes back a reversal that waits for Tally and was not sent (409 TALLY_REQUEST_SENT, 503 TALLY_STATE_UNAVAILABLE)
+  @Post(':id/tally-request/withdraw')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(PERMISSIONS.OFFICE_CASH_REVERSE)
+  withdrawTallyRequest(@CurrentUser() user: RequestUser, @CompanyId() companyId: string, @Param('id', SafeIdPipe) id: string, @Body() dto: WithdrawTallyRequestDto) {
+    return this.officeCash.withdrawRequest(companyId, user, id, dto);
   }
 
   @Put('banks')

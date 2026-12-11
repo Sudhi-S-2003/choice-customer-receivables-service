@@ -6,7 +6,7 @@ import { buildPaginatedResponse, PaginationQueryDto } from '../../common/dto/pag
 import { RequestUser } from '../../common/decorators/current-user.decorator';
 import { CsvCell, parseCsv, toCsv } from '../../common/utils/csv.util';
 import { documentNumberYear } from '../../common/utils/document-sequence.util';
-import { addDays, businessDateOf, businessToday, formatBusinessDate, fromDbDate, isRealDate, toDbDate } from '../../common/utils/date.util';
+import { addDays, businessDateOf, businessToday, formatBusinessDate, isRealDate, toDbDate } from '../../common/utils/date.util';
 import { formatInr, toNumber, ZERO } from '../../common/utils/money.util';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { maskBankName } from '../../common/utils/mask.util';
@@ -34,8 +34,6 @@ const MAX_OPENING_ROWS = 20_000;
 const MAX_REF_LENGTH = 100; // Far above any real bill number; a unique index cannot hold an arbitrarily long one
 const MAX_ACCOUNT_LENGTH = 200;
 const MAX_AMOUNT = new Prisma.Decimal('9999999999.99'); // amount is Decimal(12, 2)
-const MAX_IMPORTS_RETURNED = 200;
-const MAX_CASH_BANK_ACCOUNTS = 500;
 const MAX_ROW_ERRORS_RETURNED = 50;
 const POST_TIMEOUT_MS = 120_000; // A full opening file writes thousands of rows in one transaction
 
@@ -203,7 +201,10 @@ export class OpeningService {
         for (const e of earlier) shift(e.customerId, (e._sum.pending ?? ZERO).negated());
         for (const l of parsed.lines) shift(l.customerId, l.amount);
 
-        const credited = await tx.creditNoteAllocation.count({ where: { bill: { companyId, opening: true } } });
+        // A set-off waiting for Tally (0.2.0 piece 13a) holds its bills too
+        const credited =
+          (await tx.creditNoteAllocation.count({ where: { bill: { companyId, opening: true } } })) +
+          (await tx.creditNoteRequestedAllocation.count({ where: { bill: { companyId, opening: true } } }));
         if (credited > 0) {
           throw new ConflictException({ error: ERROR_CODES.OPENING_BLOCKED, message: 'A credit note was already set against an opening bill, so the opening bills can no longer be replaced.' });
         }
@@ -263,40 +264,6 @@ export class OpeningService {
       },
       { timeout: POST_TIMEOUT_MS },
     );
-  }
-
-  /** What this service holds now. inventory-godown-service composes the whole answer from the contract views. */
-  async status(companyId: string) {
-    const [state, bills, cashBank, imports] = await Promise.all([
-      this.prisma.openingBalanceState.findUnique({ where: { companyId } }),
-      this.prisma.customerBill.aggregate({ where: { companyId, opening: true }, _count: { _all: true }, _sum: { amount: true } }),
-      this.prisma.cashBankOpening.findMany({ where: { companyId }, orderBy: [{ account: 'asc' }, { id: 'asc' }], take: MAX_CASH_BANK_ACCOUNTS }),
-      this.prisma.openingImportLog.findMany({
-        where: { companyId },
-        orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
-        take: MAX_IMPORTS_RETURNED,
-      }),
-    ]);
-    return {
-      companyId,
-      goLiveAt: state?.goLiveAt?.toISOString() ?? null,
-      goLiveBy: state?.goLiveBy ?? null,
-      counts: {
-        CUSTOMER_BILLS: { entries: bills._count._all, total: toNumber(bills._sum.amount) },
-        CASH_BANK: { entries: cashBank.length, total: toNumber(cashBank.reduce((acc, c) => acc.plus(c.amount), ZERO)) },
-      },
-      cashBank: cashBank.map((c) => ({ account: c.account, kind: c.kind, amount: toNumber(c.amount), asOf: fromDbDate(c.asOf) })),
-      imports: imports.map((i) => ({
-        id: i.id,
-        kind: i.kind,
-        label: LABEL[i.kind as OpeningKind] ?? i.kind,
-        rows: i.rowCount,
-        total: toNumber(i.total),
-        replaced: i.replaced,
-        at: i.createdAt.toISOString(),
-        by: i.createdBy,
-      })),
-    };
   }
 
   /** Go-live for this service's kinds: no more imports. Permanent. Calling it again changes nothing. */
@@ -592,7 +559,7 @@ export class OpeningService {
         FROM customer_bills
        WHERE "companyId" = ${companyId}
          AND NOT opening
-         AND "customerId" = ANY(${ids}::text[])
+         AND "customerId" = ANY(${ids}::uuid[])
          AND lower(trim(regexp_replace(ref, '\\s+', ' ', 'g'))) = ANY(${keys}::text[])`, MAX_BINDS);
     return new Set(rows.map((r) => `${r.customerId}|${r.ref}`));
   }

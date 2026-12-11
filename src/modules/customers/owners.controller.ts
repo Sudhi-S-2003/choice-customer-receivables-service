@@ -1,4 +1,5 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Param, Post, Put, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, HttpStatus, Param, Post, Put, Query, Res, UseGuards } from '@nestjs/common';
+import { FastifyReply } from 'fastify';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { OwnersService } from './owners.service';
 import { CreateOwnerDto, LinkOwnerStaffDto, ListOwnersQueryDto, OwnerStatusDto, UpdateOwnerDto } from './dto/customer.dto';
@@ -16,6 +17,15 @@ import { SafeIdPipe } from '../../common/pipes/safe-id.pipe';
 @UseGuards(JwtAuthGuard, PermissionsGuard)
 export class OwnersController {
   constructor(private readonly ownersService: OwnersService) {}
+
+  // "Receivables by collection owner" as a CSV: every owner with the list's totals, then Unassigned (0.2.0 9c: the web built it
+  // from the pages it had). A static path, ahead of the :id routes
+  @Get('export.csv')
+  @RequirePermissions(PERMISSIONS.CUSTOMER_READ)
+  async exportOwners(@CompanyId() companyId: string, @Res() reply: FastifyReply) {
+    const file = await this.ownersService.exportCsv(companyId);
+    reply.header('Content-Type', 'text/csv; charset=utf-8').header('Content-Disposition', `attachment; filename="${file.fileName}"`).header('Cache-Control', 'private, no-store').send(file.csv);
+  }
 
   // Collection owners of the company with customer counts and receivables totals (paginated)
   @Get()

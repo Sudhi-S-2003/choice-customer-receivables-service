@@ -1,6 +1,6 @@
 import { Injectable, NotFoundException, ConflictException, BadRequestException, ForbiddenException } from '@nestjs/common';
 import { ChannelSource, CollectionOwner, Customer, CustomerBill, CustomerChannel, Prisma } from '@prisma/client';
-import { OrderReaderService } from '../../infrastructure/readers/order-reader.service';
+import { CustomerInvoice, OrderReaderService } from '../../infrastructure/readers/order-reader.service';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import {
   SearchCustomersQueryDto,
@@ -10,6 +10,7 @@ import {
   UpdateCustomerChannelDto,
   AssignCustomerOwnerDto,
   CustomerLedgerQueryDto,
+  CustomerOpenBillsQueryDto,
   TallyGroupSyncedDto,
   UpdateCreditTermsDto,
   UpdateShelfLifeDto,
@@ -20,7 +21,7 @@ import {
 import { boundedList } from '../../common/dto/bounded-list';
 import { assertCursorValue, assertSortServed, rawPage } from '../../common/dto/list-plan';
 import { dateRange, dbDateRange, escapeLike, searchAcross } from '../../common/dto/list-query';
-import { cursorPage, decodeCursor } from '../../common/dto/cursor';
+import { cursorPage, decodeCursor, encodeCursor } from '../../common/dto/cursor';
 import { cursorInstant } from '../../common/dto/cursor-instant';
 import {
   CASH_CUSTOMER_TERMS,
@@ -40,13 +41,14 @@ import { CreditCycle, cycleChange, cycleColumn, cycleOf, cycleWords, normaliseCy
 
 /** Customer e-mail is stored and compared lower-cased, as the demo; the DTOs do it too, this covers any other caller. */
 const emailOf = <T extends string | null | undefined>(email: T): T => (typeof email === 'string' ? (email.trim().toLowerCase() as T) : email);
-import { agedOpen, BillFacts, CreditStandingService, OpenBills, standingOf } from './credit-standing.service';
+import { ageBills, agedOpen, BillFacts, CreditStandingService, MAX_BILLS_OF_ONE, MOST_OVERDUE_SHOWN, OpenBills, standingOf } from './credit-standing.service';
 import { ageBucket, daysOverdue } from './ageing.util';
 import { lockOwnerForAssignment } from './owners.service';
 import { requestPrices } from './customer-price-work';
 import { InventoryReaderService } from '../../infrastructure/readers/inventory-reader.service';
 import { CreditRules } from '../../infrastructure/readers/compliance-settings-reader.service';
 import { formatInr, toNumber, ZERO } from '../../common/utils/money.util';
+import { billText, invoiceText } from '../../common/utils/voucher-number.util';
 import { BUSINESS_ZONE, businessToday, fromDbDate, toDbDate } from '../../common/utils/date.util';
 
 type CustomerWithOwner = Customer & { owner?: CollectionOwner | null };
@@ -55,6 +57,7 @@ type CustomerWithOwner = Customer & { owner?: CollectionOwner | null };
 type OpenBillRow = Pick<CustomerBill, 'id' | 'ref' | 'opening' | 'billDate' | 'dueDate' | 'amount' | 'pending' | 'orderId'>;
 // Notes with credit still on one customer's account
 const MAX_OPEN_CREDITS = 500;
+type OpenCredit = { id: string; cnNo: string | null; issuedAt: Date | null; total: Prisma.Decimal; onAccount: Prisma.Decimal };
 
 // --- Running ledger (GET /customers/:id/ledger) -------------------------------------------------------------------------
 
@@ -72,19 +75,23 @@ const byteOrder = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 const compareLedger = (a: LedgerMove, b: LedgerMove) => a.at.getTime() - b.at.getTime() || byteOrder(a.kind, b.kind) || byteOrder(a.id, b.id);
 
 /**
- * The cursor carries the last row's at and "<kind>:<id>". A kind never holds a colon, so the first one splits them. It holds
- * the order it was made for: an oldest-first cursor sent with entriesOrder=desc is refused, and the other way round.
+ * The cursor carries the last row's at and "<kind>:<id>=<balance>": the balance the next page starts from (0.2.0 Q2), as office cash's
+ * book carries it. A kind never holds a colon, so the first one splits them; an id never holds "=". A cursor without the balance (made
+ * by hand) still works: its page sums what moved after it. It holds the order it was made for: an oldest-first cursor sent with
+ * entriesOrder=desc is refused, and the other way round.
  */
-function decodeLedgerCursor(cursor: string, order: 'asc' | 'desc'): LedgerMove {
+function decodeLedgerCursor(cursor: string, order: 'asc' | 'desc'): { move: LedgerMove; balance?: Prisma.Decimal } {
   const position = decodeCursor(cursor, LEDGER_CURSOR_SORT, order);
-  const split = position.id.indexOf(':');
-  const kind = split > 0 ? position.id.slice(0, split) : '';
-  const id = position.id.slice(split + 1);
+  const carried = /^(.+)=(-?\d{1,12}\.\d{2})$/.exec(position.id);
+  const text = carried ? carried[1] : position.id;
+  const split = text.indexOf(':');
+  const kind = split > 0 ? text.slice(0, split) : '';
+  const id = text.slice(split + 1);
   const at = cursorInstant(position.value);
-  if (!at || !LEDGER_KINDS.includes(kind) || !id) {
+  if (!at || !LEDGER_KINDS.includes(kind) || !id || id.includes('=')) {
     throw new BadRequestException({ error: 'INVALID_CURSOR', message: 'The cursor is not valid' });
   }
-  return { at, kind, id };
+  return { move: { at, kind, id }, ...(carried ? { balance: new Prisma.Decimal(carried[2]) } : {}) };
 }
 
 /**
@@ -106,24 +113,35 @@ interface MoveSource {
 function ledgerSources(companyId: string, customerId: string): MoveSource[] {
   // A book's notes by issue time, and every issued and every reversed note in its sweep's order, would give a page its order too, and be
   // walked through the other customers' notes. Those conditions said with IS TRUE, they are no way to it
-  const note = Prisma.sql`credit_notes n WHERE n."customerId" = ${customerId} AND (n."companyId" = ${companyId}) IS TRUE AND n.status IN ('ISSUED', 'REVERSED') AND (n."issuedAt" IS NOT NULL) IS TRUE`;
+  const note = Prisma.sql`credit_notes n WHERE n."customerId" = ${customerId}::uuid AND (n."companyId" = ${companyId}) IS TRUE AND n.status IN ('ISSUED', 'REVERSED') AND (n."issuedAt" IS NOT NULL) IS TRUE`;
   const issued = { customer: Prisma.sql`n."customerId"`, at: Prisma.sql`n."issuedAt"` };
   const reversed = Prisma.sql`${note} AND (n."reversedAt" IS NOT NULL) IS TRUE`;
   const reversal = { customer: Prisma.sql`n."customerId"`, at: Prisma.sql`n."reversedAt"` };
   return [
+  // Every id as text: the arms are one UNION, and a refund or reversal row adds a suffix to its note's id; text compared byte by byte (COLLATE "C") keeps the uuid order
     {
       // As its partial index says it (IS TRUE): the index on "orderId" cannot serve that, and read every book's opening bills for one customer's
-      from: Prisma.sql`customer_bills b WHERE b."customerId" = ${customerId} AND (b."orderId" IS NULL) IS TRUE`,
+      from: Prisma.sql`customer_bills b WHERE b."customerId" = ${customerId}::uuid AND (b."orderId" IS NULL) IS TRUE`,
       at: Prisma.sql`COALESCE(b."billedAt", b."billDate"::timestamp AT TIME ZONE ${BUSINESS_ZONE}::text)`,
       kind: 'OPENING_BILL',
-      id: Prisma.sql`b.id`,
+      id: Prisma.sql`b.id::text`,
       amount: Prisma.sql`b.amount`,
     },
-    { from: Prisma.sql`receipts r WHERE r."companyId" = ${companyId} AND r."customerId" = ${customerId}`, at: Prisma.sql`r."createdAt"`, kind: 'RECEIPT', id: Prisma.sql`r.id`, amount: Prisma.sql`-r.total` },
-    { from: Prisma.sql`${note} AND n."refundCash"`, ...issued, kind: 'CASH_REFUND', id: Prisma.sql`n.id || ':refund'`, amount: Prisma.sql`n.total` },
-    { from: note, ...issued, kind: 'CREDIT_NOTE', id: Prisma.sql`n.id`, amount: Prisma.sql`-n.total` },
-    { from: reversed, ...reversal, kind: 'CREDIT_NOTE', id: Prisma.sql`n.id || ':reversal'`, amount: Prisma.sql`n.total` },
-    { from: Prisma.sql`${reversed} AND n."refundCash"`, ...reversal, kind: 'CASH_REFUND', id: Prisma.sql`n.id || ':refund-reversal'`, amount: Prisma.sql`-n.total` },
+    { from: Prisma.sql`receipts r WHERE r."companyId" = ${companyId} AND r."customerId" = ${customerId}::uuid`, at: Prisma.sql`r."createdAt"`, kind: 'RECEIPT', id: Prisma.sql`r.id::text`, amount: Prisma.sql`-r.total` },
+    // A reversed receipt (0.2.0 piece 13a) gives back what it took, at its reversal: its partial index by customer and reversal
+    // (receipts_customerId_reversedAt_idx), the book and the condition said with IS TRUE so no other index is taken for it
+    {
+      from: Prisma.sql`receipts r WHERE r."customerId" = ${customerId}::uuid AND (r."companyId" = ${companyId}) IS TRUE AND (r."reversedAt" IS NOT NULL) IS TRUE`,
+      customer: Prisma.sql`r."customerId"`,
+      at: Prisma.sql`r."reversedAt"`,
+      kind: 'RECEIPT',
+      id: Prisma.sql`r.id::text || ':reversal'`,
+      amount: Prisma.sql`r.total`,
+    },
+    { from: Prisma.sql`${note} AND n."refundCash"`, ...issued, kind: 'CASH_REFUND', id: Prisma.sql`n.id::text || ':refund'`, amount: Prisma.sql`n.total` },
+    { from: note, ...issued, kind: 'CREDIT_NOTE', id: Prisma.sql`n.id::text`, amount: Prisma.sql`-n.total` },
+    { from: reversed, ...reversal, kind: 'CREDIT_NOTE', id: Prisma.sql`n.id::text || ':reversal'`, amount: Prisma.sql`n.total` },
+    { from: Prisma.sql`${reversed} AND n."refundCash"`, ...reversal, kind: 'CASH_REFUND', id: Prisma.sql`n.id::text || ':refund-reversal'`, amount: Prisma.sql`-n.total` },
   ];
 }
 
@@ -138,7 +156,7 @@ type LedgerBound = { op: '>' | '>=' | '<' | '<='; at: Date; position?: LedgerMov
 function boundOf(source: MoveSource, customerId: string, bound: LedgerBound): Prisma.Sql {
   const moment = Prisma.sql`${bound.at.toISOString()}::timestamptz`;
   const edge = (op: LedgerBound['op']) =>
-    source.customer ? Prisma.sql`(${source.customer}, ${source.at}) ${Prisma.raw(op)} (${customerId}::text, ${moment})` : Prisma.sql`${source.at} ${Prisma.raw(op)} ${moment}`;
+    source.customer ? Prisma.sql`(${source.customer}, ${source.at}) ${Prisma.raw(op)} (${customerId}::uuid, ${moment})` : Prisma.sql`${source.at} ${Prisma.raw(op)} ${moment}`;
   const forward = bound.op[0] === '>';
   if (!bound.position) return edge(bound.op);
   const { kind, id } = bound.position;
@@ -199,8 +217,10 @@ export class CustomersService {
     if (query.sisterCompany) {
       where.sisterCompany = query.sisterCompany;
     }
-    // Deactivated customers (M3) only when asked for: served by [companyId, active, name, id]
-    if (!query.includeInactive) where.active = true;
+    // Deactivated customers (M3) only when asked for: served by [companyId, active, name, id]. Asked for by id (B2), every one of them is
+    // (a name must show for an old record): the primary key finds them, 100 at most
+    if (query.ids) where.id = { in: query.ids };
+    else if (!query.includeInactive) where.active = true;
     // Every word of the search must appear in one of the fields
     const words = query.search?.split(/\s+/).filter(Boolean) ?? [];
     if (words.length > 0) where.AND = words.map((w) => ({ OR: searchAcross(w, ['name', 'code', 'phone', 'gstin', 'area']) }));
@@ -209,7 +229,8 @@ export class CustomersService {
     const sortOrder = query.sortOrder ?? (query.sortBy ? 'desc' : 'asc');
     // At most one customer is a sister company's ledger, so that filter goes with any order
     const named = { set: true, sorts: ['name'] };
-    assertSortServed(sortBy, {
+    // By id, at most 100 rows are sorted, whatever the order
+    if (!query.ids) assertSortServed(sortBy, {
       customerType: { ...named, set: !!query.customerType },
       channel: { ...named, set: !!query.channel },
       ownerId: { ...named, set: !!query.ownerId },
@@ -223,15 +244,15 @@ export class CustomersService {
       (args) => this.prisma.customer.count(args),
     );
 
-    const [overdue, rules] = await Promise.all([this.creditStanding.loadOpenBills(customers.map((c) => c.id)), this.creditStanding.rules(companyId)]);
-    const items = customers.map((c) => this.toCustomerView(c, overdue, rules));
+    const [overdue, rules] = await Promise.all([this.creditStanding.loadOpenBills(customers.map((c) => c.id)), this.creditStanding.displayRules(companyId)]);
+    const items = customers.map((c) => this.toCustomerView(c, overdue, rules, true));
 
     return { items, pagination, nextCursor };
   }
 
   async getCustomer(companyId: string, id: string) {
     const customer = await this.findOrThrow(companyId, id);
-    const [overdue, rules] = await Promise.all([this.creditStanding.loadOpenBills([id]), this.creditStanding.rules(companyId)]);
+    const [overdue, rules] = await Promise.all([this.creditStanding.loadOpenBills([id], this.prisma, MOST_OVERDUE_SHOWN), this.creditStanding.displayRules(companyId)]);
     return this.toCustomerView(customer, overdue, rules);
   }
 
@@ -258,7 +279,7 @@ export class CustomersService {
         if (await tx.customer.findUnique({ where: { companyId_code: { companyId, code } }, select: { id: true } })) throw this.codeExists(code);
         return this.insertCustomer(tx, user, companyId, code, fields, 'added', cycle, channel);
       });
-      return this.toCustomerView(customer, new Map(), await this.creditStanding.rules(companyId));
+      return this.toCustomerView(customer, new Map(), await this.creditStanding.displayRules(companyId));
     } catch (err) {
       // Two people adding the same code at once: the unique key decides
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') throw this.codeExists(code);
@@ -351,7 +372,7 @@ export class CustomersService {
       return row;
     });
 
-    const [overdue, rules] = await Promise.all([this.creditStanding.loadOpenBills([id]), this.creditStanding.rules(companyId)]);
+    const [overdue, rules] = await Promise.all([this.creditStanding.loadOpenBills([id], this.prisma, MOST_OVERDUE_SHOWN), this.creditStanding.displayRules(companyId)]);
     return this.toCustomerView(customer, overdue, rules);
   }
 
@@ -421,7 +442,7 @@ export class CustomersService {
       throw new BadRequestException({ error: ERROR_CODES.NO_CHANGES, message: 'Send the new credit days, credit cycle or credit limit, with the reason.' });
     }
     const customer = await this.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM customers WHERE id = ${id} AND "companyId" = ${companyId} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM customers WHERE id = ${id}::uuid AND "companyId" = ${companyId} FOR UPDATE`;
       const current = await this.findOrThrow(companyId, id, tx);
       if (current.sisterCompany) throw this.sisterTerms(current);
       const before = { creditDays: current.creditDays, creditCycle: cycleOf(current.creditCycle), creditLimit: Number(current.creditLimit) };
@@ -439,7 +460,7 @@ export class CustomersService {
         include: { owner: true },
       });
       // The literal pending > 0 lets the partial index customer_bills_customerId_open_idx serve it
-      const [{ open }] = await tx.$queryRaw<{ open: number }[]>`SELECT COUNT(*)::int AS open FROM customer_bills WHERE "customerId" = ${id} AND pending > 0`;
+      const [{ open }] = await tx.$queryRaw<{ open: number }[]>`SELECT COUNT(*)::int AS open FROM customer_bills WHERE "customerId" = ${id}::uuid AND pending > 0`;
       const kept = Number(open) > 0 ? ` (${countOf(open, 'open bill')} ${plural(open, 'keeps its due date', 'keep their due dates')})` : '';
       await tx.customerAuditLog.create({
         data: {
@@ -455,7 +476,7 @@ export class CustomersService {
       return row;
     });
 
-    const [overdue, rules] = await Promise.all([this.creditStanding.loadOpenBills([id]), this.creditStanding.rules(companyId)]);
+    const [overdue, rules] = await Promise.all([this.creditStanding.loadOpenBills([id], this.prisma, MOST_OVERDUE_SHOWN), this.creditStanding.displayRules(companyId)]);
     return this.toCustomerView(customer, overdue, rules);
   }
 
@@ -467,7 +488,7 @@ export class CustomersService {
    */
   async updateShelfLife(user: RequestUser, companyId: string, id: string, dto: UpdateShelfLifeDto) {
     const customer = await this.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM customers WHERE id = ${id} AND "companyId" = ${companyId} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM customers WHERE id = ${id}::uuid AND "companyId" = ${companyId} FOR UPDATE`;
       const current = await this.findOrThrow(companyId, id, tx);
       if (current.sisterCompany) {
         throw new BadRequestException({
@@ -493,7 +514,7 @@ export class CustomersService {
       return row;
     });
 
-    const [overdue, rules] = await Promise.all([this.creditStanding.loadOpenBills([id]), this.creditStanding.rules(companyId)]);
+    const [overdue, rules] = await Promise.all([this.creditStanding.loadOpenBills([id], this.prisma, MOST_OVERDUE_SHOWN), this.creditStanding.displayRules(companyId)]);
     return this.toCustomerView(customer, overdue, rules);
   }
 
@@ -513,7 +534,7 @@ export class CustomersService {
       });
     }
 
-    const [overdue, rules] = await Promise.all([this.creditStanding.loadOpenBills([id]), this.creditStanding.rules(companyId)]);
+    const [overdue, rules] = await Promise.all([this.creditStanding.loadOpenBills([id], this.prisma, MOST_OVERDUE_SHOWN), this.creditStanding.displayRules(companyId)]);
     return this.toCustomerView(customer, overdue, rules);
   }
 
@@ -566,10 +587,10 @@ export class CustomersService {
     const retired = levels.filter((l) => !l.active).map((l) => l.code);
     if (!retired.length) return;
     const [use] = await tx.$queryRaw<{ code: string }[]>`
-      SELECT "priceLevelCode" AS code FROM customers WHERE id = ${current.id} AND "priceLevelCode" = ANY(${retired}::text[])
-      UNION ALL (SELECT "baseLevelCode" FROM customer_price_rules WHERE "companyId" = ${companyId} AND "customerId" = ${current.id} AND active
+      SELECT "priceLevelCode" AS code FROM customers WHERE id = ${current.id}::uuid AND "priceLevelCode" = ANY(${retired}::text[])
+      UNION ALL (SELECT "baseLevelCode" FROM customer_price_rules WHERE "companyId" = ${companyId} AND "customerId" = ${current.id}::uuid AND active
                     AND ("effectiveTo" IS NULL OR "effectiveTo" >= ${businessToday()}::date) AND "baseLevelCode" = ANY(${retired}::text[]) LIMIT 1)
-      UNION ALL (SELECT "baseLevelCode" FROM customer_prices WHERE "companyId" = ${companyId} AND "customerId" = ${current.id} AND kind = 'PERCENT'
+      UNION ALL (SELECT "baseLevelCode" FROM customer_prices WHERE "companyId" = ${companyId} AND "customerId" = ${current.id}::uuid AND kind = 'PERCENT'
                     AND ("effectiveTo" IS NULL OR "effectiveTo" >= ${businessToday()}::date) AND "baseLevelCode" = ANY(${retired}::text[]) LIMIT 1)
       LIMIT 1`;
     if (!use) return;
@@ -596,7 +617,7 @@ export class CustomersService {
     let customer: CustomerWithOwner;
     try {
       customer = await this.prisma.$transaction(async (tx) => {
-        await tx.$queryRaw`SELECT id FROM customers WHERE id = ${id} AND "companyId" = ${companyId} FOR UPDATE`;
+        await tx.$queryRaw`SELECT id FROM customers WHERE id = ${id}::uuid AND "companyId" = ${companyId} FOR UPDATE`;
         const current = await this.findOrThrow(companyId, id, tx);
         // The same mark again: nothing to save or audit
         if (current.sisterCompany === sister) return current;
@@ -648,7 +669,7 @@ export class CustomersService {
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') throw this.sisterTaken(sister, null);
       throw err;
     }
-    const [overdue, rules] = await Promise.all([this.creditStanding.loadOpenBills([id]), this.creditStanding.rules(companyId)]);
+    const [overdue, rules] = await Promise.all([this.creditStanding.loadOpenBills([id], this.prisma, MOST_OVERDUE_SHOWN), this.creditStanding.displayRules(companyId)]);
     return this.toCustomerView(customer, overdue, rules);
   }
 
@@ -767,7 +788,7 @@ export class CustomersService {
       });
     }
 
-    const [overdue, rules] = await Promise.all([this.creditStanding.loadOpenBills([id]), this.creditStanding.rules(companyId)]);
+    const [overdue, rules] = await Promise.all([this.creditStanding.loadOpenBills([id], this.prisma, MOST_OVERDUE_SHOWN), this.creditStanding.displayRules(companyId)]);
     return this.toCustomerView(updated, overdue, rules);
   }
 
@@ -786,7 +807,7 @@ export class CustomersService {
         const target: CollectionOwner | null = owner;
         const targetGroup = target?.tallyGroup ?? UNASSIGNED_GROUP;
         // Row locks in a fixed order: concurrent assignments of the same customers queue up
-        await tx.$queryRaw`SELECT id FROM customers WHERE id = ANY(${ids}) ORDER BY id FOR UPDATE`;
+        await tx.$queryRaw`SELECT id FROM customers WHERE id = ANY(${ids}::uuid[]) ORDER BY id FOR UPDATE`;
         // Bounded by MAX_BULK_OWNER_CUSTOMERS (DTO)
         const customers = await tx.customer.findMany({
           where: { id: { in: ids }, companyId },
@@ -914,23 +935,14 @@ export class CustomersService {
     });
   }
 
+  /**
+   * The running ledger, a page of entries at a time (0.2.0 A3). The first page (no cursor) carries the summary: the customer with its
+   * most overdue bills, the credit on account, the open bills by age and the invoices awaiting collection. A cursor page carries the
+   * entries and balances only (summaryIncluded false): since step 2a-2 the summary's fields are left out, and its customer, as a list row's,
+   * carries no bills. Every open bill is a page of GET /customers/:id/open-bills.
+   */
   async getLedger(companyId: string, id: string, query: CustomerLedgerQueryDto) {
     const customer = await this.findOrThrow(companyId, id);
-    const { rows: bills, pagination, nextCursor: billsNextCursor } = await this.openBillsPage(id, query);
-
-    const items = bills.map((b) => ({
-      id: b.id,
-      ref: b.ref,
-      opening: b.opening,
-      billDate: fromDbDate(b.billDate),
-      dueDate: fromDbDate(b.dueDate),
-      amount: toNumber(b.amount),
-      pending: toNumber(b.pending),
-      daysOverdue: daysOverdue(b.dueDate),
-      bucket: ageBucket(daysOverdue(b.dueDate)),
-      orderId: b.orderId,
-    }));
-
     const running = await this.runningLedger(companyId, customer, query);
     return {
       customerId: customer.id,
@@ -938,36 +950,54 @@ export class CustomersService {
       creditLimit: toNumber(customer.creditLimit),
       totalOutstanding: toNumber(customer.currentOutstanding),
       ...running,
-      items,
-      pagination,
-      // Continues the open bills: send it as billsCursor, with the same sort and filters
-      billsNextCursor,
     };
   }
 
+  /** GET /customers/:id/open-bills (0.2.0 A3): one page of the customer's open bills, by a page number or the previous page's cursor. */
+  async getOpenBills(companyId: string, id: string, query: CustomerOpenBillsQueryDto) {
+    await this.findOrThrow(companyId, id);
+    const { rows, pagination, nextCursor } = await this.openBillsPage(id, query);
+    const items = rows.map((b) => {
+      const days = daysOverdue(b.dueDate);
+      return {
+        id: b.id,
+        ref: b.ref,
+        opening: b.opening,
+        billDate: fromDbDate(b.billDate),
+        dueDate: fromDbDate(b.dueDate),
+        amount: toNumber(b.amount),
+        pending: toNumber(b.pending),
+        daysOverdue: days,
+        bucket: ageBucket(days),
+        orderId: b.orderId,
+      };
+    });
+    // Continues the open bills: send it as cursor, with the same sort and filters
+    return { items, pagination, nextCursor };
+  }
+
   /**
-   * One page of the customer's open bills, by billsCursor or a shallow page. Raw, with pending > 0 written out: the partial indexes of
+   * One page of the customer's open bills, by cursor or a shallow page. Raw, with pending > 0 written out: the partial indexes of
    * a customer's open bills by due date and by bill date. overdue, from and to, the order and the search are checked within them.
-   * At most one customer's open bills are read (a plan made for the customers at large, who have few, sorts them), which the rest of
-   * this answer reads too.
+   * At most one customer's open bills are read (a plan made for the customers at large, who have few, sorts them).
    */
-  private async openBillsPage(customerId: string, query: CustomerLedgerQueryDto) {
+  private async openBillsPage(customerId: string, query: CustomerOpenBillsQueryDto) {
     const sortBy = query.sortBy ?? 'dueDate';
     const sortOrder = query.sortOrder ?? (query.sortBy ? 'desc' : 'asc');
     const today = businessToday();
     const billDate = dbDateRange(query.from, query.to);
     const parts = [
-      Prisma.sql`b."customerId" = ${customerId} AND b.pending > 0`,
+      Prisma.sql`b."customerId" = ${customerId}::uuid AND b.pending > 0`,
       // dueDate is a DATE: overdue means due before today's business date; a bill due today is not overdue
       ...(query.overdue === undefined ? [] : [query.overdue ? Prisma.sql`b."dueDate" < ${today}::date` : Prisma.sql`b."dueDate" >= ${today}::date`]),
       ...(billDate?.gte ? [Prisma.sql`b."billDate" >= ${fromDbDate(billDate.gte)}::date`] : []),
       ...(billDate?.lte ? [Prisma.sql`b."billDate" <= ${fromDbDate(billDate.lte)}::date`] : []),
-      ...(query.orderId ? [Prisma.sql`b."orderId" = ${query.orderId}`] : []),
+      ...(query.orderId ? [Prisma.sql`b."orderId" = ${query.orderId}::uuid`] : []),
       ...(query.search ? [Prisma.sql`b.ref ILIKE ${`%${escapeLike(query.search)}%`}`] : []),
     ];
     return rawPage<OpenBillRow>(
       this.prisma,
-      { page: query.page, limit: query.limit, skip: query.skip, cursor: query.billsCursor },
+      { page: query.page, limit: query.limit, skip: query.skip, cursor: query.cursor },
       {
         from: Prisma.sql`customer_bills b`,
         where: Prisma.join(parts, ' AND '),
@@ -995,21 +1025,26 @@ export class CustomersService {
    * posts the opposite rows, and the note keeps its number.
    *
    * One page of entries at a time (AGENT.md §3.3), in the order (at, kind, id): the rows after the cursor, or from `from`,
-   * and before the end of `to`, limit + 1 from each source, merged. The page starts from openingBalance, a SUM of everything
-   * before it: that reads one side of the customer's history (its receipts, notes, opening bills and invoices), as no balance is
-   * stored. closingBalance is currentOutstanding.
+   * and before the end of `to`, limit + 1 from each source, merged. entriesOrder=desc reads the same rows newest first: the rows
+   * before the cursor (or before the end of `to`) and from `from`. Every row shows the balance after it, and openingBalance is the
+   * balance before the page's oldest entry, in either order. closingBalance is currentOutstanding.
    *
-   * entriesOrder=desc reads the same rows newest first: the rows before the cursor (or before the end of `to`) and from
-   * `from`. The newest row's balance is the SUM of everything up to that bound, and each older row's balance is the one above
-   * it less that row's movement, so every row still shows the balance after it. openingBalance stays the balance before the
-   * page's oldest entry, in either order.
+   * No balance is a sum of the customer's history (0.2.0 Q2). The ledger's total is currentOutstanding, so a balance is currentOutstanding
+   * less what moved after it, which reads the moves from that point to today only:
+   * - a cursor page starts from the balance its cursor carries (as office cash's book does): oldest first the balance after the previous
+   *   page's last row, newest first the balance before the previous page's oldest row;
+   * - the first page oldest first starts from 0 (before the first move) or, with `from`, currentOutstanding less the moves from `from` on;
+   * - the first page newest first starts from currentOutstanding or, with `to`, currentOutstanding less the moves after the end of `to`;
+   * - a cursor without a balance (made by hand) starts from currentOutstanding less the moves after its position.
    */
   private async runningLedger(companyId: string, customer: CustomerWithOwner, query: CustomerLedgerQueryDto) {
     const limit = query.limit;
     const order = query.entriesOrder ?? 'asc';
     const newestFirst = order === 'desc';
+    const firstPage = query.cursor === undefined;
     const range = dateRange(query.from, query.to);
-    const position = query.cursor !== undefined ? decodeLedgerCursor(query.cursor, order) : undefined;
+    const cursor = query.cursor !== undefined ? decodeLedgerCursor(query.cursor, order) : undefined;
+    const position = cursor?.move;
     const after = newestFirst ? undefined : position;
     const from = after ? undefined : range?.gte;
     // Newest first, the cursor is the upper bound and replaces the end of `to`, which the first page already applied
@@ -1019,29 +1054,44 @@ export class CustomersService {
     const end: LedgerBound | null = beforeAt ? { op: '<', at: beforeAt.at, position: beforeAt } : before ? { op: '<', at: before } : null;
     const bounds = [start, end].flatMap((b) => b ?? []);
 
-    // The customer-side SUM a balance starts from: oldest first, everything before the page; newest first, everything up to
-    // the page's upper bound, which is the balance after its newest row
-    const movedUpTo = newestFirst ? true : !!(after || from);
-    const movedBound: LedgerBound | null = newestFirst ? end : after ? { op: '<=', at: after.at, position: after } : from ? { op: '<', at: from } : null;
-    const invoicedUpTo = newestFirst ? (beforeAt ? { beforePosition: beforeAt } : before ? { before } : { everything: true }) : { position: after, before: from };
+    // What moved after the balance the page starts from (oldest first, the balance before its first row; newest first, the balance after
+    // its newest row): nothing to read with a carried balance, from the very start, or newest first with no end
+    const later: { bound: LedgerBound; invoices: { atOrAfter?: LedgerMove; after?: LedgerMove; from?: Date } } | null =
+      cursor?.balance !== undefined
+        ? null
+        : newestFirst
+          ? beforeAt
+            ? { bound: { op: '>=', at: beforeAt.at, position: beforeAt }, invoices: { atOrAfter: beforeAt } }
+            : before
+              ? { bound: { op: '>=', at: before }, invoices: { from: before } }
+              : null
+          : after
+            ? { bound: { op: '>', at: after.at, position: after }, invoices: { after } }
+            : from
+              ? { bound: { op: '>=', at: from }, invoices: { from } }
+              : null;
+    const noMoves: { total: Prisma.Decimal | null }[] = [{ total: null }];
 
-    const [moves, invoices, movedBefore, invoicedBefore, openMap, rules, credits, unsettled] = await Promise.all([
+    const [moves, invoices, movedLater, invoicedLater, openMap, rules, oldestBills, credits, unsettled] = await Promise.all([
       this.prisma.$queryRaw<LedgerMove[]>(ledgerPage(companyId, customer.id, bounds, newestFirst, limit + 1)),
       newestFirst
         ? this.orders.ledgerInvoicesNewestFirst(companyId, customer.id, { beforePosition: beforeAt, before, from }, limit + 1)
         : this.orders.ledgerInvoices(companyId, customer.id, { after, from, before }, limit + 1),
-      movedUpTo
-        ? this.prisma.$queryRaw<{ total: Prisma.Decimal | null }[]>(ledgerSum(companyId, customer.id, movedBound))
-        : Promise.resolve([{ total: null }]),
-      this.orders.ledgerInvoicesTotal(companyId, customer.id, invoicedUpTo),
-      this.creditStanding.loadOpenBills([customer.id]),
-      this.creditStanding.rules(companyId),
+      later ? this.prisma.$queryRaw<{ total: Prisma.Decimal | null }[]>(ledgerSum(companyId, customer.id, later.bound)) : Promise.resolve(noMoves),
+      later ? this.orders.ledgerInvoicesLater(companyId, customer.id, later.invoices) : Promise.resolve(new Prisma.Decimal(0)),
+      // The first page's customer shows its most overdue bills (A4); a cursor page's, as a list row, the figures only
+      this.creditStanding.loadOpenBills([customer.id], this.prisma, firstPage ? MOST_OVERDUE_SHOWN : 0),
+      this.creditStanding.displayRules(companyId),
+      // The summary, on the first page only
+      firstPage ? this.creditStanding.oldestOpenBills(customer.id, MAX_BILLS_OF_ONE) : Promise.resolve([] as BillFacts[]),
       // Credit still on the account, note by note, oldest first: the partial index of those notes (its condition written out)
-      this.prisma.$queryRaw<{ id: string; cnNo: string | null; issuedAt: Date | null; total: Prisma.Decimal; onAccount: Prisma.Decimal }[]>`
+      firstPage
+        ? this.prisma.$queryRaw<OpenCredit[]>`
         SELECT id, "cnNo", "issuedAt", total, "onAccount" FROM credit_notes
-         WHERE "companyId" = ${companyId} AND "customerId" = ${customer.id} AND status = 'ISSUED' AND "onAccount" > 0
-         ORDER BY "issuedAt", id LIMIT ${MAX_OPEN_CREDITS}`,
-      this.orders.unsettledInvoices(companyId, customer.id),
+         WHERE "companyId" = ${companyId} AND "customerId" = ${customer.id}::uuid AND status = 'ISSUED' AND "onAccount" > 0
+         ORDER BY "issuedAt", id LIMIT ${MAX_OPEN_CREDITS}`
+        : Promise.resolve([] as OpenCredit[]),
+      firstPage ? this.orders.unsettledInvoices(companyId, customer.id) : Promise.resolve([] as CustomerInvoice[]),
     ]);
 
     // Merge the two sources in the page's order and keep limit + 1, so cursorPage knows whether more follow
@@ -1062,7 +1112,7 @@ export class CustomersService {
     // Details of the page's rows only
     const idsOf = (...kinds: string[]) => page.items.filter((m) => kinds.includes(m.kind)).map((m) => m.rowId);
     const billIds = idsOf('OPENING_BILL');
-    const receiptIds = idsOf('RECEIPT');
+    const receiptIds = [...new Set(idsOf('RECEIPT').map((id) => id.split(':')[0]))];
     const noteIds = [...new Set(idsOf('CREDIT_NOTE', 'CASH_REFUND').map((id) => id.split(':')[0]))];
     const [bills, receipts, notes] = await Promise.all([
       this.prisma.customerBill.findMany({ where: { id: { in: billIds } }, take: limit }),
@@ -1079,7 +1129,7 @@ export class CustomersService {
     const invoiceOf = new Map(invoices.map((o) => [o.orderId, o]));
     const tolerance = new Prisma.Decimal('0.005');
 
-    type Entry = { id: string; date: string; kind: string; ref: string; detail: string; debit: number; credit: number; orderId: string | null; receiptId: string | null; creditNoteId: string | null };
+    type Entry = { id: string; date: string; kind: string; ref: string | null; detail: string; debit: number; credit: number; orderId: string | null; receiptId: string | null; creditNoteId: string | null };
     const rows: Entry[] = [];
     for (const m of page.items) {
       if (m.kind === 'OPENING_BILL') {
@@ -1097,17 +1147,21 @@ export class CustomersService {
               : 'paid at counter';
         rows.push({ id: o.orderId, date: o.invoicedAt.toISOString(), kind: 'INVOICE', ref: o.invoiceNo, detail: `Sales invoice · ${how}`, debit: toNumber(o.grandTotal), credit: 0, orderId: o.orderId, receiptId: null, creditNoteId: null });
       } else if (m.kind === 'RECEIPT') {
-        const r = receiptOf.get(m.rowId);
+        const r = receiptOf.get(m.rowId.split(':')[0]);
         if (!r) continue;
-        const against = r.allocations.length ? r.allocations.map((a) => a.ref).join(', ') : (r.orderId && invoiceNos.get(r.orderId)) || '';
+        if (m.rowId.endsWith(':reversal')) {
+          rows.push({ id: m.rowId, date: m.at.toISOString(), kind: 'RECEIPT', ref: r.receiptNo, detail: `Reversal of the receipt: ${r.reverseReason ?? ''}`, debit: toNumber(r.total), credit: 0, orderId: r.orderId, receiptId: r.id, creditNoteId: null });
+          continue;
+        }
+        const against = r.allocations.length ? r.allocations.map((a) => billText(a.ref)).join(', ') : r.orderId && invoiceNos.has(r.orderId) ? invoiceText(invoiceNos.get(r.orderId)) : '';
         const where = r.context === 'COLLECTION' ? 'Collection' : r.context === 'DELIVERY' ? 'Collected on delivery' : 'Paid at counter';
         rows.push({ id: r.id, date: r.createdAt.toISOString(), kind: 'RECEIPT', ref: r.receiptNo, detail: `${where} · against ${against}`, debit: 0, credit: toNumber(r.total), orderId: r.orderId, receiptId: r.id, creditNoteId: null });
       } else {
         const [noteId, part] = m.rowId.split(':');
         const n = noteOf.get(noteId);
         if (!n) continue;
-        const against = n.invoiceNo ? ` against ${n.invoiceNo}` : ' on account';
-        const row = { ref: n.cnNo as string, orderId: n.orderId, receiptId: null, creditNoteId: n.id, date: m.at.toISOString() };
+        const against = n.invoiceNo || n.orderId ? ` against ${invoiceText(n.invoiceNo)}` : ' on account';
+        const row = { ref: n.cnNo, orderId: n.orderId, receiptId: null, creditNoteId: n.id, date: m.at.toISOString() };
         const total = toNumber(n.total);
         if (part === undefined) rows.push({ ...row, id: n.id, kind: 'CREDIT_NOTE', detail: `Credit note${against}`, debit: 0, credit: total });
         else if (part === 'refund') rows.push({ ...row, id: m.rowId, kind: 'CASH_REFUND', detail: `Cash paid back${against}`, debit: total, credit: 0 });
@@ -1116,7 +1170,10 @@ export class CustomersService {
       }
     }
 
-    const startingSum = new Prisma.Decimal(movedBefore[0]?.total ?? 0).plus(invoicedBefore);
+    // The balance the page starts from: oldest first, the balance before its first row; newest first, the balance after its newest row
+    const outstanding = customer.currentOutstanding;
+    const laterTotal = new Prisma.Decimal(movedLater[0]?.total ?? 0).plus(invoicedLater);
+    const startingSum = cursor?.balance ?? (!newestFirst && !after && !from ? new Prisma.Decimal(0) : outstanding.minus(laterTotal));
     let balance = startingSum;
     const entries = rows.map((r) => {
       if (newestFirst) {
@@ -1128,27 +1185,38 @@ export class CustomersService {
       balance = balance.plus(r.debit).minus(r.credit);
       return { ...r, balance: toNumber(balance) };
     });
-    // The balance before the page's oldest entry: the starting SUM oldest first, what is left after walking back newest first
+    // The balance before the page's oldest entry: the starting balance oldest first, what is left after walking back newest first
     const openingBalance = newestFirst ? balance : startingSum;
+    // The next page starts where this one ends: oldest first from the balance after its last row, newest first from the balance before
+    // its oldest row. Both are where the walk stopped
+    const last = page.items[page.items.length - 1];
+    const nextCursor = page.nextCursor && last ? encodeCursor({ value: last.at.toISOString(), id: `${last.id}=${balance.toFixed(2)}` }, LEDGER_CURSOR_SORT, order) : null;
 
-    const { bills: aged, totals } = agedOpen(openMap.get(customer.id));
-    const openBills = aged.map((b) => ({ ...b, bucket: ageBucket(b.overdueDays) }));
+    const { totals } = agedOpen(openMap.get(customer.id));
+    const openBills = ageBills(oldestBills).map((b) => ({ ...b, bucket: ageBucket(b.overdueDays) }));
     return {
-      customer: this.toCustomerView(customer, openMap, rules),
+      // A cursor page's customer is a list row's: the figures, no bills
+      customer: this.toCustomerView(customer, openMap, rules, !firstPage),
       // The balance before the oldest entry of this page (the first oldest first, the last newest first)
       openingBalance: toNumber(openingBalance),
       entries,
       // The balance today, whatever page or window was asked for
-      closingBalance: toNumber(customer.currentOutstanding),
+      closingBalance: toNumber(outstanding),
       // Continues entries: send it as cursor, with the same entriesOrder, for the next page of the running ledger
-      nextCursor: page.nextCursor,
-      credits: credits.map((n) => ({ id: n.id, cnNo: n.cnNo, issuedAt: n.issuedAt?.toISOString() ?? null, total: toNumber(n.total), onAccount: toNumber(n.onAccount) })),
-      creditOnAccount: toNumber(credits.reduce((acc, n) => acc.plus(n.onAccount), new Prisma.Decimal(0))),
-      // The oldest 1,000 of them at most (MAX_BILLS_OF_ONE), how many there are in all, and what they all come to by age
-      openBills,
-      openBillsTotal: totals.count,
-      buckets: totals.buckets,
-      awaitingCollection: unsettled.map((o) => ({ orderId: o.orderId, invoiceNo: o.invoiceNo, amount: toNumber(o.grandTotal.minus(o.amountReceived).minus(o.creditAmount)), status: o.status })),
+      nextCursor,
+      // True on the first page, which alone carries what follows; a cursor page leaves them out (0.2.0 step 2a-2: the web reads them
+      // from the first page only)
+      summaryIncluded: firstPage,
+      ...(firstPage && {
+        credits: credits.map((n) => ({ id: n.id, cnNo: n.cnNo, issuedAt: n.issuedAt?.toISOString() ?? null, total: toNumber(n.total), onAccount: toNumber(n.onAccount) })),
+        creditOnAccount: toNumber(credits.reduce((acc, n) => acc.plus(n.onAccount), new Prisma.Decimal(0))),
+        // The oldest 1,000 by bill date at most (MAX_BILLS_OF_ONE), how many there are in all, and what they all come to by age. Every one
+        // of them is a page of GET /customers/:id/open-bills
+        openBills,
+        openBillsTotal: totals.count,
+        buckets: totals.buckets,
+        awaitingCollection: unsettled.map((o) => ({ orderId: o.orderId, invoiceNo: o.invoiceNo, amount: toNumber(o.grandTotal.minus(o.amountReceived).minus(o.creditAmount)), status: o.status })),
+      }),
     };
   }
 
@@ -1164,7 +1232,8 @@ export class CustomersService {
     return customer;
   }
 
-  toCustomerView(c: CustomerWithOwner, bills: Map<string, BillFacts[] | OpenBills>, rules: CreditRules) {
+  /** One customer as the screens read it; `listRow` (GET /customers, GET /receivables) leaves the standing's bills out (A1, step 2a-2). */
+  toCustomerView(c: CustomerWithOwner, bills: Map<string, BillFacts[] | OpenBills>, rules: CreditRules, listRow = false) {
     const standing = standingOf(c, bills.get(c.id) ?? [], rules);
     const available = c.creditLimit.minus(c.currentOutstanding);
 
@@ -1210,8 +1279,18 @@ export class CustomersService {
       priceLevelId: c.priceLevelId,
       priceLevelCode: c.priceLevelCode,
       email: c.email,
-      standing,
+      // D2-40: CHOICE_ERP made in the app, TALLY typed in Tally and brought in. No path makes a customer from Tally today: CHOICE_ERP
+      origin: c.origin,
+      // A list row's standing has the figures only: its bills (none read for it) are GET /customers/:id/open-bills
+      standing: listRow ? withoutBills(standing) : standing,
       updatedAt: c.updatedAt.toISOString(),
     };
   }
+}
+
+/** A standing without its bills: a list row's (A1, 0.2.0 step 2a-2; billsTotal still says how many are open). */
+function withoutBills<T extends { bills: unknown }>(standing: T): Omit<T, 'bills'> {
+  const rest: Partial<T> = { ...standing };
+  delete rest.bills;
+  return rest as Omit<T, 'bills'>;
 }

@@ -14,7 +14,9 @@ import { CreditNotesService } from '../src/modules/credit-notes/credit-notes.ser
 import { CreditableInvoicesQueryDto, ListCreditNotesQueryDto } from '../src/modules/credit-notes/dto/credit-note.dto';
 import { CustomerPricesService } from '../src/modules/customers/customer-prices.service';
 import { PriceHistoryQueryDto } from '../src/modules/customers/dto/customer-price.dto';
-import { OfficeCashEntriesQueryDto, OfficeCashVouchersQueryDto, PettyVouchersQueryDto } from '../src/modules/office-cash/dto/office-cash.dto';
+import { CustomersService } from '../src/modules/customers/customers.service';
+import { SearchCustomersQueryDto } from '../src/modules/customers/dto/customer.dto';
+import { OfficeCashEntriesQueryDto } from '../src/modules/office-cash/dto/office-cash.dto';
 import { OfficeCashController } from '../src/modules/office-cash/office-cash.controller';
 import { OfficeCashService } from '../src/modules/office-cash/office-cash.service';
 import { ListReceiptsQueryDto } from '../src/modules/receivables/dto/receivables.dto';
@@ -46,23 +48,14 @@ const of = <T>(type: { prototype: T }, parts: object): T => Object.assign(Object
 const staff = { namesOf: async () => new Map<string, string>() };
 
 async function main() {
-  // Office cash: the vouchers of each kind
+  // Office cash: GET /office-cash/petty, /cash-to-md and /contra are removed (0.2.0 step 5-13, API-CLEANUP section 4, D2-51); the
+  // badge's waiting count stays, for whoever can read office cash
   {
-    const { asked, prisma } = db();
-    const cash = of(OfficeCashService, { prisma, staff });
-    await cash.pettyVouchers('CTL', await q(PettyVouchersQueryDto, { ...NOV, status: 'PAID' }));
-    await cash.pettyVouchers('CTL', await q(PettyVouchersQueryDto, { status: 'PAID,REJECTED' }));
-    await cash.mdVouchers('CTL', await q(OfficeCashVouchersQueryDto, NOV));
-    await cash.contraVouchers('CTL', await q(OfficeCashVouchersQueryDto, {}));
-    assert.deepStrictEqual(asked[0].args.where, { AND: [{ companyId: 'CTL', createdAt: { gte: START, lt: END } }, { status: 'PAID' }] });
-    assert.deepStrictEqual(asked[0].args.orderBy, [{ createdAt: 'desc' }, { id: 'desc' }]);
-    const petty = asked.filter((a) => a.model === 'pettyVoucher' && a.method === 'findMany').slice(1);
-    assert.deepStrictEqual(petty.map((a) => a.args.where.AND[1]), [{ status: 'PAID' }, { status: 'REJECTED' }], 'one range per status');
-    assert.deepStrictEqual(asked.find((a) => a.model === 'mdCashVoucher')!.args.where, { companyId: 'CTL', createdAt: { gte: START, lt: END } });
-    assert.deepStrictEqual(asked.find((a) => a.model === 'contraVoucher')!.args.where, { companyId: 'CTL' });
-    assert.strictEqual(await code(() => cash.mdVouchers('CTL', { page: 1, limit: 25, skip: 0, from: '2026-11-02', to: '2026-11-01' } as any)), 'INVALID_DATE_RANGE');
-    await assert.rejects(q(OfficeCashVouchersQueryDto, { from: '2026-02-30' }));
-    for (const m of ['pettyVouchers', 'mdVouchers', 'contraVouchers']) assert.deepStrictEqual(Reflect.getMetadata(PERMISSIONS_KEY, (OfficeCashController.prototype as any)[m]), [PERMISSIONS.OFFICE_CASH_VIEW]);
+    for (const m of ['pettyVouchers', 'mdVouchers', 'contraVouchers']) {
+      assert.strictEqual((OfficeCashController.prototype as any)[m], undefined, m);
+      assert.strictEqual((OfficeCashService.prototype as any)[m], undefined, m);
+    }
+    assert.deepStrictEqual(Reflect.getMetadata(PERMISSIONS_KEY, OfficeCashController.prototype.pettyWaitingCount), [PERMISSIONS.OFFICE_CASH_VIEW]);
   }
   // The book: it holds 500 now, and 100 more came in than went out after 2 Nov, so it held 400 at the end of that day
   {
@@ -108,7 +101,8 @@ async function main() {
     await list({ search: 'ab_' });
     const no = { receiptNo: { contains: 'ab\\_', mode: 'insensitive' } };
     const branches = asked.filter((a) => a.model === 'receipt' && a.method === 'findMany').map((a) => a.args.where.AND[1]);
-    assert.deepStrictEqual(branches, [{ OR: [no] }, { customerId: 'c1', NOT: [no] }, { customerId: 'c2', NOT: [no] }]);
+    // A matching customer's other receipts keep the unnumbered ones (waiting for Tally's number, 0.2.0 step 4-3): NOT alone would drop a null
+    assert.deepStrictEqual(branches, [{ OR: [no] }, { customerId: 'c1', OR: [{ receiptNo: null }, { NOT: [no] }] }, { customerId: 'c2', OR: [{ receiptNo: null }, { NOT: [no] }] }]);
     customers = Array.from({ length: 21 }, (_, i) => `c${i}`);
     assert.strictEqual(await code(() => list({ search: 'a' })), 'SEARCH_TOO_BROAD');
     await list({ search: 'a', from: '2026-11-01' });
@@ -125,6 +119,20 @@ async function main() {
     assert.match(said[0][0], /ILIKE \$2\) AND customer_id = \$3 AND invoiced_at >= \$4::timestamptz AND invoiced_at < \$5::timestamptz ORDER BY invoiced_at DESC NULLS LAST, order_id DESC LIMIT \$6 OFFSET \$7/);
     assert.deepStrictEqual(said[0][1].slice(0, 3), ['CTL', '%x%', 'c1']);
     assert.strictEqual(await code(async () => notes.invoices('CTL', await q(CreditableInvoicesQueryDto, { from: '2026-11-02', to: '2026-11-01' }))), 'INVALID_DATE_RANGE');
+  }
+  // 0.2.0 B2: GET /customers?ids= — 1 to 100 uuids, comma separated or repeated, with the other filters, deactivated ones included
+  {
+    const U = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+    const { asked, prisma } = db();
+    const customers = of(CustomersService, { prisma, creditStanding: { loadOpenBills: async () => new Map(), displayRules: async () => ({}) } });
+    const search = async (query: object) => customers.searchCustomers('CTL', await q(SearchCustomersQueryDto, query));
+    await search({ ids: `${U(1)},${U(2).toUpperCase()}`, customerType: 'HORECA', sortBy: 'currentOutstanding' });
+    assert.deepStrictEqual(asked[0].args.where, { companyId: 'CTL', customerType: 'HORECA', id: { in: [U(1), U(2)] } }, 'by id: with the filters, no active filter, any order');
+    const repeated = await q(SearchCustomersQueryDto, { ids: [U(3), `${U(3)},${U(4)}`] });
+    assert.deepStrictEqual(repeated.ids, [U(3), U(4)], 'repeated and comma separated, without repeats');
+    for (const ids of ['', 'cust-002', `${U(1)},x`, Array.from({ length: 101 }, (_, i) => U(i)).join(',')]) {
+      assert.strictEqual(await code(() => q(SearchCustomersQueryDto, { ids })), 'INVALID_ID', JSON.stringify(ids).slice(0, 40));
+    }
   }
   // A customer's price history
   {

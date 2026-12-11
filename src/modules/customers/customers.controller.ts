@@ -4,6 +4,7 @@ import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { CustomersService } from './customers.service';
 import { CreditStandingService } from './credit-standing.service';
 import { CustomerImportService } from './customer-import.service';
+import { CustomerHistoryService } from './customer-history.service';
 import { PaginationQueryDto } from '../../common/dto/pagination.dto';
 import {
   SearchCustomersQueryDto,
@@ -14,6 +15,8 @@ import {
   UpdateCustomerChannelDto,
   AssignCustomerOwnerDto,
   CustomerLedgerQueryDto,
+  CustomerOpenBillsQueryDto,
+  CustomerHistoryQueryDto,
 
   PreviewCustomerImportDto,
   UpdateCreditTermsDto,
@@ -44,6 +47,7 @@ export class CustomersController {
     private readonly creditStanding: CreditStandingService,
 
     private readonly customerImport: CustomerImportService,
+    private readonly history: CustomerHistoryService,
   ) {}
 
   // Search customer directory with real-time credit standing (paginated). Deactivated customers only with includeInactive=true
@@ -175,13 +179,27 @@ export class CustomersController {
     return this.creditStanding.checkCredit(companyId, id, query.orderAmount);
   }
 
-  // Bill-wise ledger of open and partially settled bills (paginated)
+  // The running ledger, a page of entries at a time; the first page carries the summary (0.2.0 A3)
   @Get(':id/ledger')
   @RequirePermissions(PERMISSIONS.CUSTOMER_LEDGER_VIEW)
   async getLedger(@CompanyId() companyId: string, @Param('id', SafeIdPipe) id: string, @Query() query: CustomerLedgerQueryDto) {
     return this.customersService.getLedger(companyId, id, query);
   }
 
+  // Every open bill of the customer, a page at a time (by page or cursor), under the ledger's permission (0.2.0 A3)
+  @Get(':id/open-bills')
+  @RequirePermissions(PERMISSIONS.CUSTOMER_LEDGER_VIEW)
+  async getOpenBills(@CompanyId() companyId: string, @Param('id', SafeIdPipe) id: string, @Query() query: CustomerOpenBillsQueryDto) {
+    return this.customersService.getOpenBills(companyId, id, query);
+  }
+
+  // The customer's audit trail, newest first by cursor (0.2.0 step 5-16): master, price, credit terms, groups, collections and
+  // notes. Money and terms are on it, so the ledger's readers or the customer's managers read it
+  @Get(':id/history')
+  @RequirePermissions(PERMISSIONS.CUSTOMER_LEDGER_VIEW, PERMISSIONS.CUSTOMER_MANAGE)
+  async getHistory(@CompanyId() companyId: string, @Param('id', SafeIdPipe) id: string, @Query() query: CustomerHistoryQueryDto) {
+    return this.history.history(companyId, id, query);
+  }
 
   @Put(':id/email')
   @RequirePermissions(PERMISSIONS.CUSTOMER_MANAGE)

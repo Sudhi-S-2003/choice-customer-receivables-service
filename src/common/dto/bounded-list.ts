@@ -16,7 +16,8 @@ import { buildPaginatedResponse, PaginationMeta } from './pagination.dto';
  *    least". A later page counts nothing: it says the exact total when it shows the end, else "at least" the rows seen so far. The
  *    cursor path has no total (totalItems null).
  *  - A filter on several values of one column (status IN ...) is given as branches, one per value: each is read as its own index
- *    range and the pages are merged. An IN on a column before the sort column has every matching row read and sorted.
+ *    range of at most the page's keys, and one statement over those ids orders and pages them (merged, below). An IN on a column
+ *    before the sort column has every matching row read and sorted.
  */
 export const MAX_SKIP = 1_000;
 export const COUNT_CAP = 1_000;
@@ -24,6 +25,8 @@ export const COUNT_CAP = 1_000;
 export const MAX_BINDS = 1_000;
 // Branches are read a few at a time, so one request never takes the whole connection pool
 const BRANCHES_AT_ONCE = 8;
+/** The most ids a page of several branches gathers (branches × keys each); a deeper numbered page is 400 USE_CURSOR. */
+export const MAX_CANDIDATES = 5_000;
 
 /** A request for one page of a list: the DTO's page and limit, and its cursor when it has one. */
 export interface ListQuery {
@@ -47,8 +50,6 @@ export interface ListSpec {
    * sort descending, so it goes the other way from the sort.
    */
   leading?: string;
-  /** Merges branches of a text sort in the column's own collation (textOrder). Dates and numbers are merged here. */
-  order?: KeyOrder;
 }
 
 export interface FindArgs<W> {
@@ -75,7 +76,7 @@ export type ListPagination = BoundedMeta | { limit: number; totalItems: number |
 /** For a filter on several values of one column: one where fragment per value (they share no row), and their keys. */
 export interface Branches<W> {
   each: W[];
-  /** The ids and sort values of a range (select: { id, [sortBy] }); the rows of the merged page are then read by id. */
+  /** The ids of a range (select: { id }), at most `take`: the page is then read by those ids, ordered and cut in the database. */
   keys: (args: FindArgs<W>) => Promise<{ id: string }[]>;
 }
 
@@ -85,8 +86,6 @@ export interface ListResult<T> {
   nextCursor: string | null;
 }
 
-/** The first `take` ids of these keys, in order of (value, id). */
-export type KeyOrder = (keys: { id: string; value: string }[], sortOrder: 'asc' | 'desc', take: number) => Promise<string[]>;
 
 /** 400 USE_CURSOR when a numbered page lies deeper than the first MAX_SKIP rows. */
 export function assertShallow(query: Pick<ListQuery, 'skip'>): void {
@@ -189,61 +188,58 @@ export async function boundedList<T extends { id: string }, W>(
 ): Promise<ListResult<T>> {
   const { sortBy, sortOrder } = spec;
   const orderBy = orderOf(spec);
+  // The ids gathered from several branches are ordered by the list alone: a branch's leading column (held to one value or null
+  // in that branch) orders only within the branch, and across branches it would put a whole branch before another
+  const mergedOrder = orderByKeyset(sortBy, sortOrder, spec.nullable ?? false);
   const take = query.limit + 1;
   const all = (...clauses: unknown[]) => ({ AND: [where, ...clauses] }) as unknown as W;
 
-  // One branch is a plain filter. Of several, a range is read once per branch, and what they give together is put in order
+  // One branch is a plain filter. Of several, each is read as its own index range (below)
   const only = branches?.each.length === 1 ? branches.each[0] : null;
   const each = branches && branches.each.length > 1 ? branches.each : null;
   const scope = only ? all(only) : where;
   const perBranch = async <R>(read: (branch: W) => Promise<R>): Promise<R[]> => inChunks(each!, (some) => Promise.all(some.map(read)), BRANCHES_AT_ONCE);
-  const merged = async (range: Record<string, unknown> | null, n: number): Promise<T[]> => {
-    const keys = (await perBranch((b) => branches!.keys({ where: range ? all(b, range) : all(b), orderBy, take: n }))).flat() as T[];
-    if (!spec.order) return keys.sort(compare(sortBy, sortOrder)).slice(0, n);
-    const byId = new Map(keys.map((k) => [k.id, k]));
-    return (await spec.order(keys.map((k) => ({ id: k.id, value: String(sortValue(k, sortBy)) })), sortOrder, n)).map((id) => byId.get(id)!);
+  /**
+   * Several branches (owner, 1 Dec 2026: bounded at any size, ordered and paged by the database). Each branch reads at most
+   * skip + n keys of its own index range in SQL (ORDER BY, LIMIT). The first skip + n rows of the whole filter are among them, so
+   * one statement over those ids, never more than branches × (skip + n), orders and pages them (ORDER BY, OFFSET, LIMIT). Here
+   * the ids are only gathered: nothing is sorted, filtered, reversed or cut in memory, and memory follows the page, never the
+   * number of matching rows.
+   */
+  const merged = async (range: Record<string, unknown> | null, n: number, skip = 0): Promise<T[]> => {
+    if (each!.length * (skip + n) > MAX_CANDIDATES) throw tooDeep();
+    const keys = (await perBranch((b) => branches!.keys({ where: range ? all(b, range) : all(b), orderBy, take: skip + n }))).flat();
+    if (keys.length === 0) return [];
+    return find({ where: { id: { in: keys.map((k) => k.id) } } as unknown as W, orderBy: mergedOrder, skip, take: n });
   };
   const read = (range: Record<string, unknown>, n: number) =>
     each ? merged(range, n) : find({ where: { AND: [scope, range] } as unknown as W, orderBy, take: n });
-  /** The rows themselves, when a range gave their keys: at most a page of ids. */
-  const rowsOf = async (keys: T[]): Promise<T[]> => {
-    if (!each || keys.length === 0) return keys;
-    const found = new Map((await find({ where: { id: { in: keys.map((k) => k.id) } } as unknown as W, orderBy, take: keys.length })).map((r) => [r.id, r]));
-    return keys.flatMap((k) => found.get(k.id) ?? []);
-  };
-  const pageOf = (keys: T[]) => cursorPage(keys, query.limit, sortBy, sortOrder, (row) => toCursorValue(sortValue(row, sortBy)));
+  const pageOf = (rows: T[]) => cursorPage(rows, query.limit, sortBy, sortOrder, (row) => toCursorValue(sortValue(row, sortBy)));
 
   if (query.cursor !== undefined) {
-    const keys: T[] = [];
+    // The exact ranges after the position, in order: each is read whole in the database, and they follow one another
+    const rows: T[] = [];
     for (const range of rangesAfter(spec, decodeCursor(query.cursor, sortBy, sortOrder))) {
-      if (keys.length < take) keys.push(...(await read(range, take - keys.length)));
+      if (rows.length < take) rows.push(...(await read(range, take - rows.length)));
     }
-    const page = pageOf(keys);
-    return { rows: await rowsOf(page.items), pagination: page.pagination, nextCursor: page.nextCursor };
+    const page = pageOf(rows);
+    return { rows: page.items, pagination: page.pagination, nextCursor: page.nextCursor };
   }
 
   assertShallow(query);
-  const keys = each ? (await merged(null, query.skip + take)).slice(query.skip) : await find({ where: scope, orderBy, skip: query.skip, take });
-  const total = await boundedTotal(query, keys.length, async (n) => {
+  const rows = each ? await merged(null, take, query.skip) : await find({ where: scope, orderBy, skip: query.skip, take });
+  const total = await boundedTotal(query, rows.length, async (n) => {
     if (!each) return count({ where: scope, orderBy, take: n });
     return (await perBranch((b) => count({ where: all(b), orderBy, take: n }))).reduce((sum, c) => sum + c, 0);
   });
-  const page = pageOf(keys);
-  return { rows: await rowsOf(page.items), pagination: boundedMeta(query, total), nextCursor: page.nextCursor };
+  const page = pageOf(rows);
+  return { rows: page.items, pagination: boundedMeta(query, total), nextCursor: page.nextCursor };
 }
 
-/** The list's order in memory, for pages merged from branches: the sort value (a date or a number, nulls last), then the id. */
-const compare =
-  (sortBy: string, sortOrder: 'asc' | 'desc') =>
-  (a: { id: string }, b: { id: string }): number => {
-    const number = (v: unknown) => (v instanceof Date ? v.getTime() : v === null || v === undefined ? null : Number(v));
-    const x = number(sortValue(a, sortBy));
-    const y = number(sortValue(b, sortBy));
-    if (x !== y) {
-      if (x === null) return 1;
-      if (y === null) return -1;
-      return sortOrder === 'desc' ? y - x : x - y;
-    }
-    if (a.id === b.id) return 0;
-    return (a.id < b.id ? -1 : 1) * (sortOrder === 'desc' ? -1 : 1);
-  };
+/** 400 USE_CURSOR: a numbered page so deep, on so many branches, that its candidates would pass MAX_CANDIDATES. */
+const tooDeep = () =>
+  new BadRequestException({
+    error: 'USE_CURSOR',
+    message: 'This page lies too deep for the filters chosen: follow nextCursor from an earlier page, or narrow the filters.',
+    details: { maxCandidates: MAX_CANDIDATES },
+  });

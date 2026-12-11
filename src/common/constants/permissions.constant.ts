@@ -5,6 +5,9 @@
  */
 
 export const PERMISSIONS = {
+  // Parked Kafka events (0.2.0 F8, N1): read with the settings' view, replayed or dismissed with their manage
+  PARKED_EVENTS_VIEW: 'admin:settings:view',
+  PARKED_EVENTS_MANAGE: 'admin:settings:manage',
   CUSTOMER_READ: 'customer:read',
   CUSTOMER_MANAGE: 'customer:manage',
   // Credit days, credit cycle and credit limit (release 0.1.0, S2; D-C2): PUT /customers/:id/credit-terms, and any change of them
@@ -15,6 +18,9 @@ export const PERMISSIONS = {
   CUSTOMER_LEDGER_VIEW: 'customer:ledger_view',
   // Assigning customers to a collection owner (PUT /customers/owner): its own code, not admin:rules:manage
   CUSTOMER_OWNER_ASSIGN: 'customer:owner_assign',
+  // Customer groups (0.2.0 step 5-11, GROUPS.md section 3): make, rename, deactivate and fill them. The list and one group are also
+  // open to customer:read, for the notice audience's picker. Supervisor only by default (auth-staff-service's master registry)
+  CUSTOMER_GROUP_MANAGE: 'customer:group_manage',
   RECEIVABLES_COLLECT: 'receivables:collect',
   CASH_DESK_RECONCILE: 'cash_desk:reconcile',
   CASH_DESK_CLOSE: 'cash_desk:close',
@@ -37,6 +43,9 @@ export const PERMISSIONS = {
   CREDIT_NOTE_APPROVE: 'customer:credit_note_approve',
   CREDIT_NOTE_SET_OFF: 'customer:credit_note_set_off',
   CREDIT_NOTE_REVERSE: 'customer:credit_note_reverse',
+  // 0.2.0 piece 13a: a receipt's undo (POST /receivables/receipts/:id/reverse) and its Tally request's withdraw. Supervisor only: no
+  // role but the ADMIN wildcard holds it (auth-staff-service's master registry)
+  RECEIPT_REVERSE: 'receivables:receipt_reverse',
   // Service tokens only: tally-sync-service reports a ledger group move that reached Tally. No staff role holds it
   CUSTOMER_TALLY_GROUP_SYNC: 'customer:tally_group_sync',
   // The supervisor's Tally console. Stage 3 owner routes (tally-bring-in-contract.md): tally-sync-service forwards the

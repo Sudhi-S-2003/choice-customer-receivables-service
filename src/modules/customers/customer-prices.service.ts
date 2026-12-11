@@ -15,17 +15,15 @@ import { applicablePrice, AppliedPrice, CUSTOMER_LEVEL, levelInEffect, PercentOn
 import { parseCsv, toCsv } from '../../common/utils/csv.util';
 import { businessToday, fromDbDate, isRealDate, toDbDate } from '../../common/utils/date.util';
 import { countOf, plural } from '../../common/utils/plural.util';
-import { uuidv7 } from '../../common/utils/uuidv7.util';
+import { uuidv7, NIL_UUID } from '../../common/utils/uuidv7.util';
 import { activeRules, bring, ItemBook, itemBook, PRICE_CHUNK, requestPrices, toPriceRow, toRule } from './customer-price-work';
 import {
   CustomerProductsQueryDto,
   ListCustomerPricesQueryDto,
   PriceHistoryQueryDto,
   PriceImportDto,
-  RemoveCustomerPriceDto,
   SaveCustomerPricesDto,
   SavePriceRowDto,
-  SetCustomerPriceDto,
 } from './dto/customer-price.dto';
 
 /** The items of one page of a search among a customer's own prices: a search that finds more says so. */
@@ -169,7 +167,7 @@ export class CustomerPricesService {
         query,
         {
           from: Prisma.sql`customer_prices p`,
-          where: Prisma.sql`p."companyId" = ${companyId} AND p."customerId" = ${customerId} AND p.kind <> 'RULE'`,
+          where: Prisma.sql`p."companyId" = ${companyId} AND p."customerId" = ${customerId}::uuid AND p.kind <> 'RULE'`,
           sortBy: 'updatedAt',
           column: Prisma.sql`p."updatedAt"`,
           type: 'instant',
@@ -283,23 +281,9 @@ export class CustomerPricesService {
 
   // ------------------------------------------------------------------ Setting
 
-  async set(user: RequestUser, companyId: string, customerId: string, itemId: string, dto: SetCustomerPriceDto) {
-    const saved = await this.save(user, companyId, customerId, { reason: dto.reason, rows: [{ ...dto, itemId, action: 'SET' }] });
-    return saved.items[0];
-  }
-
-  async remove(user: RequestUser, companyId: string, customerId: string, itemId: string, dto: RemoveCustomerPriceDto) {
-    const customer = await this.findCustomer(companyId, customerId);
-    this.assertActive(customer);
-    // An inventory outage must not stop a price being removed: the price jobs put the rule's price in its place later
-    const basis = (await this.basis(customer, [itemId]).catch(() => null)) ?? (await this.basisWithout(customer));
-    await this.prisma.$transaction(async (tx) => {
-      const { changed } = await this.apply(tx, user, basis, [{ itemId, wanted: { remove: true } }], dto.reason, 'MANUAL');
-      if (!changed) throw new NotFoundException({ error: ERROR_CODES.CUSTOMER_PRICE_NOT_FOUND, message: `${customer.name} has no price of its own for item ${itemId}` });
-    });
-    await this.settle(companyId, customerId, [itemId], user);
-    return { customerId, itemId, removed: true };
-  }
+  // 0.2.0 step 5-13 (API-CLEANUP section 2): the one-item routes PUT and DELETE /customers/:id/prices/:itemId are removed; the
+  // bulk save does both (action SET or REMOVE), and a save that only takes prices off goes through an inventory outage as the
+  // one-item removal did
 
   /** When inventory cannot be read: enough to take a price off. */
   private async basisWithout(customer: Customer): Promise<Basis> {
@@ -313,7 +297,9 @@ export class CustomerPricesService {
     this.assertActive(customer);
     const itemIds = dto.rows.map((r) => r.itemId);
     if (new Set(itemIds).size !== itemIds.length) throw new BadRequestException({ error: ERROR_CODES.INVALID_ROWS, message: 'An item is in the list twice.' });
-    const basis = await this.basis(customer, itemIds);
+    // An inventory outage must not stop prices being taken off: the price jobs put the rules' prices in their place later
+    const onlyRemoves = dto.rows.every((r) => r.action === 'REMOVE');
+    const basis = onlyRemoves ? ((await this.basis(customer, itemIds).catch(() => null)) ?? (await this.basisWithout(customer))) : await this.basis(customer, itemIds);
     const unknown = dto.rows.filter((r) => r.action !== 'REMOVE' && !basis.book.items.has(r.itemId)).map((r) => r.itemId);
     if (unknown.length) throw new NotFoundException({ error: ERROR_CODES.ITEM_NOT_FOUND, message: `Item ${unknown.join(', ')} does not exist`, details: { itemIds: unknown } });
     const changes = dto.rows.map((r): Change => ({ itemId: r.itemId, version: r.version, wanted: this.wantedOf(r, basis) }));
@@ -429,7 +415,7 @@ export class CustomerPricesService {
     const lines = new Map(
       (
         await inChunks(fresh, (some) => tx.$queryRaw<{ itemId: string; n: number }[]>`
-          SELECT "itemId", COUNT(*)::int AS n FROM customer_price_changes WHERE "companyId" = ${companyId} AND "customerId" = ${customer.id} AND "itemId" = ANY(${some}::text[]) GROUP BY "itemId"`)
+          SELECT "itemId", COUNT(*)::int AS n FROM customer_price_changes WHERE "companyId" = ${companyId} AND "customerId" = ${customer.id}::uuid AND "itemId" = ANY(${some}::uuid[]) GROUP BY "itemId"`)
       ).map((r) => [r.itemId, Number(r.n)]),
     );
 
@@ -473,10 +459,10 @@ export class CustomerPricesService {
       await tx.$executeRaw`
         INSERT INTO customer_prices (id, "companyId", "customerId", "itemId", kind, "unitPrice", "basePrice", "baseLevelCode", percent, "ruleId",
                                      "effectiveFrom", "effectiveTo", version, source, "calculatedAt", "updatedById", "updatedAt")
-        SELECT v.id, ${companyId}, ${customer.id}, v."itemId", v.kind::"CustomerPriceKind", v."unitPrice", v."basePrice", v."baseLevelCode", v.percent, NULL,
+        SELECT v.id, ${companyId}, ${customer.id}::uuid, v."itemId", v.kind::"CustomerPriceKind", v."unitPrice", v."basePrice", v."baseLevelCode", v.percent, NULL,
                v."effectiveFrom", v."effectiveTo", v.version, ${source}::"CustomerPriceSource", now(), ${user.id}, now()
           FROM jsonb_to_recordset(${JSON.stringify(sets.slice(i, i + WRITE_CHUNK))}::jsonb)
-            AS v(id text, "itemId" text, kind text, "unitPrice" numeric, "basePrice" numeric, "baseLevelCode" text, percent numeric, "effectiveFrom" date, "effectiveTo" date, version int)
+            AS v(id uuid, "itemId" uuid, kind text, "unitPrice" numeric, "basePrice" numeric, "baseLevelCode" text, percent numeric, "effectiveFrom" date, "effectiveTo" date, version int)
          ORDER BY v."itemId"
         ON CONFLICT ("companyId", "customerId", "itemId") DO UPDATE
           SET kind = EXCLUDED.kind, "unitPrice" = EXCLUDED."unitPrice", "basePrice" = EXCLUDED."basePrice", "baseLevelCode" = EXCLUDED."baseLevelCode",
@@ -486,7 +472,7 @@ export class CustomerPricesService {
     }
     for (let i = 0; i < removed.length; i += WRITE_CHUNK) {
       const some = removed.slice(i, i + WRITE_CHUNK);
-      await tx.$executeRaw`DELETE FROM customer_prices WHERE id = ANY(${some.map((r) => r.id)}::text[])`;
+      await tx.$executeRaw`DELETE FROM customer_prices WHERE id = ANY(${some.map((r) => r.id)}::uuid[])`;
     }
     for (let i = 0; i < history.length; i += WRITE_CHUNK) {
       const some = history.slice(i, i + WRITE_CHUNK);
@@ -527,10 +513,10 @@ export class CustomerPricesService {
   async exportCsv(companyId: string, customerId: string) {
     const customer = await this.findCustomer(companyId, customerId);
     const lines: string[][] = [];
-    for (let after = ''; ; ) {
+    for (let after = NIL_UUID; ; ) {
       // customer_prices_own_idx
       const batch = await this.prisma.$queryRaw<CustomerPrice[]>`
-        SELECT * FROM customer_prices p WHERE p."companyId" = ${companyId} AND p."customerId" = ${customerId} AND p.kind <> 'RULE' AND p."itemId" > ${after} ORDER BY p."itemId" LIMIT ${EXPORT_BATCH}`;
+        SELECT * FROM customer_prices p WHERE p."companyId" = ${companyId} AND p."customerId" = ${customerId}::uuid AND p.kind <> 'RULE' AND p."itemId" > ${after}::uuid ORDER BY p."itemId" LIMIT ${EXPORT_BATCH}`;
       const ids = batch.map((r) => r.itemId);
       const basis = await this.basis(customer, ids);
       const open = await this.openRefreshes(companyId, customerId, ids);
@@ -841,7 +827,7 @@ export class CustomerPricesService {
   // NO KEY: bills and receipts inserted for this customer meanwhile are not held back.
   // The row is read again under the lock: a deactivation between the first read and here refuses the change as well
   async lockCustomer(tx: Prisma.TransactionClient, customer: Pick<Customer, 'id' | 'name' | 'code'>) {
-    const [row] = await tx.$queryRaw<{ active: boolean }[]>`SELECT active FROM customers WHERE id = ${customer.id} FOR NO KEY UPDATE`;
+    const [row] = await tx.$queryRaw<{ active: boolean }[]>`SELECT active FROM customers WHERE id = ${customer.id}::uuid FOR NO KEY UPDATE`;
     if (row && row.active === false) this.assertActive({ ...customer, active: false });
   }
 

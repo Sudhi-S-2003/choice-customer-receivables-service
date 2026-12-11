@@ -58,6 +58,27 @@ export const CsvIn = (allowed: readonly string[]) =>
     IsIn([...allowed], { each: true }),
   );
 
+export const MAX_IDS = 100;
+const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * `ids=`: the rows a screen already holds ids of (0.2.0 B2), comma separated or repeated, 1 to MAX_IDS of them, each a uuid: anything
+ * else is 400 INVALID_ID, as every id the service is sent. Produces string[] without repeats.
+ */
+export const IdList = () =>
+  applyDecorators(
+    IsOptional(),
+    Transform(({ value }) => {
+      const raw = (Array.isArray(value) ? value : [value]).flatMap((v) => String(v).split(',')).map((v) => v.trim()).filter(Boolean);
+      if (raw.length === 0 || raw.length > MAX_IDS || raw.some((v) => !UUID_TEXT.test(v))) {
+        throw new BadRequestException({ error: 'INVALID_ID', message: `ids takes 1 to ${MAX_IDS} ids, each a uuid` });
+      }
+      return [...new Set(raw.map((v) => v.toLowerCase()))];
+    }),
+    IsArray(),
+    ArrayMaxSize(MAX_IDS),
+  );
+
 /** Sort column: only allowlisted, indexed columns may ever reach orderBy. */
 export const SortBy = (allowed: readonly string[]) => applyDecorators(IsOptional(), IsIn([...allowed]));
 

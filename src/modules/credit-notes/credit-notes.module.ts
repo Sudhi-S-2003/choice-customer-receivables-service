@@ -9,5 +9,7 @@ import { CreditNotesService } from './credit-notes.service';
   imports: [OfficeCashModule],
   controllers: [CreditNotesController],
   providers: [CreditNotesService, CreditNoteEventsConsumer, InventoryClient],
+  // The notes' Tally outcomes (0.2.0 piece 13a)
+  exports: [CreditNotesService],
 })
 export class CreditNotesModule {}
