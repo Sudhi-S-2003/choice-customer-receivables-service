@@ -39,7 +39,7 @@ import { nullFieldsOf, SearchCustomersQueryDto, UpdateCustomerDto, UpdateCustome
 import { CustomersService } from '../src/modules/customers/customers.service';
 import { CustomerImportService } from '../src/modules/customers/customer-import.service';
 import { CustomersController } from '../src/modules/customers/customers.controller';
-import { changesOf, csvRowOf, CUSTOMER_CSV_COLUMNS, describeChanges, gstinMatchesState, readCustomerRow } from '../src/modules/customers/customer-master.rules';
+import { changesOf, csvRowOf, CUSTOMER_CSV_COLUMNS, describeChanges, groupStep, gstinMatchesState, readCustomerRow } from '../src/modules/customers/customer-master.rules';
 import { CustomerLedgerQueryDto } from '../src/modules/customers/dto/customer.dto';
 import { AGE_BUCKETS, ageBucket, daysOverdue } from '../src/modules/customers/ageing.util';
 import { ListCreditNotesQueryDto } from '../src/modules/credit-notes/dto/credit-note.dto';
@@ -1310,6 +1310,21 @@ async function main() {
     const row = csvRowOf('C-9', existing);
     const back = readCustomerRow((column) => String(row[CUSTOMER_CSV_COLUMNS.indexOf(column as never)] ?? ''), existing, LEVELS);
     assert.ok(back.ok && changesOf(existing, back.fields).length === 0);
+  });
+
+  await check('tally_group says where Tally holds a ledger: it gives an owner to a customer with none, never moves one, and reads back unchanged as exported', () => {
+    const lekha = { name: 'Lekha', tallyGroup: 'LEKHA' };
+    const at = (tallyGroup: string | null, owner: typeof lekha | null = null, tallyGroupPending: string | null = null) => ({ tallyGroup, owner, tallyGroupPending });
+    const step = (cell: string, place: Parameters<typeof groupStep>[1]) => { const s = groupStep(cell, place); return typeof s === 'object' ? 'REFUSED' : s; };
+    // A new customer, and one with no owner
+    assert.deepStrictEqual([step('', null), step('Sundry Debtors', null), step('LEKHA', null)], ['KEEP', 'KEEP', 'TAKE']);
+    assert.deepStrictEqual([step('', at(null)), step('sundry  debtors', at(null)), step('LEKHA', at(null)), step('LEKHA', at('Sundry Debtors'))], ['KEEP', 'KEEP', 'TAKE', 'TAKE']);
+    // Its own group: nothing to do once Tally's place is known, else that place is filled in
+    assert.deepStrictEqual([step('Lekha', at('LEKHA', lekha)), step('LEKHA', at(null, lekha))], ['KEEP', 'TAKE']);
+    // Another group: refused, a file never moves a customer
+    assert.deepStrictEqual([step('BIJU', at('LEKHA', lekha)), step('Sundry Debtors', at('LEKHA', lekha))], ['REFUSED', 'REFUSED']);
+    // A move waiting for Tally: as exported is no change, anything else waits
+    assert.deepStrictEqual([step('LEKHA', at('LEKHA', null, 'Sundry Debtors')), step('BIJU', at('LEKHA', null, 'Sundry Debtors'))], ['KEEP', 'REFUSED']);
   });
 
   await check('a customer edit is audited field by field: e-mail and credit terms on their own lines, the rest on CUSTOMER_EDITED', () => {

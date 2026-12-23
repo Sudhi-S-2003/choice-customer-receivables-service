@@ -3,7 +3,8 @@
 // customer-import.service.ts apply them inside their transactions.
 import { Customer, CustomerType } from '@prisma/client';
 import { isValidGstin } from '../../common/utils/gstin.util';
-import { CASH_CUSTOMER_TERMS } from '../../common/constants/business.constants';
+import { CASH_CUSTOMER_TERMS, UNASSIGNED_GROUP } from '../../common/constants/business.constants';
+import { tallyGroupKeyOf } from '../../common/utils/name-key.util';
 
 /** The fields a person edits. Channel, owner, outstanding, series and Tally group move only through their own rules. */
 export interface CustomerFields {
@@ -135,6 +136,8 @@ export const CUSTOMER_CSV_COLUMNS = [
   'credit_limit',
   'credit_days',
   'price_level',
+  // The Tally group that already holds the ledger: it gives a customer with no owner that group's owner, and never moves one (groupStep)
+  'tally_group',
   // yes or no (P6 M3): no deactivates the customer with the reason "CSV", yes reactivates it, blank keeps it
   'active',
   // Shown, not set here (PUT /customers/:id/sister-company): a cell that differs from the mark is refused
@@ -142,8 +145,9 @@ export const CUSTOMER_CSV_COLUMNS = [
 ] as const;
 export type CustomerCsvColumn = (typeof CUSTOMER_CSV_COLUMNS)[number];
 
-/** What a customer's row carries beside its fields: its state and its sister mark. */
+/** What a customer's row carries beside its fields: the group Tally holds it in, its state and its sister mark. */
 export interface CustomerCsvState {
+  tallyGroup?: string | null;
   active: boolean;
   sisterCompany: string | null;
 }
@@ -164,6 +168,7 @@ export const csvRowOf = (code: string, f: CustomerFields, state: CustomerCsvStat
   f.creditLimit.toFixed(2),
   String(f.creditDays),
   f.priceLevelCode,
+  state.sisterCompany ? '' : (state.tallyGroup ?? ''),
   state.active ? 'yes' : 'no',
   state.sisterCompany ?? '',
 ];
@@ -175,6 +180,30 @@ export function readActiveCell(raw: string): boolean | null | undefined {
   if (v === 'yes' || v === 'y' || v === 'true') return true;
   if (v === 'no' || v === 'n' || v === 'false') return false;
   return undefined;
+}
+
+/** Where a customer stands: the group Tally holds it in (null: Sundry Debtors), a move waiting for Tally, and its owner's group. */
+export interface GroupPlace {
+  tallyGroup: string | null;
+  tallyGroupPending: string | null;
+  owner: { name: string; tallyGroup: string } | null;
+}
+
+/**
+ * What a row's tally_group does to a customer (null: a new one). The cell says where Tally holds the ledger already, so nothing is
+ * sent to Tally: 'TAKE' gives the customer that group and its owner, 'KEEP' changes nothing (a blank cell, or as exported). A cell
+ * that disagrees with the owner the customer has is refused: a move is made with Assign owner, which tells Tally.
+ */
+export function groupStep(cell: string, at: GroupPlace | null): 'KEEP' | 'TAKE' | { error: string } {
+  const unassigned = tallyGroupKeyOf(UNASSIGNED_GROUP);
+  const said = tallyGroupKeyOf(cell);
+  if (!said) return 'KEEP';
+  if (!at) return said === unassigned ? 'KEEP' : 'TAKE';
+  const now = tallyGroupKeyOf(at.tallyGroup ?? UNASSIGNED_GROUP);
+  if (said === now && (at.owner || at.tallyGroupPending || said === unassigned)) return 'KEEP';
+  if (at.tallyGroupPending) return { error: `tally_group: the move to ${at.tallyGroupPending} is still waiting for Tally. Leave the cell as exported, or blank` };
+  if (at.owner ? said === tallyGroupKeyOf(at.owner.tallyGroup) : said === now || now === unassigned) return 'TAKE';
+  return { error: `tally_group: the customer is under ${at.owner ? `${at.owner.name} (${at.owner.tallyGroup})` : at.tallyGroup} here. The file never moves a customer: use Assign owner, which moves it in Tally too` };
 }
 
 export type RowRead = { ok: true; fields: CustomerFields } | { ok: false; error: string };

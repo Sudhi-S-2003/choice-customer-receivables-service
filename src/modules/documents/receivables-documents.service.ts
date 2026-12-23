@@ -1,5 +1,5 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
-import { Prisma, RecordOrigin } from '@prisma/client';
+import { PettyVoucherStatus, Prisma, RecordOrigin } from '@prisma/client';
 import { ERROR_CODES } from '../../common/constants/business.constants';
 import { frozenCustomer } from '../../common/utils/customer-snapshot';
 import { businessDateOf, businessToday, daysBetween, dayRange, fromDbDate, parseBusinessDate } from '../../common/utils/date.util';
@@ -81,7 +81,7 @@ export class ReceivablesDocumentsService {
       outstandingAfter: n(r.outstandingAfter),
       receivedBy: names.get(r.createdBy) ?? null,
     };
-    return this.render.render('receipt', { companyId, docId: r.id, version: r.createdAt.toISOString(), data });
+    return this.render.render('receipt', { companyId, docId: r.id, version: r.createdAt.toISOString(), final: true, data });
   }
 
   /**
@@ -149,7 +149,7 @@ export class ReceivablesDocumentsService {
       generatedAt: new Date(Math.floor(Date.now() / 60_000) * 60_000).toISOString(),
     };
     // Made on the day: its version is the day (the cache also keys on the content, so a new move draws it again)
-    return this.render.render('statement', { companyId, docId: period ? `${customerId}:ACCOUNT:${period.from}:${period.to}` : `${customerId}:OPEN_BILLS`, version: today, data });
+    return this.render.render('statement', { companyId, docId: period ? `${customerId}:ACCOUNT:${period.from}:${period.to}` : `${customerId}:OPEN_BILLS`, version: today, final: true, data });
   }
 
   /** An office cash voucher by its kind and id: petty cash, cash to MD, Contra, or the cash refund of a credit note. */
@@ -165,6 +165,8 @@ export class ReceivablesDocumentsService {
         companyId,
         docId: v.id,
         version: `${v.status}:${(v.reversedAt ?? v.decidedAt ?? v.createdAt).toISOString()}`,
+        // Paid, or paid and reversed since: before that it is a request
+        final: v.status === PettyVoucherStatus.PAID || v.status === PettyVoucherStatus.REVERSED,
         data: {
           kind: 'PETTY_CASH',
           voucherNo: v.voucherNo,
@@ -192,6 +194,7 @@ export class ReceivablesDocumentsService {
         companyId,
         docId: v.id,
         version: (v.reversedAt ?? v.createdAt).toISOString(),
+        final: true,
         data: {
           kind: 'CASH_TO_MD',
           voucherNo: v.voucherNo,
@@ -217,6 +220,7 @@ export class ReceivablesDocumentsService {
         companyId,
         docId: v.id,
         version: (v.reversedAt ?? v.createdAt).toISOString(),
+        final: true,
         data: {
           kind: 'CONTRA',
           voucherNo: v.voucherNo,
@@ -239,6 +243,7 @@ export class ReceivablesDocumentsService {
       companyId,
       docId: note.id,
       version: (note.reversedAt ?? note.issuedAt!).toISOString(),
+      final: true,
       data: {
         kind: 'REFUND',
         voucherNo: note.cnNo,

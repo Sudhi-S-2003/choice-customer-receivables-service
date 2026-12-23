@@ -1,13 +1,13 @@
 import { BadRequestException, Injectable, Logger, UnprocessableEntityException } from '@nestjs/common';
 import { CollectionOwner, Customer, Prisma } from '@prisma/client';
-import { ERROR_CODES } from '../../common/constants/business.constants';
 import { RequestUser } from '../../common/decorators/current-user.decorator';
 import { inChunks } from '../../common/dto/bounded-list';
 import { buildPaginatedResponse, PaginationQueryDto } from '../../common/dto/pagination.dto';
 import { parseCsv, toCsv } from '../../common/utils/csv.util';
+import { nameKeyOf, tallyGroupKeyOf } from '../../common/utils/name-key.util';
 import { countOf, plural } from '../../common/utils/plural.util';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
-import { CASH_CUSTOMER_TERMS, CUSTOMER_AUDIT_ACTIONS } from '../../common/constants/business.constants';
+import { CASH_CUSTOMER_TERMS, CUSTOMER_AUDIT_ACTIONS, ERROR_CODES, UNASSIGNED_GROUP } from '../../common/constants/business.constants';
 import { holdsPermission, PERMISSIONS } from '../../common/constants/permissions.constant';
 import {
   changesOf,
@@ -22,18 +22,25 @@ import {
   describeValues,
   FieldChange,
   fieldsOf,
+  groupStep,
   gstinMatchesState,
   LevelName,
   readActiveCell,
   readCustomerRow,
+  TEXT_PATTERN,
 } from './customer-master.rules';
 import { termsChanges } from './credit-terms.rules';
 import { CustomersService } from './customers.service';
-import { lockOwnerForAssignment } from './owners.service';
+import { insertOwner, lockOwnerForAssignment, lockOwners } from './owners.service';
 import { requestPrices } from './customer-price-work';
 
 /** The reason a CSV row's change of state is kept with (P6 M3). */
 const CSV_REASON = 'CSV';
+
+/** A book has a few dozen collection owners. */
+const MAX_OWNERS = 1_000;
+const MIN_OWNER_NAME = 2;
+const MAX_OWNER_NAME = 80;
 
 const MAX_IMPORT_ROWS = 10_000;
 const MAX_EXPORTED = 50_000; // Customers of one book in one file
@@ -57,10 +64,20 @@ export interface CustomerImportRow {
   changes: string | null;
 }
 
+interface May {
+  terms: boolean;
+  level: boolean;
+  assign: boolean;
+  addOwner: boolean;
+}
+
 interface ReadFile {
   rows: CustomerImportRow[];
-  creates: { line: number; code: string; fields: CustomerFields; active: boolean }[];
-  updates: { line: number; customer: Customer; fields: CustomerFields; changes: FieldChange[]; activeTo: boolean | null }[];
+  // group: the key (tallyGroupKeyOf) of the Tally group the row gives the customer, null when it gives none
+  creates: { line: number; code: string; fields: CustomerFields; active: boolean; group: string | null }[];
+  updates: { line: number; customer: Customer; fields: CustomerFields; changes: FieldChange[]; activeTo: boolean | null; group: string | null }[];
+  /** The groups the file gives a customer, by key: the book's owner of each, or the group's name when its owner is still to be added. */
+  groups: Map<string, CollectionOwner | string>;
   unchanged: number;
   invalid: number;
 }
@@ -69,7 +86,9 @@ interface ReadFile {
  * Customers by CSV (customer:manage), per book: export the book's customers, edit, and import them again after a preview.
  * A row's code names the customer: a known code changes it (a blank cell keeps the value), a new code adds one. The same
  * rules and audit lines as the page (customers.service.ts): a valid GSTIN from the customer's state, credit terms on their
- * own audit line. Channel, owner and outstanding are not in the file: they move through their own screens. A row that would
+ * own audit line. Channel and outstanding are not in the file: they move through their own screens. tally_group says where Tally
+ * holds the ledger already (the first load of a book): the customer gets that group's owner, added when the book has none, and nothing
+ * is sent to Tally (groupStep). A row that would
  * change a customer's credit limit or credit days is refused for anyone without customer:credit_terms_manage (D-C2); a cell
  * left as exported is no change. A new customer with blank credit cells is a cash customer (limit 0, 0 days); giving one credit
  * needs the same permission. The file has no credit cycle column: the cycle is set on the customer's page or terms route only.
@@ -138,6 +157,7 @@ export class CustomerImportService {
         async (tx) => {
           // One import per book at a time: the codes read stay free until commit
           await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`customers:import:${companyId}`}, 0))`;
+          await lockOwners(tx, companyId);
           const file = await this.readFile(tx, companyId, csv, this.may(user), levels);
           if (file.invalid) {
             const first = file.rows.find((r) => !r.ok)!;
@@ -149,9 +169,13 @@ export class CustomerImportService {
           if (!file.creates.length && !file.updates.length) {
             throw new BadRequestException({ error: ERROR_CODES.NO_CHANGES, message: 'The file adds no customer and changes none.' });
           }
-          // The owners of the customers made active again, held for share before any customer row (the order every path keeps)
-          const owners = [...new Set(file.updates.filter((u) => u.activeTo && u.customer.ownerId).map((u) => u.customer.ownerId as string))].sort();
+          // The owners of the customers made active again and of the groups given, held for share before any customer row (the order every path keeps)
+          const known = [...file.groups.values()].flatMap((g) => (typeof g === 'string' ? [] : [g.id]));
+          const woken = file.updates.filter((u) => u.activeTo && u.customer.ownerId).map((u) => u.customer.ownerId as string);
+          const owners = [...new Set([...known, ...woken])].sort();
           for (const ownerId of owners) await lockOwnerForAssignment(tx, companyId, ownerId);
+          const ownerOf = new Map<string, CollectionOwner>();
+          for (const [key, g] of file.groups) ownerOf.set(key, typeof g === 'string' ? await insertOwner(tx, user, companyId, { name: g, title: null, tallyGroup: g }, ' from a customer CSV') : g);
           for (const u of file.updates) {
             if (u.changes.length) {
               const row = await tx.customer.update({ where: { id: u.customer.id }, data: changedColumns(fieldsOf(u.customer), u.fields) });
@@ -159,10 +183,11 @@ export class CustomerImportService {
               await this.customers.auditChanges(tx, user, companyId, u.customer, u.changes, `customer CSV, line ${u.line}`);
               if (u.changes.some((c) => c.field === 'priceLevelCode')) await requestPrices(tx, 'CUSTOMER', companyId, [u.customer.id], 'PERCENT', 'the price level changed', user.id);
             }
+            if (u.group !== null) await this.takeGroup(tx, user, companyId, u.customer, ownerOf.get(u.group)!, u.line);
             if (u.activeTo !== null) await this.customers.changeActive(tx, user, companyId, u.customer, u.activeTo, CSV_REASON, levels);
           }
           for (const c of file.creates) {
-            const row = await this.customers.insertCustomer(tx, user, companyId, c.code, c.fields, `added from a customer CSV (line ${c.line})`);
+            const row = await this.customers.insertCustomer(tx, user, companyId, c.code, c.fields, `added from a customer CSV (line ${c.line})`, null, null, c.group === null ? null : ownerOf.get(c.group)!);
             if (!c.active) await this.customers.changeActive(tx, user, companyId, row, false, CSV_REASON, levels);
           }
           await tx.customerAuditLog.create({
@@ -214,11 +239,46 @@ export class CustomerImportService {
     }
   }
 
-  private may(user: RequestUser) {
-    return { terms: holdsPermission(user, PERMISSIONS.CUSTOMER_CREDIT_TERMS_MANAGE), level: holdsPermission(user, PERMISSIONS.CUSTOMER_PRICING_MANAGE) };
+  /** The customer under the owner of the group Tally holds it in: no pending move, so nothing goes to Tally. */
+  private async takeGroup(tx: Prisma.TransactionClient, user: RequestUser, companyId: string, customer: Customer, owner: CollectionOwner, line: number) {
+    await tx.customer.update({ where: { id: customer.id }, data: { ownerId: owner.id, tallyGroup: owner.tallyGroup } });
+    await tx.customerAuditLog.create({
+      data: {
+        companyId,
+        customerId: customer.id,
+        ownerId: owner.id,
+        actorId: user.id,
+        actorRole: user.roleCode ?? 'UNKNOWN',
+        action: CUSTOMER_AUDIT_ACTIONS.OWNER_CHANGED,
+        detail: `${customer.name}: collection owner ${owner.name}, as Tally holds it (group ${owner.tallyGroup}); customer CSV, line ${line}`,
+        reason: CSV_REASON,
+      },
+    });
   }
 
-  private async readFile(db: Prisma.TransactionClient, companyId: string, text: string, may: { terms: boolean; level: boolean }, levels: LevelName[]): Promise<ReadFile> {
+  /** The owner of a group the file names: the book's, or the group's name for one to be added; else why the row is refused. */
+  private groupOwner(group: string, owners: CollectionOwner[], may: May): CollectionOwner | string | { error: string } {
+    const only = (what: string, code: string) => ({ error: `tally_group: only someone allowed to ${what} (${code}) can set it. Leave it as exported, or blank` });
+    if (!may.assign) return only('assign collection owners', PERMISSIONS.CUSTOMER_OWNER_ASSIGN);
+    const owner = owners.find((o) => tallyGroupKeyOf(o.tallyGroup) === tallyGroupKeyOf(group));
+    if (owner) return owner.active ? owner : { error: `tally_group: ${owner.name}, the owner of ${owner.tallyGroup}, is inactive. Reactivate ${owner.name} first` };
+    if (!may.addOwner) return { error: `tally_group: ${group} has no collection owner yet, and only someone allowed to change settings (${PERMISSIONS.SETTINGS_MANAGE}) can add one` };
+    if (group.length < MIN_OWNER_NAME || group.length > MAX_OWNER_NAME || !TEXT_PATTERN.test(group)) return { error: `tally_group: ${MIN_OWNER_NAME} to ${MAX_OWNER_NAME} letters` };
+    const namesake = owners.find((o) => o.nameKey === nameKeyOf(group));
+    if (namesake) return { error: `tally_group: the collection owner ${namesake.name} has the Tally group ${namesake.tallyGroup}, not ${group}. Correct that owner first` };
+    return group;
+  }
+
+  private may(user: RequestUser) {
+    return {
+      terms: holdsPermission(user, PERMISSIONS.CUSTOMER_CREDIT_TERMS_MANAGE),
+      level: holdsPermission(user, PERMISSIONS.CUSTOMER_PRICING_MANAGE),
+      assign: holdsPermission(user, PERMISSIONS.CUSTOMER_OWNER_ASSIGN),
+      addOwner: holdsPermission(user, PERMISSIONS.SETTINGS_MANAGE),
+    };
+  }
+
+  private async readFile(db: Prisma.TransactionClient, companyId: string, text: string, may: May, levels: LevelName[]): Promise<ReadFile> {
     const mayChangeTerms = may.terms;
     const grid = parseCsv(text);
     if (!grid.length) throw new BadRequestException({ error: ERROR_CODES.EMPTY_FILE, message: 'The file is empty: download the customers, edit the file and upload it again.' });
@@ -241,7 +301,9 @@ export class CustomerImportService {
     );
     const byCode = new Map(found.map((c) => [c.code, c]));
 
-    const out: ReadFile = { rows: [], creates: [], updates: [], unchanged: 0, invalid: 0 };
+    const owners = header.includes('tally_group') ? await db.collectionOwner.findMany({ where: { companyId }, take: MAX_OWNERS }) : [];
+
+    const out: ReadFile = { rows: [], creates: [], updates: [], groups: new Map(), unchanged: 0, invalid: 0 };
     const seen = new Set<string>();
     grid.slice(1).forEach((r, i) => {
       const line = i + 2;
@@ -260,10 +322,13 @@ export class CustomerImportService {
       if (!read.ok) return fail(read.error);
       const active = readActiveCell(cell('active'));
       if (active === undefined) return fail(`active: "${cell('active')}" is not yes or no`);
+      const groupCell = cell('tally_group').replace(/\s+/g, ' ');
+      const step = groupStep(groupCell, customer);
+      if (typeof step === 'object') return fail(step.error);
       const sister = cell('sister_company').trim().toUpperCase();
       if (sister && sister !== (customer?.sisterCompany ?? '')) return fail(`sister_company: the sister mark is set on the customer's page, not by a file`);
       if (customer?.sisterCompany) {
-        const touched = changesOf(fieldsOf(customer), read.fields).length > 0 || (active !== null && active !== customer.active);
+        const touched = changesOf(fieldsOf(customer), read.fields).length > 0 || step !== 'KEEP' || (active !== null && active !== customer.active);
         if (touched) return fail(`${customer.name} is the sister company's ledger: it is kept by its own rules`);
         out.unchanged++;
         out.rows.push({ line, ok: true, error: null, code, name: customer.name, action: 'UNCHANGED', changes: null });
@@ -272,13 +337,20 @@ export class CustomerImportService {
       if (!may.level && read.fields.priceLevelCode !== (customer?.priceLevelCode ?? null)) {
         return fail('price_level: only someone allowed to manage customer prices (customer:pricing_manage) can set it. Leave it as exported, or blank');
       }
+      let group: string | null = null;
+      if (step === 'TAKE') {
+        const owner = this.groupOwner(groupCell, owners, may);
+        if (typeof owner === 'object' && 'error' in owner) return fail(owner.error);
+        group = tallyGroupKeyOf(groupCell);
+        if (!out.groups.has(group)) out.groups.set(group, owner);
+      }
       if (!customer) {
         // A new customer is a cash customer unless the person may give credit (D-C2); 0 and 0 written out are the cash terms
         const credit = termsChanges({ ...CASH_CUSTOMER_TERMS }, { creditLimit: read.fields.creditLimit, creditDays: read.fields.creditDays, creditCycle: null });
         if (credit.length && !mayChangeTerms) {
           return fail(`${describeValues(credit)}: only someone allowed to manage credit terms (customer:credit_terms_manage) can give a new customer credit. Leave credit_limit and credit_days blank for a cash customer, or ask the supervisor.`);
         }
-        out.creates.push({ line, code, fields: read.fields, active: active ?? true });
+        out.creates.push({ line, code, fields: read.fields, active: active ?? true, group });
         out.rows.push({ line, ok: true, error: null, code, name: read.fields.name, action: 'NEW', changes: null });
         return;
       }
@@ -293,10 +365,10 @@ export class CustomerImportService {
       if (terms.length && !mayChangeTerms) {
         return fail(`${describeChanges(terms)}: only someone allowed to manage credit terms (customer:credit_terms_manage) can change them. Leave credit_limit and credit_days as exported, or blank, or ask the supervisor.`);
       }
-      const touched = changes.length > 0 || activeTo !== null;
-      if (touched) out.updates.push({ line, customer, fields: read.fields, changes, activeTo });
+      const touched = changes.length > 0 || activeTo !== null || group !== null;
+      if (touched) out.updates.push({ line, customer, fields: read.fields, changes, activeTo, group });
       else out.unchanged++;
-      const said = [...(changes.length ? [describeChanges(changes)] : []), ...(activeTo !== null ? [`Active ${activeTo ? 'no → yes' : 'yes → no'}`] : [])].join('; ');
+      const said = [...(changes.length ? [describeChanges(changes)] : []), ...(group !== null ? [`Tally group ${customer.tallyGroup ?? UNASSIGNED_GROUP} → ${groupCell}`] : []), ...(activeTo !== null ? [`Active ${activeTo ? 'no → yes' : 'yes → no'}`] : [])].join('; ');
       out.rows.push({ line, ok: true, error: null, code, name: read.fields.name, action: touched ? 'UPDATE' : 'UNCHANGED', changes: touched ? said : null });
     });
     return out;

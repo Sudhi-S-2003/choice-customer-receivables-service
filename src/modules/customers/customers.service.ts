@@ -302,6 +302,7 @@ export class CustomersService {
     how: string,
     cycle: CreditCycle | null = null,
     chosen?: CustomerChannel | null,
+    owner: CollectionOwner | null = null,
   ) {
     const channel = chosen ?? CustomerChannel.INSTITUTIONAL;
     const row = await tx.customer.create({
@@ -314,6 +315,9 @@ export class CustomersService {
         seriesPrefix: seriesPrefixFor(companyId, channel),
         currentOutstanding: ZERO,
         creditCycle: cycleColumn(cycle),
+        // From a file: Tally holds the ledger under this owner's group already
+        ownerId: owner?.id ?? null,
+        tallyGroup: owner?.tallyGroup ?? null,
       },
     });
     await tx.customerAuditLog.create({
@@ -323,7 +327,7 @@ export class CustomersService {
         actorId: user.id,
         actorRole: user.roleCode ?? 'UNKNOWN',
         action: CUSTOMER_AUDIT_ACTIONS.CUSTOMER_CREATED,
-        detail: `${row.name} (${row.code}) ${how}: ${row.customerType}, ${row.channel} series ${row.seriesPrefix}, credit ${row.creditLimit.toFixed(2)} for ${row.creditDays} days${cycle ? `, cycle ${cycleWords(cycle)}` : ''}${row.gstin ? `, GSTIN ${row.gstin}` : ''}`,
+        detail: `${row.name} (${row.code}) ${how}: ${row.customerType}, ${row.channel} series ${row.seriesPrefix}, credit ${row.creditLimit.toFixed(2)} for ${row.creditDays} days${cycle ? `, cycle ${cycleWords(cycle)}` : ''}${row.gstin ? `, GSTIN ${row.gstin}` : ''}${owner ? `, collection owner ${ownerLabel(owner)}, Tally group ${owner.tallyGroup}` : ''}`,
       },
     });
     return row;

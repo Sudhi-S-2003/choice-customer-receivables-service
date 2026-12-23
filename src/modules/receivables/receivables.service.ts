@@ -735,10 +735,10 @@ export class ReceivablesService {
           data: { currentOutstanding: { increment: amount } },
         });
 
-        const bills = (await this.creditStanding.loadOpenBills([customer.id], tx)).get(customer.id) ?? [];
-        const standing = assessCredit(after, bills, rules, ZERO, 'CREDIT');
-        if (standing.stage === 'BLOCK') {
-          await this.creditStanding.emitBreach(tx, after, standing, 'BILL_POSTED');
+        // Only a passed limit: an old bill blocks new credit too, but the alert says "over the credit limit"
+        if (after.currentOutstanding.gt(after.creditLimit)) {
+          const bills = (await this.creditStanding.loadOpenBills([customer.id], tx)).get(customer.id) ?? [];
+          await this.creditStanding.emitBreach(tx, after, assessCredit(after, bills, rules, ZERO, 'CREDIT'));
         }
       });
     } catch (err) {

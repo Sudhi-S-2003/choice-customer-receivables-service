@@ -281,6 +281,14 @@ async function main() {
     assert.strictEqual(await prisma.customerAuditLog.count({ where: { action: 'CUSTOMER_PRICES_RECALCULATED' } }), 4, 'one line a piece of work');
   });
 
+  await check('A price list that touches no customer price: one tick takes every item, not five', async () => {
+    const changes = Array.from({ length: 12 }, (_, i) => ({ itemId: tid(`it-list-${i}`), levelCode: 'INSTITUTIONAL', oldRate: 1, newRate: 2, effectiveFrom: today }));
+    await app.events.handle(KAFKA_EVENTS.LIST_PRICE_CHANGED, { companyId: 'CTL', by: 'usr-anjali', changes });
+    assert.strictEqual((await open()).length, 12);
+    await app.jobs.tick();
+    assert.strictEqual((await open()).length, 0);
+  });
+
   await check('An order that found a saved price behind: the row is put right; a typed one stays', async () => {
     await save(tid('c-1'), [{ itemId: tid('it-a'), price: 90 }, { itemId: tid('it-b'), kind: 'PERCENT', baseLevelCode: 'CASH_AND_CARRY', percent: 10 }]);
     world.state.prices.set(tid('it-b'), { CASH_AND_CARRY: D(300) });

@@ -61,6 +61,27 @@ export async function lockOwnerForAssignment(tx: Tx, companyId: string, ownerId:
   return owner;
 }
 
+/** One write of a book's owners at a time, so the duplicate checks inside it hold. */
+export async function lockOwners(tx: Tx, companyId: string): Promise<void> {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`owners:${companyId}`}, 0))`;
+}
+
+/** A new owner and its audit line. The caller holds lockOwners and has checked the name and the Tally group. */
+export async function insertOwner(tx: Tx, user: RequestUser, companyId: string, o: { name: string; title: string | null; tallyGroup: string }, how = ''): Promise<CollectionOwner> {
+  const row = await tx.collectionOwner.create({ data: { companyId, name: o.name, nameKey: nameKeyOf(o.name), title: o.title, tallyGroup: o.tallyGroup } });
+  await tx.customerAuditLog.create({
+    data: {
+      companyId,
+      action: CUSTOMER_AUDIT_ACTIONS.OWNER_CREATED,
+      ownerId: row.id,
+      detail: `Collection owner ${row.name}${row.title ? ` (${row.title})` : ''} added${how}, Tally group ${row.tallyGroup}`,
+      actorId: user.id,
+      actorRole: user.roleCode ?? 'UNKNOWN',
+    },
+  });
+  return row;
+}
+
 /**
  * Collection owners: each company's Tally Sundry Debtors sub-groups, one per person who chases the dues.
  * The sister company's ledger is not a Sundry Debtor, so it never counts towards any owner or Unassigned.
@@ -197,11 +218,7 @@ export class OwnersService {
     const owner = await this.write(companyId, async (tx) => {
       await this.assertNameFree(tx, companyId, dto.name, null);
       await this.assertTallyGroupFree(tx, companyId, tallyGroup, null);
-      const row = await tx.collectionOwner.create({
-        data: { companyId, name: dto.name, nameKey: nameKeyOf(dto.name), title: dto.title || null, tallyGroup },
-      });
-      await this.auditOwner(tx, user, companyId, row.id, CUSTOMER_AUDIT_ACTIONS.OWNER_CREATED, `Collection owner ${row.name}${row.title ? ` (${row.title})` : ''} added, Tally group ${row.tallyGroup}`);
-      return row;
+      return insertOwner(tx, user, companyId, { name: dto.name, title: dto.title || null, tallyGroup });
     });
     return ownerView(owner);
   }
@@ -401,7 +418,7 @@ export class OwnersService {
     try {
       return await this.prisma.$transaction(
         async (tx) => {
-          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`owners:${companyId}`}, 0))`;
+          await lockOwners(tx, companyId);
           return run(tx);
         },
         { timeout: WRITE_TIMEOUT_MS },

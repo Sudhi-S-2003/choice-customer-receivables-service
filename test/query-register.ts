@@ -163,7 +163,7 @@ const REGISTER: Record<string, string> = {
   'modules/customers/owners.service.ts#listOwners customer.groupBy (2)': 'one row per owner of one page, over their customers and the unassigned',
   'modules/customers/owners.service.ts#loadBuckets raw': "one row per owner of one page, over the book's open bills",
   'modules/customers/owners.service.ts#inactiveOwnersWithDues raw': "the book's inactive owners still owed money (GET /owners?withDues=true, 0.2.0 9d): a short master, one per person who chases dues",
-  'modules/customers/owners.service.ts#write raw': LOCK,
+  'modules/customers/owners.service.ts#lockOwners raw': LOCK,
   'modules/customers/owners.service.ts#queueGroupMove raw': "one owner's customers, when its Tally group changes: one number comes back",
   'modules/health/health.controller.ts#readiness raw': 'SELECT 1',
   'modules/office-cash/office-cash-book.service.ts#draw raw': ONE_ROW,

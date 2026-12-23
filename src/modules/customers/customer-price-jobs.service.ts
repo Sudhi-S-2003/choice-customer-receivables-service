@@ -130,8 +130,9 @@ export class CustomerPriceJobsService implements OnApplicationBootstrap, OnModul
       for (let round = 0; ; round++) {
         const open = await this.nextRefreshes(REFRESHES_AT_ONCE);
         const result = await this.refreshRunner.tick(open.map((r) => this.refreshRun(r.id)));
-        const { failed, transient } = result.outcomes;
-        if (round === ROUNDS_A_TICK || !open.length || !result.steps || failed || transient) {
+        const { worked, idle, failed, transient } = result.outcomes;
+        // Idle: a refresh that ended with no price to change, so the next ones are due at once
+        if (round === ROUNDS_A_TICK || !(worked || idle) || failed || transient) {
           await this.alertLate();
           return result;
         }

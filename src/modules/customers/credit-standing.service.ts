@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, Logger } from '@nestjs/common';
+import { Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { OutboxClient, OutboxService } from '../../infrastructure/messaging/outbox.service';
@@ -209,8 +209,6 @@ export function standingOf(customer: CreditCustomer, bills: BillFacts[] | OpenBi
 
 @Injectable()
 export class CreditStandingService {
-  private readonly logger = new Logger(CreditStandingService.name);
-
   constructor(
     private readonly prisma: PrismaService,
     private readonly outbox: OutboxService,
@@ -321,7 +319,8 @@ export class CreditStandingService {
   }
 
   /**
-   * Real-time credit check used by order-sales-service before order submission. Credit data is never cached (AGENT.md §3.10).
+   * Real-time credit check for the desk, before an order is placed. Credit data is never cached (AGENT.md §3.10). It only reads: looking
+   * at a customer alerts nobody (an order really held has order-sales' own credit hold alert).
    */
   async checkCredit(companyId: string, customerId: string, orderAmount: number, paymentMode = 'CREDIT') {
     // Billing profile lets order-sales-service price and tax the order from this single call
@@ -335,13 +334,6 @@ export class CreditStandingService {
     const [bills, rules] = await Promise.all([this.loadOpenBills([customerId], this.prisma, MOST_OVERDUE_SHOWN), this.rules(companyId)]);
     const amount = dec(orderAmount);
     const standing = assessCredit(customer, bills.get(customerId) ?? [], rules, amount, paymentMode);
-
-    if (standing.stage === 'BLOCK') {
-      // A credit check changes nothing in the database, so there is no transaction for this event to join
-      await this.emitBreach(this.prisma, customer, standing, 'CREDIT_CHECK').catch((err: any) => {
-        this.logger.error(`Credit breach alert for ${customerId} not saved: ${err?.code ?? err?.name}`);
-      });
-    }
 
     return {
       customerId,
@@ -367,11 +359,11 @@ export class CreditStandingService {
     };
   }
 
+  /** A posted bill took the customer past the limit: the supervisor is told (at most once a day, by the notification service). */
   async emitBreach(
     tx: OutboxClient,
     customer: { id: string; name: string; creditLimit: Prisma.Decimal; currentOutstanding: Prisma.Decimal },
     standing: CreditStanding,
-    trigger: 'CREDIT_CHECK' | 'BILL_POSTED',
   ) {
     await this.outbox.add(tx, {
       topic: KAFKA_TOPICS.RECEIVABLE_EVENTS,
@@ -381,7 +373,7 @@ export class CreditStandingService {
         eventType: KAFKA_EVENTS.CREDIT_LIMIT_BREACHED,
         customerId: customer.id,
         customerName: customer.name,
-        trigger,
+        trigger: 'BILL_POSTED',
         creditLimit: toNumber(customer.creditLimit),
         currentOutstanding: toNumber(customer.currentOutstanding),
         projectedOutstanding: standing.projected,

@@ -26,7 +26,7 @@ import { PermissionsGuard } from '../src/common/guards/permissions.guard';
 import { CustomersController } from '../src/modules/customers/customers.controller';
 import { CustomersService } from '../src/modules/customers/customers.service';
 import { CustomerImportService } from '../src/modules/customers/customer-import.service';
-import { ageBills, assessCredit, BillFacts } from '../src/modules/customers/credit-standing.service';
+import { ageBills, assessCredit, BillFacts, CreditStandingService } from '../src/modules/customers/credit-standing.service';
 import { ageBucket, daysOverdue } from '../src/modules/customers/ageing.util';
 import { CreditCycle, creditCycleProblem, dueDateFor, termsLabel } from '../src/modules/customers/credit-terms.rules';
 import { CreateCustomerDto, CustomerStatusDto, SearchCustomersQueryDto, UpdateCreditTermsDto, UpdateCustomerDto, UpdateShelfLifeDto } from '../src/modules/customers/dto/customer.dto';
@@ -167,6 +167,7 @@ function fakePrisma() {
     sql.push(text);
     if (text.includes('FOR UPDATE')) return [];
     if (text.includes('AS open FROM customer_bills')) return [{ open: db.customerBill.filter((b) => b.customerId === values[0] && dec(b.pending).gt(0)).length }];
+    if (text.includes('FROM collection_owners')) return db.collectionOwner.filter((o) => o.id === values[0]).map((o) => ({ id: o.id }));
     if (text.includes('pg_advisory_xact_lock')) return 1;
     if (text.includes('INSERT INTO price_refreshes')) return 1;
     // The opening import's reads: the customers a file names, invoices already billed, collections taken
@@ -542,6 +543,27 @@ async function main() {
     assert.deepStrictEqual([Number(n2.creditLimit), n2.creditDays], [50000, 15]);
   });
 
+  await check('tally_group in the import: the owner of the group Tally holds the ledger in, added once when the book has none, with nothing pending for Tally', async () => {
+    const w = world();
+    // Read anew each time: a refused import puts the tables back
+    const owners = () => w.db.collectionOwner;
+    owners().push({ id: 'own-b', companyId: 'CTL', name: 'Billing counter', nameKey: 'billing counter', title: null, tallyGroup: 'BILLING', staffUserId: null, active: true });
+    const header = 'code,name,customer_type,address,area,pincode,state_code,phone,tally_group';
+    const fresh = (code: string, group: string) => `${code},Hotel ${code},HORECA,Beach Road,Kovalam,695527,32,+91 98470 12345,${group}`;
+    const file = `${header}\nCUST-1,,,,,,,,ROUTE ONE\nCUST-2,,,,,,,,Billing\n${fresh('N-1', 'Route One')}\n${fresh('N-2', 'Sundry Debtors')}\n`;
+    // Assigning needs customer:owner_assign, a new owner settings:manage
+    await refuses(() => w.importer.importCsv(BILLING, 'CTL', file), 400, ERROR_CODES.ROWS_REFUSED, /customer:owner_assign/);
+    const assigner = person('usr-assign', 'CUSTOM_ROLE', [PERMISSIONS.CUSTOMER_MANAGE, PERMISSIONS.CUSTOMER_OWNER_ASSIGN]);
+    await refuses(() => w.importer.importCsv(assigner, 'CTL', file), 400, ERROR_CODES.ROWS_REFUSED, /ROUTE ONE has no collection owner yet.*settings:manage/);
+    assert.strictEqual(owners().length, 1, 'nothing added');
+    assert.deepStrictEqual(await w.importer.importCsv(SUPERVISOR, 'CTL', file), { created: 2, updated: 2 });
+    const route = owners().find((o) => o.tallyGroup === 'ROUTE ONE')!;
+    assert.deepStrictEqual([owners().length, route.name], [2, 'ROUTE ONE'], 'one owner for both rows');
+    const placed = (code: string) => { const c = w.db.customer.find((x) => x.code === code)!; return [c.ownerId, c.tallyGroup, c.tallyGroupPending ?? null]; };
+    assert.deepStrictEqual([placed('CUST-1'), placed('CUST-2'), placed('N-1'), placed('N-2')], [[route.id, 'ROUTE ONE', null], ['own-b', 'BILLING', null], [route.id, 'ROUTE ONE', null], [null, null, null]]);
+    assert.deepStrictEqual([w.audits('OWNER_CREATED').length, w.audits('CUSTOMER_OWNER_CHANGED').length], [1, 2]);
+  });
+
   // ---------------------------------------------------------------- M3: deactivate and reactivate
   await check('deactivate and reactivate: audited with the reason, once; lists leave inactive customers out unless includeInactive=true', async () => {
     const w = world();
@@ -639,6 +661,32 @@ async function main() {
         ['CW-00003/26-27', '2026-11-22T00:00:00.000Z', '2026-11-22T19:00:00.000Z', '2026-12-13T00:00:00.000Z'],
       ]),
     );
+  });
+
+  await check('Only a bill that takes the customer past the limit alerts: a credit check never does, nor a bill of one inside the limit with an old bill', async () => {
+    const alerts: Row[] = [];
+    const outbox: any = { add: async (_tx: unknown, event: Row) => void alerts.push(event.value) };
+    const settings: any = { getSettings: async () => SETTINGS, creditRulesForDisplay: async () => SETTINGS };
+    const old = { customerId: 'cust-1', bills: 1, overdue: 100, oldest_days: 400, oldest_ref: 'OLD', risk: 40000, a0: 0, n0: 0, a1: 0, n1: 0, a2: 0, n2: 0, a3: 0, n3: 0, a4: 100, n4: 1 };
+    const post = async (creditLimit: number, owedAfter: number) => {
+      const row = { ...customer('cust-1'), creditLimit: dec(creditLimit), currentOutstanding: dec(owedAfter) };
+      const prisma: any = {
+        customer: { findUnique: async () => row, findFirst: async () => row, update: async () => row },
+        customerBill: { findUnique: async () => null, create: async () => undefined },
+        $queryRaw: async (sql: TemplateStringsArray) => (sql.join('').includes('oldest_days') ? [old] : []),
+        $transaction: async (fn: any) => fn(prisma),
+      };
+      const standing = new CreditStandingService(prisma, outbox, settings);
+      alerts.length = 0;
+      const checked = await standing.checkCredit('CTL', 'cust-1', 100);
+      assert.deepStrictEqual([checked.allowed, alerts.length], [false, 0], 'a blocked credit check only answers');
+      const svc = new ReceivablesService(prisma, {} as any, standing, {} as any, {} as any, {} as any);
+      await svc.handleChargedToAccount({ orderId: 'ord-1', companyId: 'CTL', customerId: 'cust-1', invoiceNo: 'CW-00001/26-27', amount: 100, billedAt: '2026-11-22T17:00:00.000Z', dueDate: '2026-12-13' });
+      return alerts.map((a) => [a.trigger, a.currentOutstanding, a.creditLimit]);
+    };
+    assert.deepStrictEqual(await post(1000, 1000), [], 'at the limit, with a bill long overdue');
+    assert.deepStrictEqual(await post(1000, 1001), [['BILL_POSTED', 1001, 1000]], 'past the limit');
+    assert.deepStrictEqual(await post(0, 100), [['BILL_POSTED', 100, 0]], 'on account with no limit');
   });
 
   await check('P9 contract: the init has every instant as timestamptz, billDate and chequeDate as dates, and runs the database in UTC; the views read the zone from business_time_zone()', () => {

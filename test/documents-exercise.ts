@@ -70,7 +70,7 @@ const silent = () =>
   });
 const unreachable = () => answer(async () => Promise.reject(Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } })));
 
-const request = { companyId: BOOK, docId: 'R1', version: 'v1', data: { any: 'thing' } };
+const request = { companyId: BOOK, docId: 'R1', version: 'v1', final: true, data: { any: 'thing' } };
 
 async function refuses(run: () => Promise<unknown>, httpStatus: number, code: string, message?: RegExp) {
   let err: any;
@@ -214,7 +214,7 @@ async function main() {
     const token = String(calls[0].init.headers.Authorization).replace(/^Bearer /, '');
     const claims: any = jwt.verify(token, keys.publicKey, { algorithms: ['RS256'], audience: 'choice-internal' });
     assert.deepStrictEqual([claims.sub, claims.token_use, claims.companies, claims.exp - claims.iat], ['svc:customer-receivables-service', 'service', [BOOK], 60]);
-    assert.deepStrictEqual(JSON.parse(calls[0].init.body), { companyId: BOOK, docId: 'R1', version: 'v1', data: { any: 'thing' } });
+    assert.deepStrictEqual(JSON.parse(calls[0].init.body), { companyId: BOOK, docId: 'R1', version: 'v1', final: true, data: { any: 'thing' } });
   });
 
   await check("the seller block: compliance's company master unreadable (connection refused), or with no row for the company, is 503 RENDER_UNAVAILABLE (compliance-settings-reader.service.ts:124)", async () => {
@@ -248,6 +248,18 @@ async function main() {
         throw new Error(`${kind}: ${e.message}`);
       });
     }
+  });
+
+  await check('a petty cash voucher is final once paid, and stays so when reversed; asked for or refused, it is a draft (0.3.0 part D)', async () => {
+    const paid = ROWS.pettyVoucher;
+    for (const [state, final] of [['PAID', true], ['REVERSED', true], ['AWAITING_APPROVAL', false], ['REJECTED', false]] as const) {
+      pdfAnswer();
+      ROWS.pettyVoucher = { ...paid, status: state };
+      const r = route('ok');
+      await r.controller.voucher(BOOK, 'petty', 'PV1', undefined, r.reply);
+      assert.strictEqual(JSON.parse(calls[0].init.body).final, final, state);
+    }
+    ROWS.pettyVoucher = paid;
   });
 
   (globalThis as any).fetch = realFetch;

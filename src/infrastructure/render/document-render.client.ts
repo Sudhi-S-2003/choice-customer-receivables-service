@@ -31,6 +31,11 @@ export interface DocumentRenderRequest {
   /** One copy's label, or several copies in one PDF */
   copyLabel?: string | null;
   copies?: string[];
+  /**
+   * The document is final, not a draft: the render service keeps this very file for good and prints a check code on it (0.3.0
+   * part D). Changed data later is one more file
+   */
+  final: boolean;
   data: unknown;
 }
 
@@ -63,7 +68,7 @@ export class DocumentRenderClient {
   }
 
   async render(docType: string, req: DocumentRenderRequest): Promise<RenderedDocument> {
-    const body = { companyId: req.companyId, docId: req.docId, version: req.version, data: req.data, ...(req.copies?.length ? { copies: req.copies } : req.copyLabel ? { copyLabel: req.copyLabel } : {}) };
+    const body = { companyId: req.companyId, docId: req.docId, version: req.version, final: req.final, data: req.data, ...(req.copies?.length ? { copies: req.copies } : req.copyLabel ? { copyLabel: req.copyLabel } : {}) };
     let response: Response;
     try {
       response = await fetch(`${this.baseUrl}/render/${encodeURIComponent(docType)}`, {
